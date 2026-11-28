@@ -41,6 +41,11 @@ Recorder :: struct {
 	// The draws' states (Draw_State), row 0 none: a run of shape draws
 	// under one state shares a row.
 	draw_states:           [dynamic]Draw_State,
+	// The current state's row and axis-aligned scissor (a command's), while
+	// paint_gen is still `state_gen`.
+	state_row:             u32,
+	state_rect:            Maybe(Rect),
+	state_gen:             u64,
 	// Uniform blocks of custom program runs (program.odin).
 	bytes:                 [dynamic]u8,
 	filters:               [dynamic]Image_Filter,
@@ -827,15 +832,26 @@ rec_paint_row :: proc(c: ^Recorder, paint: Paint, t: Transform2D) -> Paint_Row {
 // blend and axis-aligned scissor, and the paint's image.
 @(private)
 paint_command :: proc(c: ^Recorder, p: Paint_Row) -> Command {
-	sc, _, _ := clip_scissor(c)
-	return {composite_operation = state(c).composite_operation, scissor_rect = scissor_rect_of(c, sc), image = p.image}
+	draw_state_row(c)
+	return {composite_operation = state(c).composite_operation, scissor_rect = c.state_rect, image = p.image}
 }
 
 // The current state's row of the frame's draw states: its scissor, clip
 // and global alpha, the last row again when that is the same.
 @(private)
 draw_state_row :: proc(c: ^Recorder) -> u32 {
+	if c.state_gen == c.paint_gen && int(c.state_row) < len(c.draw_states) {
+		return c.state_row
+	}
+	c.state_gen = c.paint_gen
+	c.state_row, c.state_rect = draw_state_make(c)
+	return c.state_row
+}
+
+@(private)
+draw_state_make :: proc(c: ^Recorder) -> (row: u32, rect: Maybe(Rect)) {
 	sc, clip, exact := clip_scissor(c)
+	rect = scissor_rect_of(c, sc)
 	d := NO_DRAW_STATE
 	d.clip, d.opacity = clip, state(c).alpha
 	if sc.has_extent && sc.extent[0] >= -0.5 && sc.extent[1] >= -0.5 {
@@ -849,10 +865,10 @@ draw_state_row :: proc(c: ^Recorder) -> u32 {
 	}
 	n := len(c.draw_states)
 	if c.draw_states[n - 1] == d {
-		return u32(n - 1)
+		return u32(n - 1), rect
 	}
 	append(&c.draw_states, d)
-	return u32(n)
+	return u32(n), rect
 }
 
 // `fill_shape` with a paint row from `shape_paint`.
