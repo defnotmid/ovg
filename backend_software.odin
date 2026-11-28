@@ -3533,11 +3533,24 @@ sw_grow :: proc(a: ^[dynamic]$T, n: int) {
 	resize(a, n)
 }
 
-// A source-over draw's bounds cut to its axis-aligned scissor: the pixels
-// whose centres the scissor mask leaves above 0 (shape.frag's
-// scissor_mask), past which it changes nothing.
+// A source-over draw's bounds cut to what it can change: its clip's cell
+// (Params.clip_cell; nothing where the clip cuts it all away), and its
+// axis-aligned scissor's pixels whose centres the scissor mask leaves
+// above 0 (shape.frag's scissor_mask).
 @(private = "file")
 sw_scissor_cut :: proc "contextless" (pr: ^[14][4]f32, bb: Bounds) -> Bounds {
+	bb := bb
+	if pr[0][3] < 0 {
+		bb.maxx, bb.maxy = bb.minx, bb.miny
+		return bb
+	}
+	if pr[0][3] > 0 {
+		bb.minx, bb.miny = max(bb.minx, pr[1][3]), max(bb.miny, pr[2][3])
+		bb.maxx, bb.maxy = min(bb.maxx, pr[3][3]), min(bb.maxy, pr[4][3])
+		if bb.minx > bb.maxx || bb.miny > bb.maxy {
+			bb.maxx, bb.maxy = bb.minx, bb.miny
+		}
+	}
 	ax, bx, ex, sx := pr[0][0], pr[2][0], pr[8][0], pr[8][2]
 	ay, by, ey, sy := pr[1][1], pr[2][1], pr[8][1], pr[8][3]
 	if pr[0][1] != 0 || pr[1][0] != 0 || ax == 0 || ay == 0 || sx <= 0 || sy <= 0 {
