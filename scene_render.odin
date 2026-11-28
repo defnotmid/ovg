@@ -668,8 +668,13 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				if sh := s.paths[f.path - 1].shape; sh != nil {
 					rec_fill_shape(c, sh, p)
 				} else {
-					scene_path_into(s, f.path, &r.path)
-					rec_fill_path(c, &r.path, p)
+					// Words straight from the Scene's verbs and points, at
+					// fill_path's tolerance.
+					b := &c.scratch.builder
+					shape_builder_reset(b)
+					b.tol = 1.0 / 256
+					shape_add_scene_path(b, s, f.path, t)
+					fill_built(c, p, t)
 				}
 			}, d)
 		case Scene_Stroke:
@@ -838,7 +843,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			rec_run_external(c, v.fn, v.user)
 		case Scene_Image_Filter:
 			scene_frame_image(r, c, ls, s, v.target)
-			rec_filter_image(c, r.images[v.target - 1], v.filter, r.images[v.source - 1])
+			rec_filter_image(c, r.images[v.target - 1], s.image_filters[v.filter - 1], r.images[v.source - 1])
 		case Target_Push:
 			scene_target_begin(r, c, ls, s, v.image)
 		case Target_Pop:
@@ -909,12 +914,11 @@ scene_path_words :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Path_I
 	k := 1 if outline else 0
 	if !gw.built[k] {
 		gw.built[k] = true
-		scene_path_into(s, id, &r.glyph)
 		b := &c.scratch.builder
 		shape_builder_reset(b)
 		b.tol = 0
 		b.outline = outline
-		shape_add_path(b, &r.glyph)
+		shape_add_scene_path(b, s, id)
 		start := len(c.shape_words)
 		origin: [2]f32
 		extent: f32

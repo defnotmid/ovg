@@ -3,6 +3,8 @@ package ovg
 import "core:slice"
 import "core:testing"
 
+import cv "deps:ocurves"
+
 // The Scene's effects (layer blur and filter graphs, motion, programs and
 // external calls) drawn through scene_record against the same content drawn
 // on a canvas directly: the same pixels, byte for byte, and under motion
@@ -362,7 +364,7 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	id, square, look = add(&s)
 	view = scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
 	own = scene_add_image(&s, stored)
-	scene_draw(&s, Scene_Image_Filter{target = view, source = own, filter = Gaussian_Blur{1}})
+	scene_draw(&s, Scene_Image_Filter{target = view, source = own, filter = scene_add_image_filter(&s, Gaussian_Blur{1})})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
 	id, square, look = add(&s)
 	r = scene_add_draws(&s, {Scene_Backdrop_Blur{path = square, transform = id, sigma = 1, opacity = 1}})
@@ -430,7 +432,7 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 	id := scene_add_transform(&s, xf)
 	ident := scene_add_transform(&s, TRANSFORM_IDENTITY)
 	src, dst := scene_add_image(&s, s_src), scene_add_image(&s, s_dst)
-	scene_draw(&s, Scene_Image_Filter{dst, src, Gaussian_Blur{1.5}})
+	scene_draw(&s, Scene_Image_Filter{dst, src, scene_add_image_filter(&s, Gaussian_Blur{1.5})})
 	ground := scene_add_paint(&s, Scene_Image_Paint{image = dst, transform = scene_add_transform(&s, {W / 16.0, 0, 0, H / 16.0, 0, 0}), tint = {1, 1, 1, 1}})
 	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = ident, look = scene_look(ground)})
 	red := scene_add_paint(&s, Scene_Solid{{0.8, 0, 0, 0.8}})
@@ -669,4 +671,43 @@ test_canvas_root_frame_replaces :: proc(t: ^testing.T) {
 		copy(f[:], tg.backend.pixels)
 	}
 	testing.expect(t, frames[0] == frames[1], "the second frame drew over the first")
+}
+
+// A path filled on the canvas goes into the Scene as verbs and points and
+// its words are built from those: the same words fill_path builds from the
+// Path, contour for contour (lines, cubics, quadratics, arcs, an open
+// contour, one closed and drawn on after).
+@(test)
+test_scene_path_words_match_path :: proc(t: ^testing.T) {
+	tg: Effects_Target
+	effects_open(&tg, 64, 64)
+	defer effects_close(&tg)
+	c := &tg.canvas
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	path_move_to(&p, 4, 4)
+	path_line_to(&p, 40, 6.5)
+	path_bezier_to(&p, 50, 20, 30, 40, 12, 30)
+	path_close(&p)
+	path_line_to(&p, 20, 50)
+	path_quad_to(&p, 30, 60, 50, 45)
+	path_move_to(&p, 44, 10)
+	path_arc_to(&p, 58, 10, 58, 30, 6)
+	path_line_to(&p, 50, 28)
+	path_circle(&p, 20, 20, 7.3)
+	xf := Transform2D{1.1, 0.2, -0.1, 0.95, 2.5, 1}
+	set_transform(c, xf)
+	fill_path(c, &p, paint_color({1, 1, 1, 1}))
+	canvas_prepare(c)
+	b: Shape_Builder
+	defer shape_builder_destroy(&b)
+	b.tol = 1.0 / 256
+	shape_add_path(&b, &p, xf)
+	want: [dynamic]u32
+	defer delete(want)
+	_, _, ok := cv.pieces_append(&b, &want)
+	testing.expect(t, ok)
+	testing.expect(t, slice.equal(c.shape_words[:], want[:]), "the Scene's words differ from the Path's")
+	flush(c)
 }

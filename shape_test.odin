@@ -392,7 +392,7 @@ test_sw_paint_slots :: proc(t: ^testing.T) {
 @(private = "file")
 slot_fill_paint :: proc(c: ^Canvas, k: int) -> Paint_Id {
 	n := 0
-	for d in c.build.segs[0] {
+	for d in c.build.scene.draws {
 		if f, ok := d.(Scene_Fill); ok {
 			if n == k {
 				return f.paint

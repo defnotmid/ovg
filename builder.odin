@@ -49,12 +49,27 @@ Builder :: struct {
 	transform_row: Transform_Id,
 	nearness:   f32,
 	motion_row: Motion_Id,
-	glyph_rows: [dynamic][2]u32,
+	// Per font drawn this frame (the first `nfonts`): its glyphs' path rows.
+	fonts:      [dynamic]Builder_Font,
+	nfonts:     int,
 	glyph_path: Path,
 	scratch:    Path,
 	saved:      [dynamic]State,
 	problem:    Scene_Problem,
 }
+
+// A font's glyphs this frame: each glyph's path row (0 not yet asked,
+// NO_GLYPH_PATH without an outline), indexed by glyph, and the glyphs set,
+// to clear when the frame ends. The rows keep their room across frames.
+@(private)
+Builder_Font :: struct {
+	font:  ^Font,
+	paths: [dynamic]Path_Id,
+	set:   [dynamic]u32,
+}
+
+@(private)
+NO_GLYPH_PATH :: max(Path_Id)
 
 @(private)
 Builder_Hoist :: struct {
@@ -131,7 +146,7 @@ builder_init :: proc(b: ^Builder, allocator := context.allocator) {
 	b.wanted = make([dynamic]Builder_Open_Clip, allocator)
 	b.image_rows = make(map[u64]Scene_Image_Id, allocator)
 	b.virtuals = make([dynamic]Image_Id, allocator)
-	b.glyph_rows = make([dynamic][2]u32, allocator)
+	b.fonts = make([dynamic]Builder_Font, allocator)
 	b.saved = make([dynamic]State, allocator)
 	append(&b.segs, make([dynamic]Scene_Draw, allocator))
 	b.nsegs = 1
@@ -168,7 +183,11 @@ builder_destroy :: proc(b: ^Builder, c: ^Recorder) {
 		image_store_remove(&c.images, id)
 	}
 	delete(b.virtuals)
-	delete(b.glyph_rows)
+	for &f in b.fonts {
+		delete(f.paths)
+		delete(f.set)
+	}
+	delete(b.fonts)
 	path_destroy(&b.scratch)
 	path_destroy(&b.glyph_path)
 	delete(b.saved)
@@ -182,9 +201,15 @@ canvas_scene_problem :: proc(c: ^Canvas) -> Scene_Problem {
 
 // ---- rows ----------------------------------------------------------------------------
 
+// Segment `i`'s draws: main's are the Scene's table itself.
+@(private = "file")
+b_seg :: #force_inline proc(b: ^Builder, i: int) -> ^[dynamic]Scene_Draw {
+	return &b.scene.draws if i == 0 else &b.segs[i]
+}
+
 @(private)
 b_draw :: proc(c: ^Canvas, d: Scene_Draw) -> int {
-	seg := &c.build.segs[c.build.cur]
+	seg := b_seg(&c.build, c.build.cur)
 	append(seg, d)
 	return len(seg) - 1
 }
@@ -420,7 +445,7 @@ b_context_close :: proc(c: ^Canvas, keep := false) {
 	b := &c.build
 	x := b_context(c)
 	for _ in x.open {
-		append(&b.segs[x.seg], Clip_Pop{})
+		append(b_seg(b, x.seg), Clip_Pop{})
 	}
 	clear(&x.open)
 	if !keep {
@@ -506,13 +531,13 @@ b_sync :: proc(c: ^Canvas, layer := false) {
 	// Pop past the common prefix, then push the rest.
 	for len(x.open) > prefix {
 		pop(&x.open)
-		append(&b.segs[x.seg], Clip_Pop{})
+		append(b_seg(b, x.seg), Clip_Pop{})
 	}
 	for w in wanted[prefix:] {
 		shape := b_scissor_shape(c, w.scissor, w.whole) if w.clip < 0 else b_clip_shape(c, w.clip)
-		append(&b.segs[x.seg], Clip_Push{shape})
+		append(b_seg(b, x.seg), Clip_Push{shape})
 		o := w
-		o.at = len(b.segs[x.seg]) - 1
+		o.at = len(b_seg(b, x.seg)) - 1
 		append(&x.open, o)
 	}
 }
@@ -588,7 +613,7 @@ b_bracket_end :: proc(c: ^Canvas, kind: Builder_Open_Kind) {
 	}
 	b_context_close(c)
 	o := pop(&b.opens)
-	append(&b.segs[o.seg], Target_Pop{})
+	append(b_seg(b, o.seg), Target_Pop{})
 	b.cur = o.back
 }
 
@@ -609,7 +634,7 @@ b_image_work :: proc(c: ^Canvas, d: Scene_Draw) {
 	if n := len(b.opens); n > 0 && (b.opens[n - 1].kind == .Bracket || b.opens[n - 1].kind == .Render_Target) {
 		o := &b.opens[n - 1]
 		b_context_close(c, keep = true)
-		append(&b.segs[o.seg], Target_Pop{}, d, Target_Push{o.image})
+		append(b_seg(b, o.seg), Target_Pop{}, d, Target_Push{o.image})
 		return
 	}
 	b_draw(c, d)
@@ -738,7 +763,7 @@ stroke_path :: proc(c: ^Canvas, p: ^Path, paint: Paint) {
 }
 
 filter_image :: proc(c: ^Canvas, target: Image_Id, filter: Image_Filter, source: Image_Id) {
-	b_image_work(c, Scene_Image_Filter{b_image(c, target), b_image(c, source), filter})
+	b_image_work(c, Scene_Image_Filter{b_image(c, target), b_image(c, source), scene_add_image_filter(&c.build.scene, filter)})
 }
 
 run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
@@ -785,18 +810,37 @@ clip_path :: proc(c: ^Canvas, p: ^Path, rule := Fill_Rule.Non_Zero) {
 
 // ---- text ----------------------------------------------------------------------------
 
-// Glyph `g` of `f` as a path row of this call's (`c.build.glyph_rows`,
-// cleared by the call): the font's kept shape, or for a font that keeps
-// none its outline in glyph units (y down). 0 when it has no outline.
+// Glyph `g` of `f` as a path row of this frame's, one per glyph however
+// often it is drawn: the font's kept shape, or for a font that keeps none
+// its outline in glyph units (y down). 0 when it has no outline.
 @(private)
 b_glyph_path :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index) -> Path_Id {
 	b := &c.build
-	for row in b.glyph_rows {
-		if Glyph_Index(row[0]) == g {
-			return Path_Id(row[1])
+	t: ^Builder_Font
+	for &x in b.fonts[:b.nfonts] {
+		if x.font == f {
+			t = &x
+			break
 		}
 	}
-	id: Path_Id
+	if t == nil {
+		if b.nfonts == len(b.fonts) {
+			append(&b.fonts, Builder_Font{paths = make([dynamic]Path_Id, b.allocator), set = make([dynamic]u32, b.allocator)})
+		}
+		t = &b.fonts[b.nfonts]
+		b.nfonts += 1
+		t.font = f
+		if n := int(f.face.glyph_count); len(t.paths) < n {
+			resize(&t.paths, n)
+		}
+	}
+	if int(g) >= len(t.paths) {
+		return 0
+	}
+	if id := t.paths[g]; id != 0 {
+		return 0 if id == NO_GLYPH_PATH else id
+	}
+	id := NO_GLYPH_PATH
 	if f.frame_shapes {
 		p := &b.glyph_path
 		path_reset(p)
@@ -806,8 +850,9 @@ b_glyph_path :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index) -> Path_Id {
 	} else if sh := kept_glyph_shape(f, g); sh != nil {
 		id = b_shape_path(c, sh)
 	}
-	append(&b.glyph_rows, [2]u32{u32(g), u32(id)})
-	return id
+	t.paths[g] = id
+	append(&t.set, u32(g))
+	return 0 if id == NO_GLYPH_PATH else id
 }
 
 // The glyphs added to the Scene since `start`, as one run under the
@@ -841,7 +886,6 @@ fill_glyph_outlines :: proc(c: ^Canvas, f: ^Font, glyphs: []Positioned_Glyph, sc
 	}
 	if paint.feather == 0 && paint.anti_alias {
 		b := &c.build
-		clear(&b.glyph_rows)
 		b_sync(c)
 		look := b_look(c, b_paint(c, nz))
 		start := len(b.scene.glyphs)
@@ -881,7 +925,6 @@ hairline_glyph_outlines :: proc(c: ^Canvas, f: ^Font, glyphs: []Positioned_Glyph
 		return
 	}
 	b := &c.build
-	clear(&b.glyph_rows)
 	b_sync(c)
 	look := b_look(c, b_paint(c, paint))
 	style := scene_add_stroke(&b.scene, {width = width, hairline = true})
@@ -952,7 +995,7 @@ layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	}
 	append(&b.scene.masks, m)
 	id := Mask_Id(len(b.scene.masks))
-	push := &b.segs[layer.seg][layer.at].(Layer_Push)
+	push := &b_seg(b, layer.seg)[layer.at].(Layer_Push)
 	push.mask = id
 	seg := b_seg_new(c)
 	append(&b.opens, Builder_Open{kind = .Mask, seg = seg, back = b.cur, mask = id})
@@ -981,7 +1024,7 @@ layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	}
 	b_context_close(c)
 	o := pop(&b.opens)
-	append(&b.segs[o.seg], Layer_Pop{})
+	append(b_seg(b, o.seg), Layer_Pop{})
 }
 
 // A frame image the canvas makes: its id, a stand-in mapped to its row.
@@ -1040,23 +1083,24 @@ layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Canvas, p: ^Path, sigma: f32) 
 
 // ---- the frame -----------------------------------------------------------------------
 
-// Segment `seg`'s draws into the Scene's table, each hoisted segment
+// `draws` (segment `seg`'s) into the Scene's table, each hoisted segment
 // before the draw it was moved ahead of.
 @(private = "file")
-b_expand :: proc(b: ^Builder, seg: int) {
-	draws := b.segs[seg][:]
+b_expand :: proc(b: ^Builder, draws: []Scene_Draw, seg: int) {
 	for d, i in draws {
 		for h in b.hoists {
 			if h.seg == seg && h.at == i {
-				b_expand(b, h.child)
+				b_expand(b, b.segs[h.child][:], h.child)
 			}
 		}
 		append(&b.scene.draws, d)
 	}
 }
 
-// Puts the frame's Scene together: masks' ranges first, in the order
-// they ended, then main.
+// Puts the frame's Scene together. Main's draws were written into the
+// Scene's table as they came; the masks' ranges follow it, in the order
+// they ended (main may name any mask). Image work moved ahead of a layer
+// or clip is put in its place, which copies main once.
 @(private = "file")
 b_assemble :: proc(c: ^Canvas) {
 	b := &c.build
@@ -1073,15 +1117,18 @@ b_assemble :: proc(c: ^Canvas) {
 	}
 	b_context_close(c, keep = true)
 	s := &b.scene
-	clear(&s.draws)
+	if len(b.hoists) > 0 {
+		// Main into segment 0's room, then back with the hoisted work.
+		s.draws, b.segs[0] = b.segs[0], s.draws
+		clear(&s.draws)
+		b_expand(b, b.segs[0][:], 0)
+	}
+	s.main = {0, u32(len(s.draws))}
 	for e in b.ended {
 		at := u32(len(s.draws))
-		b_expand(b, e[1])
+		b_expand(b, b.segs[e[1]][:], e[1])
 		s.masks[e[0] - 1].draws = {at, u32(len(s.draws)) - at}
 	}
-	at := u32(len(s.draws))
-	b_expand(b, 0)
-	s.main = {at, u32(len(s.draws)) - at}
 }
 
 // Clears what a frame built and keeps the room.
@@ -1101,6 +1148,13 @@ b_reset :: proc(c: ^Canvas) {
 	}
 	clear(&b.virtuals)
 	b.transform_row, b.motion_row = 0, 0
+	for &f in b.fonts[:b.nfonts] {
+		for g in f.set {
+			f.paths[g] = 0
+		}
+		clear(&f.set)
+	}
+	b.nfonts = 0
 	// Clips whose state is gone go; those held keep their paths, made rows
 	// again when next drawn under.
 	kept := 0
@@ -1166,12 +1220,12 @@ Canvas_Mark :: struct {
 canvas_mark :: proc(c: ^Canvas) -> Canvas_Mark {
 	b := &c.build
 	b_sync(c)
-	return {len(b.segs[0]), b.nsegs, len(b.hoists), len(b.ended), len(b.opens), len(b.clips)}
+	return {len(b.scene.draws), b.nsegs, len(b.hoists), len(b.ended), len(b.opens), len(b.clips)}
 }
 
 canvas_truncate :: proc(c: ^Canvas, m: Canvas_Mark) {
 	b := &c.build
-	resize(&b.segs[0], m.main)
+	resize(&b.scene.draws, m.main)
 	for i in m.segs ..< b.nsegs {
 		clear(&b.segs[i])
 	}
@@ -1185,7 +1239,7 @@ canvas_truncate :: proc(c: ^Canvas, m: Canvas_Mark) {
 	x := b_context(c)
 	kept := 0
 	for o in x.open {
-		if o.at < len(b.segs[x.seg]) {
+		if o.at < len(b_seg(b, x.seg)) {
 			x.open[kept] = o
 			kept += 1
 		}

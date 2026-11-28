@@ -22,6 +22,7 @@ Stroke_Id :: distinct u32
 Motion_Id :: distinct u32
 Lut_Id :: distinct u32
 Filter_Id :: distinct u32
+Image_Filter_Id :: distinct u32
 // A Scene's image row (Scene_Image), not the image store's Image_Id.
 Scene_Image_Id :: distinct u32
 
@@ -340,14 +341,14 @@ Scene_Markers :: struct {
 	using look: Scene_Look,
 }
 
-// `filter(source)` written into `target`, images of one size and format
-// (a target a store or frame image), at its place in the draw list, as
-// filter_image. The filter's own second input, if it has one, is a store
-// image.
+// `image_filters[filter - 1](source)` written into `target`, images of one
+// size and format (a target a store or frame image), at its place in the
+// draw list, as filter_image. The filter's own second input, if it has
+// one, is a store image. The filter is a row, so a draw stays small.
 Scene_Image_Filter :: struct {
 	target: Scene_Image_Id,
 	source: Scene_Image_Id,
-	filter: Image_Filter,
+	filter: Image_Filter_Id,
 }
 
 // What the target holds under `path` blurred by a Gaussian of `sigma` (in
@@ -446,6 +447,8 @@ Scene :: struct {
 	filter_refs:       [dynamic]Filter_Ref,
 	filter_values:     [dynamic]f32,
 	filter_images:     [dynamic]Scene_Image_Id,
+	// Image filters (Scene_Image_Filter's).
+	image_filters:     [dynamic]Image_Filter,
 	// Where a moving draw was when the shutter opened: set_motion's
 	// argument, from where it is at the middle (device space). A surface is
 	// a run of consecutive draws with the same motion, none included.
@@ -475,6 +478,7 @@ scene_init :: proc(s: ^Scene, allocator := context.allocator) {
 	s.filter_refs = make([dynamic]Filter_Ref, allocator)
 	s.filter_values = make([dynamic]f32, allocator)
 	s.filter_images = make([dynamic]Scene_Image_Id, allocator)
+	s.image_filters = make([dynamic]Image_Filter, allocator)
 	s.motions = make([dynamic]Transform2D, allocator)
 	s.bytes = make([dynamic]u8, allocator)
 }
@@ -500,6 +504,7 @@ scene_destroy :: proc(s: ^Scene) {
 	delete(s.filter_refs)
 	delete(s.filter_values)
 	delete(s.filter_images)
+	delete(s.image_filters)
 	delete(s.motions)
 	delete(s.bytes)
 	s^ = {}
@@ -529,6 +534,7 @@ scene_clear :: proc(s: ^Scene) {
 	clear(&s.filter_refs)
 	clear(&s.filter_values)
 	clear(&s.filter_images)
+	clear(&s.image_filters)
 	clear(&s.motions)
 	clear(&s.bytes)
 }
@@ -601,6 +607,12 @@ scene_add_filter :: proc(s: ^Scene, f: Filter, images: []Scene_Image_Id = nil) -
 	append(&s.filter_images, ..images)
 	append(&s.filters, row)
 	return Filter_Id(len(s.filters))
+}
+
+// An image filter (Scene_Image_Filter's) copied into the scene.
+scene_add_image_filter :: proc(s: ^Scene, f: Image_Filter) -> Image_Filter_Id {
+	append(&s.image_filters, f)
+	return Image_Filter_Id(len(s.image_filters))
 }
 
 // A motion: `opened`, where what is drawn was when the shutter opened, as
@@ -953,7 +965,10 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				}
 			}
 		case Scene_Image_Filter:
-			e = .Misplaced if !is_main else writes(s, d.target)
+			e = .Misplaced if !is_main else handle(u32(d.filter), len(s.image_filters), true)
+			if e == .None {
+				e = writes(s, d.target)
+			}
 			if e == .None {
 				e = handle(u32(d.source), len(s.images), true)
 			}

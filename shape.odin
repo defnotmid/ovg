@@ -191,6 +191,58 @@ shape_solidity :: proc(b: ^Shape_Builder, s: Solidity) {
 // Adds a path's contours under `t`. Every contour is closed, as filling
 // does (with `b.outline`, one the path leaves open stays open in the
 // outline).
+// Adds Scene path `id`'s verbs and points under `t`, as shape_add_path adds
+// a Path: each contour closed, or with `b.outline` an open one ended open;
+// a segment after a close starts a contour where the closed one started.
+shape_add_scene_path :: proc(b: ^Shape_Builder, s: ^Scene, id: Path_Id, t := TRANSFORM_IDENTITY) {
+	sp := s.paths[id - 1]
+	pts := s.points[sp.points.start:][:sp.points.count]
+	at :: #force_inline proc "contextless" (t: Transform2D, p: Vec2) -> Vec2 {
+		return transform_point(t, p.x, p.y)
+	}
+	open := false
+	start: Vec2
+	k := 0
+	for v in s.verbs[sp.verbs.start:][:sp.verbs.count] {
+		if v != .Move && v != .Close && !open {
+			shape_move_to(b, start)
+			open = true
+		}
+		switch v {
+		case .Move:
+			if open {
+				if b.outline {
+					cv.end_open(b)
+				} else {
+					shape_close(b)
+				}
+			}
+			start = at(t, pts[k])
+			shape_move_to(b, start)
+			open = true
+		case .Line:
+			shape_line_to(b, at(t, pts[k]))
+		case .Quad:
+			shape_quad_to(b, at(t, pts[k]), at(t, pts[k + 1]))
+		case .Cubic:
+			shape_cubic_to(b, at(t, pts[k]), at(t, pts[k + 1]), at(t, pts[k + 2]))
+		case .Close:
+			if open {
+				shape_close(b)
+				open = false
+			}
+		}
+		k += path_verb_points(v)
+	}
+	if open {
+		if b.outline {
+			cv.end_open(b)
+		} else {
+			shape_close(b)
+		}
+	}
+}
+
 shape_add_path :: proc(b: ^Shape_Builder, p: ^Path, t := TRANSFORM_IDENTITY) {
 	at :: proc(t: Transform2D, p: Vec2) -> Vec2 {
 		return transform_point(t, p.x, p.y)
