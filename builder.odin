@@ -59,9 +59,11 @@ Builder :: struct {
 // A font's glyphs this frame: each glyph's path row (0 not yet asked,
 // NO_GLYPH_PATH without an outline), indexed by glyph, and the glyphs set,
 // to clear when the frame ends. The rows keep their room across frames.
+// The font is named by its address, only compared: the builder keeps no
+// reference to it.
 @(private)
 Builder_Font :: struct {
-	font:  ^Font,
+	font:  uintptr,
 	paths: [dynamic]Path_Id,
 	set:   [dynamic]u32,
 }
@@ -818,7 +820,7 @@ b_glyph_path :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index) -> Path_Id {
 	b := &c.build
 	t: ^Builder_Font
 	for &x in b.fonts[:b.nfonts] {
-		if x.font == f {
+		if x.font == uintptr(f) {
 			t = &x
 			break
 		}
@@ -829,7 +831,7 @@ b_glyph_path :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index) -> Path_Id {
 		}
 		t = &b.fonts[b.nfonts]
 		b.nfonts += 1
-		t.font = f
+		t.font = uintptr(f)
 		if n := int(f.face.glyph_count); len(t.paths) < n {
 			resize(&t.paths, n)
 		}

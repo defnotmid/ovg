@@ -976,7 +976,19 @@ scene_mask_params :: proc "contextless" (s: ^Scene, m: Mask_Id, params: ^Layer_P
 scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) {
 	img := r.mask_images[m - 1]
 	rec_layer_mask_begin(ls, c)
-	scene_copy(ls, c, img)
+	if image_id_valid(img) {
+		scene_copy(ls, c, img)
+	} else {
+		// Its one reader's: drawn here, whatever the clips around it.
+		save(c)
+		reset_scissor(c)
+		set_global_alpha(c, 1)
+		set_composite_operation(c, .Source_Over)
+		pushed := len(r.pushed_layer)
+		scene_record_range(r, c, ls, s, s.masks[m - 1].draws)
+		assert(len(r.pushed_layer) == pushed)
+		restore(c)
+	}
 	rec_layer_mask_end(ls, c)
 }
 
@@ -1221,8 +1233,14 @@ scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, op
 scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene) {
 	resize(&r.mask_images, len(s.masks))
 	resize(&r.tiles, len(s.patterns))
-	named := make([]bool, len(s.masks), context.temp_allocator)
+	// How many draws and layers read each mask, and whether one does inside
+	// a group drawn in passes (non-isolated or knockout), which draws it
+	// more than once.
+	readers := make([]int, len(s.masks), context.temp_allocator)
+	in_passes := make([]bool, len(s.masks), context.temp_allocator)
 	painted := make([]bool, len(s.patterns), context.temp_allocator)
+	passes := 0
+	opens := make([dynamic]bool, 0, 16, context.temp_allocator)
 	for d in s.draws {
 		l: Scene_Look
 		#partial switch v in d {
@@ -1232,11 +1250,24 @@ scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			l = v.look
 		case Scene_Glyphs:
 			l = v.look
+		case Scene_Markers:
+			l = v.look
 		case Layer_Push:
 			l.mask = v.mask
 		}
 		if l.mask != 0 {
-			named[l.mask - 1] = true
+			readers[l.mask - 1] += 1
+			in_passes[l.mask - 1] ||= passes > 0
+		}
+		#partial switch v in d {
+		case Layer_Push:
+			grouped := !v.isolated || v.knockout
+			append(&opens, grouped)
+			passes += int(grouped)
+		case Layer_Pop:
+			if len(opens) > 0 && pop(&opens) {
+				passes -= 1
+			}
 		}
 		if l.paint != 0 {
 			if pp, ok := s.paints[l.paint - 1].(Scene_Pattern_Paint); ok {
@@ -1246,9 +1277,14 @@ scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 	}
 	// (draw start, 0 mask or 1 pattern, index)
 	order := make([dynamic][3]u32, 0, len(s.masks) + len(s.patterns), context.temp_allocator)
+	// A mask its one reader draws as it is, into that layer's own mask
+	// (bounded by the layer's window, nothing copied); one read more than
+	// once, or needing its own pass (a backdrop colour, a transfer table)
+	// or read inside a group drawn in passes, is rendered once first.
 	for mk, i in s.masks {
 		r.mask_images[i] = {}
-		if named[i] {
+		backdrop := mk.read != .Alpha && mk.backdrop != {}
+		if readers[i] > 1 || readers[i] == 1 && (mk.lut != 0 || backdrop || in_passes[i]) {
 			append(&order, [3]u32{mk.draws.start, 0, u32(i)})
 		}
 	}
