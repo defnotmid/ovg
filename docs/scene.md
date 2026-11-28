@@ -625,6 +625,77 @@ replay-free compile, with the renders as step 2's and memory no worse.
 Paint rows shared across draws of one paint come later, as a flat array
 indexed by paint.
 
+**Measured (built: geometry from Scene verbs and points, 56-byte draws,
+main written once, a per-font glyph table).** Against v0.1.16 on real
+consumers, total time is within about 1%: onimite v0.1.12's renders within
+noise, odpdf's hayro corpus 4.08 to 4.12 s and Rainier 677 to 676 ms, a UI
+frame's GPU total the same and its software total 1% longer. Memory grows
+where the Scene is held beside the Recorder's tables (Rainier 400 to 423
+MB peak, hayro 153 to 164 MB), which step 4 takes back. The bench's SVG
+scene recording stays above (0.91 to 1.60 ms) and is tracked, not gated:
+no consumer's total shows it. **The margin, decided:** canvas callers'
+total time within about 2% of v0.1.16 on the real consumers. Measuring
+them found what the bench did not: a radial paint's focal circle moved by
+SVG's rule on the way back to a canvas paint (PDF cones drew as centred
+radials), and draws under a path clip with no scissor visiting the whole
+raster (the software backend now cuts draws to their clip's cell).
+
+The paint form needs no new type: a row from a `Scene_Paint` is the
+canvas `Paint`'s row. What costs is a row per draw, which step 4 removes.
+
+### Step 4: a paint row per Scene paint
+
+A backend paint row (`Params`, 14 vectors, 224 bytes) mixes the paint with
+three things that belong to the draw: the scissor (rows 0-2 and 8), the
+clip (the `.w` lanes of rows 0-4) and the opacity (multiplied into the
+colours and the image tint). So every draw makes its own row, even where
+its paint is the same as the last draw's: Rainier's 111k rows, about 25 MB,
+and the same again in the backends' copy.
+
+Step 4 splits them:
+
+- **Paint rows, one per Scene paint** (and per drawing mode where
+  `scene_record` changes a paint: an uncoloured pattern cell's white, a
+  knockout's shape pass, a cell's base transform): the paint matrix in
+  drawing coordinates, the colours as the paint has them, type, spread,
+  focal point, image fields, and the image or ramp it samples. Made when a
+  draw first names the paint, then named by every draw of it: `scene_record`
+  keeps a flat array indexed by paint id, each entry the row and the mode
+  it was made in.
+- **State rows, one per run of draws under the same state:** five
+  vectors, 80 bytes: the scissor's inverse matrix (rows 0-2, `.xyz`), the
+  clip (row 0 `.w`: 1 clipped, -1 cut away, 0 none) and its cell (rows 1-2
+  `.w`, row 4 `.yz`), the scissor's extent and ramp scale (row 3), the
+  opacity (row 4 `.x`). A draw takes the last row when its state is the
+  same; the clip seal writes the cells into them.
+- **An instance names both.** The GPU instance gains a `uvec4 state`
+  (only `.x` read): std430 pads the struct to 112 bytes, and
+  `Shader_Instance` gets the same field, so the strides match. The
+  `States` buffer is declared before `#ifdef MOTION`, so a still variant
+  binds Shapes, Members, Paints and States and a motion variant adds
+  Motions last. The shape units read scissor and clip from the state row
+  and multiply the opacity into the colour they compute; the software
+  backend's fast paths read both rows.
+
+Rows are shared by identity, not by value: a Scene caller names one paint
+for every draw of it (odpdf's adapter, one per colour or gradient it
+sets), and a canvas caller shares through `Paint_Slot`, which keeps the
+row a slot made. Nothing interns paints by comparing them, which would be
+a cache.
+
+Filters and the software backend's quads keep their 14-vector uniform
+blocks as they are. The paint row keeps 14 vectors at first, its scissor
+and clip lanes unused by shape draws; giving paint rows only the 10
+vectors a paint uses, and filters their own block, is a layout change
+measured on its own after.
+
+Its gate: parity on Vulkan and Metal, and the renders within one level of
+step 3's, each difference listed with its cause. Applying the opacity
+after the paint, rather than inside its colours and ramp, can round a
+level differently (an 8-bit ramp no longer holds the opacity). Memory and
+recording time are measured on the bench, odpdf, onimite and a UI frame
+against step 3.
+
 ## Backends
 
 **GPU (SDL_GPU).** Compiling a Scene builds:
