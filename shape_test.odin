@@ -408,8 +408,6 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 		proc(c: ^Canvas) {reset_scissor(c)},
 		proc(c: ^Canvas) {set_global_alpha(c, 1)},
 		proc(c: ^Canvas) {set_composite_operation(c, .Source_Over)},
-		proc(c: ^Canvas) {set_composite_blend_func(c, .One, .One_Minus_Src_Alpha)},
-		proc(c: ^Canvas) {set_composite_blend_func_separate(c, .One, .One_Minus_Src_Alpha, .One, .One_Minus_Src_Alpha)},
 		proc(c: ^Canvas) {save(c); restore(c)},
 		proc(c: ^Canvas) {reset(c)},
 		proc(c: ^Canvas) {set_size(c, 20, 20)},

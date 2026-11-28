@@ -212,16 +212,6 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 	paint_rows_stale(c)
 }
 
-set_composite_blend_func :: proc "contextless" (c: ^Canvas, src, dst: Blend_Factor) {
-	state(c).composite_operation = {src, dst, src, dst}
-	paint_rows_stale(c)
-}
-
-set_composite_blend_func_separate :: proc "contextless" (c: ^Canvas, src_rgb, dst_rgb, src_alpha, dst_alpha: Blend_Factor) {
-	state(c).composite_operation = {src_rgb, dst_rgb, src_alpha, dst_alpha}
-	paint_rows_stale(c)
-}
-
 // Directs subsequent drawing to `target` (`nil` = screen), whose top-left
 // pixel is at `origin` in drawing coordinates. With motion blur the screen
 // keeps the frame's velocity; an image keeps none.

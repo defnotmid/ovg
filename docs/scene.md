@@ -777,9 +777,9 @@ and parity. Each is released on its own.
    - Markers (`fill_markers`, `draw_markers`): a `Scene_Markers` draw
      naming a range of marker instances, as a run names its glyphs, so a
      backend keeps drawing them as one instanced batch.
-   - Custom blend factors (`set_composite_blend_func`): `Scene_Blend` keeps
-     its zero value (source-over, Normal); a look names a row of a blend
-     factor table instead (0: none), so the usual look stays small.
+   - Custom blend factors: removed instead. Nothing called
+     `set_composite_blend_func` or its separate form outside one test, so
+     a Scene blends by Porter-Duff operation and blend mode only.
    - Rotated scissors become `Clip_Path` (exact coverage, not the
      scissor's one-pixel ramp along each rotated axis). Scissors have a
      second difference: a canvas scissor set before `layer_push` also cuts
