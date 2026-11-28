@@ -4,6 +4,8 @@ import "base:runtime"
 import "core:math"
 import "core:slice"
 
+import cv "deps:ocurves"
+
 // A Scene recorded onto a canvas, through its layer stack, so that either
 // backend draws it with today's machinery (docs/scene.md, staging step 4).
 // What this path can't yet draw exactly is rejected whole, before anything
@@ -74,12 +76,21 @@ Scene_Renderer :: struct {
 	bounded:     [dynamic]Image_Id,
 	// How each image's paints read it (temp, for one record).
 	reads:       []Scene_Image_Read,
+	// Per path, its glyph words once built (scene_glyph_words; temp, for
+	// one record).
+	glyph_words: []Scene_Glyph_Words,
 	// Motion blur, when the scene has motion and the canvas records it:
 	// the surface the last draw started (its Motion_Id plus 1, 0 before
 	// the first) and the motion set for it.
 	moving:      bool,
 	surface:     u32,
 	motion:      Shape_Motion,
+}
+
+@(private)
+Scene_Glyph_Words :: struct {
+	glyph: Frame_Glyph,
+	built: bool,
 }
 
 // A pattern cell's tile: its image and size in pixels, and the map from
@@ -210,6 +221,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 	clear(&r.bounded)
 	r.alpha_pass, r.shape_pass = false, false
 	r.moving, r.surface = len(s.motions) > 0 && c.motion_blur, 0
+	r.glyph_words = nil
 	scene_render_masks(r, c, ls, s)
 	scene_record_range(r, c, ls, s, s.main)
 	restore(c)
@@ -316,11 +328,12 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 			// Porter-Duff operation yet; no hairline pen for runs yet.
 			ok = look(s, v.look) && (v.blend.op == .Source_Over || v.mask == 0 && v.blend.mode == .Normal)
 			if ok && v.stroke != 0 {
+				// A stroked run reads its glyphs' paths: no kept shapes.
 				ok = !s.strokes[v.stroke - 1].hairline
-			}
-			run := s.runs[v.run - 1]
-			for g in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
-				ok &&= !kept(s, g.path)
+				run := s.runs[v.run - 1]
+				for g in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
+					ok &&= !kept(s, g.path)
+				}
 			}
 		case Clip_Push:
 			#partial switch c in v.shape {
@@ -677,6 +690,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					line_join      = style.join,
 					dash           = s.dashes[style.dashes.start:][:style.dashes.count],
 					dash_offset    = style.dash_phase,
+					path_length    = style.path_length,
 				}
 				set_transform(c, t)
 				rec_stroke_path(c, &r.path, p)
@@ -851,6 +865,31 @@ scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 	save(c)
 	reset_transform(c)
 	reset_scissor(c)
+}
+
+// Glyph path `id` (a path, not a kept shape) as words of the frame, built
+// once a record as a font that keeps no shapes builds its glyphs
+// (frame_glyph): in the glyph's units, at the glyphs' default tolerance.
+@(private = "file")
+scene_glyph_words :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Path_Id) -> (Frame_Glyph, bool) {
+	if len(r.glyph_words) != len(s.paths) {
+		r.glyph_words = make([]Scene_Glyph_Words, len(s.paths), context.temp_allocator)
+	}
+	gw := &r.glyph_words[id - 1]
+	if !gw.built {
+		gw.built = true
+		scene_path_into(s, id, &r.glyph)
+		b := &c.scratch.builder
+		shape_builder_reset(b)
+		b.tol = 0
+		shape_add_path(b, &r.glyph)
+		start := len(c.shape_words)
+		if origin, extent, ok := cv.pieces_append(b, &c.shape_words); ok {
+			words := c.shape_words[start:]
+			gw.glyph = {words = {u32(start), u32(len(words))}, local = {extent, 0, 0, extent, origin.x, origin.y}, bounds = words_bounds(words)}
+		}
+	}
+	return gw.glyph, gw.glyph.words.count > 0
 }
 
 // Motion blur: a draw with motion `m` starts a surface where the motion
@@ -1312,10 +1351,10 @@ scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 	}
 }
 
-// A glyph run's coverage is the union of its glyphs': an opaque solid run
-// draws its glyphs directly (overlapping opaque coverage of one colour is
-// their union); any other paints its bounds through an alpha mask of the
-// glyphs, so it paints once wherever glyphs overlap.
+// A glyph run's coverage is the union of its glyphs': a filled run draws
+// as canvas text does (a group where it is translucent); a stroked run
+// paints its bounds through an alpha mask of the glyphs' strokes, so it
+// paints once wherever they overlap.
 @(private = "file")
 scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, g: Scene_Glyphs) {
 	g := g
@@ -1340,17 +1379,32 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 		return
 	}
 	rt := scene_xf(r, s, run.transform)
-	solid, is_solid := s.paints[g.paint - 1].(Scene_Solid)
-	direct := g.stroke == 0 && (r.shape_pass || is_solid && solid.color[3] >= 1) && g.opacity >= 1 && g.mask == 0 && scene_mode(r, g.blend.mode) == .Normal
-	if direct {
-		p := scene_canvas_paint(r, s, g.paint, rt)
-		save(c)
-		set_transform(c, rt)
-		for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
-			scene_path_into(s, gl.path, &r.glyph, s.transforms[gl.transform - 1])
-			rec_fill_path(c, &r.glyph, p)
-		}
-		restore(c)
+	if g.stroke == 0 {
+		// As canvas text: each glyph an instance of the run's paint row, a
+		// translucent run one group (Cmd_Draw_Shapes.group) that paints
+		// once where glyphs overlap; a mask or blend mode through a layer.
+		scene_record_look(r, c, ls, s, g.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
+			g := d.(Scene_Glyphs)
+			run := s.runs[g.run - 1]
+			rt := scene_xf(r, s, run.transform)
+			p := scene_canvas_paint(r, s, g.paint, rt)
+			p.fill_rule = .Non_Zero
+			set_transform(c, rt)
+			cmd, row := shape_paint(c, p)
+			group: u32
+			if !paint_opaque(c, p) {
+				group = row + 1
+				row = solid_paint(c, {1, 1, 1, 1})
+			}
+			for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
+				local := s.transforms[gl.transform - 1]
+				if sh := s.paths[gl.path - 1].shape; sh != nil {
+					push_shape_at(c, cmd, sh, local, row, .Non_Zero, group)
+				} else if fg, ok := scene_glyph_words(r, c, s, gl.path); ok {
+					push_words_at(c, cmd, fg, local, row, .Non_Zero, group)
+				}
+			}
+		}, g)
 		return
 	}
 	// The run's device bounds, filled with the paint through the glyphs.

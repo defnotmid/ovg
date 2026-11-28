@@ -72,6 +72,8 @@ Recorder :: struct {
 	motion_blur:           bool,
 	motions:               [dynamic]Shape_Motion,
 	nearness:              f32,
+	// The last saved state's State.serial.
+	serial:                u32,
 	// The generation of the paint rows Paint_Slots hold: a change of what
 	// a row bakes in (state, target, an image's info, frame) starts the
 	// next. Each canvas_init starts an epoch of its own (its high bits), so
@@ -151,7 +153,10 @@ state :: #force_inline proc "contextless" (c: ^Recorder) -> ^State {
 }
 
 save :: proc(c: ^Recorder) {
-	append(&c.states, state(c)^)
+	s := state(c)^
+	c.serial += 1
+	s.serial = c.serial
+	append(&c.states, s)
 }
 
 restore :: proc(c: ^Recorder) {
@@ -217,6 +222,7 @@ set_global_alpha :: proc "contextless" (c: ^Recorder, alpha: f32) {
 
 set_composite_operation :: proc "contextless" (c: ^Recorder, op: Composite_Operation) {
 	state(c).composite_operation = composite_state_from_op(op)
+	state(c).operation = op
 	paint_rows_stale(c)
 }
 

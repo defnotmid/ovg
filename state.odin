@@ -33,6 +33,13 @@ State :: struct {
 	// The clip draws are cut to (clip_path): one-based in the frame's clips,
 	// 0 for none.
 	clip:                u32,
+	// What a canvas builds Scenes from (builder.odin): the Porter-Duff
+	// operation `composite_operation` is, where the shutter had what is
+	// drawn when it opened (set_motion's argument), and a number no other
+	// saved state has, so a clip can tell when its state is gone.
+	operation:           Composite_Operation,
+	opened:              Transform2D,
+	serial:              u32,
 }
 
 default_state :: proc "contextless" () -> State {
@@ -43,5 +50,6 @@ default_state :: proc "contextless" () -> State {
 		alpha = 1,
 		// Still, the frame's first surface.
 		motion = {nearness = 1},
+		opened = TRANSFORM_IDENTITY,
 	}
 }

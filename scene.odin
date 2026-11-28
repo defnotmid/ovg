@@ -56,6 +56,9 @@ Scene_Stroke_Style :: struct {
 	miter_limit: f32,
 	dashes:      Range,
 	dash_phase:  f32,
+	// When > 0, the dashes and phase are fractions of this length rather
+	// than path units (SVG pathLength).
+	path_length: f32,
 	hairline:    bool,
 }
 
