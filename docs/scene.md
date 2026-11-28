@@ -595,31 +595,35 @@ compiles the Scene without the recorder's second copy.
 ### Step 3: compile the Scene, no replay
 
 Step 2 records each Scene by replaying it through the Recorder's drawing
-calls: paths go back to `Path`, paints back to `Paint`, and every draw makes
-its own paint row (the slots that shared rows on the canvas can't, as each
-draw sets its transform). Profiled on the bench's SVG scene (recording
-doubles, 0.92 to 1.84 ms): a paint row per draw 14%, the round trips' copies
-about 11%, the builder's glyph and transform rows 11%.
+calls, so every canvas frame converts its data twice: the builder copies
+paths into Scene verbs and points and paints into Scene paints, then the
+replay turns them back into `Path` and `Paint` for calls that build words
+and paint rows from those. On the bench's SVG scene recording doubles
+(0.92 to 1.84 ms). The paint row per draw it also shows was already
+v0.1.16's (the canvas made one per draw; Rainier's 111k rows are that), so
+it isn't step 2's cost; a cache of rows by paint was tried and measured
+slower (2.3 ms), as nearly every paint there is drawn once.
 
-Step 3 compiles the Scene straight into the backend's tables (today's
-`Frame`: commands, paint rows, instances, words), with the layer, mask,
-clip and target planning `scene_record` does now, but without calling the
-Recorder's public drawing procs:
+Step 3 makes one form of each kind of data flow from the builder to the
+backend's tables, with no conversion back:
 
-- one paint row per Scene paint and state it is drawn under (look opacity,
-  operation, scissor, clip), made when a draw first needs it;
-- instances straight from Scene draws: a kept shape as it is, a path's
-  words built once per path row (a path drawn twice is built once), glyphs
-  as the frame glyph words they are today;
-- the builder keeps a per-font glyph table for the frame (glyph to path
-  row, indexed, not searched) and one transform row per run with each
-  glyph's offset and scale, as glyph runs are, rather than a row per glyph;
-- `Frame` stays the backends' input for now; the Recorder's drawing calls
-  go once nothing calls them.
+- **Geometry:** words are built from Scene verbs and points (and kept
+  shapes and glyph words as they are). A canvas `Path` is read once, into
+  the Scene; nothing turns it back into a `Path`.
+- **Paint:** a backend paint row is made from a `Scene_Paint` and the state
+  it's drawn under. A canvas `Paint` is converted once, into the Scene; the
+  layer and mask machinery's own paints take the same form.
+- **Planning:** the layer, mask, clip and target planning `scene_record`
+  does now stays, reading the Scene's tables directly. `Frame` stays the
+  backends' input for now; the Recorder's drawing calls go once nothing
+  calls them.
 
-The gate is v0.1.16, not step 2: renders as step 2's (SVG byte-identical,
-Lottie's rotated precomp edges exact), recording at or under v0.1.16's on
-the bench, odpdf's pages, onimite's suite and a UI frame, memory included.
+Callers that build Scenes themselves (odpdf; svg and Lottie later) skip
+the canvas's copy. For canvas callers that copy is the Scene's cost; how
+far canvas recording may sit above v0.1.16 is decided from the measured
+replay-free compile, with the renders as step 2's and memory no worse.
+Paint rows shared across draws of one paint come later, as a flat array
+indexed by paint.
 
 ## Backends
 
