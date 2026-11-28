@@ -479,3 +479,167 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 	flush(c)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "differs from the canvas's")
 }
+
+// Target brackets: a frame image drawn, read repeating and nearest (as a
+// pattern tile is), drawn into again and read again; a store image drawn
+// into over what it holds and read between. The canvas draws the same into
+// a pattern tile and through set_render_target.
+@(test)
+test_scene_targets_match_canvas :: proc(t: ^testing.T) {
+	W, H :: 40, 32
+	scene_t, canvas_t: Effects_Target
+	effects_open(&scene_t, W, H)
+	defer effects_close(&scene_t)
+	effects_open(&canvas_t, W, H)
+	defer effects_close(&canvas_t)
+	grey: [12 * 12 * 4]u8
+	for &b in grey {
+		b = 128
+	}
+	s_store, _ := create_image(&scene_t.canvas, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
+	c_store, _ := create_image(&canvas_t.canvas, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
+	tri := [3]Vec2{{1, 1}, {7, 2}, {3, 7}}
+	bar := [4]Vec2{{0, 5}, {8, 5}, {8, 6.5}, {0, 6.5}}
+	disc := [4]Vec2{{2, 2}, {10, 3}, {9, 10}, {3, 9}}
+	left := [4]Vec2{{0, 0}, {20, 0}, {20, 32}, {0, 32}}
+	right := [4]Vec2{{20, 0}, {40, 0}, {40, 32}, {20, 32}}
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	tile := scene_add_image(&s, Frame_Image{8, 8, .RGBA8_Premul})
+	store := scene_add_image(&s, s_store)
+	red := scene_look(scene_add_paint(&s, Scene_Solid{{0.9, 0.1, 0.1, 0.9}}))
+	green := scene_look(scene_add_paint(&s, Scene_Solid{{0, 0.6, 0, 0.6}}))
+	tile_paint := scene_look(scene_add_paint(&s, Scene_Image_Paint{image = tile, transform = scene_add_transform(&s, {8, 0, 0, 8, 0, 0}), sampling = .Nearest, repeat = {.X, .Y}, tint = {1, 1, 1, 1}}))
+	store_paint := scene_look(scene_add_paint(&s, Scene_Image_Paint{image = store, transform = scene_add_transform(&s, {24, 0, 0, 24, 20, 4}), tint = {1, 1, 1, 1}}))
+	scene_draw(&s, Target_Push{tile})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, tri[:]), transform = id, look = red})
+	scene_draw(&s, Target_Pop{})
+	scene_draw(&s, Target_Push{store})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, disc[:]), transform = id, look = red})
+	scene_draw(&s, Target_Pop{})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, left[:]), transform = id, look = tile_paint})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, right[:]), transform = id, look = store_paint})
+	scene_draw(&s, Target_Push{tile})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, bar[:]), transform = id, look = green})
+	scene_draw(&s, Target_Pop{})
+	scene_draw(&s, Target_Push{store})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, bar[:]), transform = id, look = green})
+	scene_draw(&s, Target_Pop{})
+	half := scene_add_transform(&s, {1, 0, 0, 1, 0, 16})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {20, 0}, {20, 16}, {0, 16}}), transform = half, look = tile_paint})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{20, 0}, {40, 0}, {40, 16}, {20, 16}}), transform = half, look = store_paint})
+	p := effects_record(&scene_t, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+
+	c := &canvas_t.canvas
+	ls := &canvas_t.layers
+	q: Path
+	path_init(&q)
+	defer path_destroy(&q)
+	fill :: proc(c: ^Canvas, q: ^Path, pts: []Vec2, p: Paint) {
+		effects_path(q, pts)
+		fill_path(c, q, p)
+	}
+	redp, greenp := paint_color({1, 0.1 / 0.9, 0.1 / 0.9, 0.9}), paint_color({0, 1, 0, 0.6})
+	layer_stack_begin(ls, c, W, H)
+	img := layer_pattern_begin(ls, c, 8, 8)
+	fill(c, &q, tri[:], redp)
+	layer_pattern_end(ls, c)
+	set_render_target(c, c_store)
+	fill(c, &q, disc[:], redp)
+	set_render_target(c, nil)
+	tp := paint_image_tint(img, 0, 0, 1, 1, 0, {1, 1, 1, 1})
+	tp.transform = {8, 0, 0, 8, 0, 0}
+	sp := paint_image_tint(c_store, 0, 0, 1, 1, 0, {1, 1, 1, 1})
+	sp.transform = {24, 0, 0, 24, 20, 4}
+	fill(c, &q, left[:], tp)
+	fill(c, &q, right[:], sp)
+	set_render_target(c, img)
+	fill(c, &q, bar[:], greenp)
+	set_render_target(c, nil)
+	set_render_target(c, c_store)
+	fill(c, &q, bar[:], greenp)
+	set_render_target(c, nil)
+	save(c)
+	translate(c, 0, 16)
+	tp.transform = {8, 0, 0, 8, 0, -16}
+	sp.transform = {24, 0, 0, 24, 20, -12}
+	fill(c, &q, {{0, 0}, {20, 0}, {20, 16}, {0, 16}}, tp)
+	fill(c, &q, {{20, 0}, {40, 0}, {40, 16}, {20, 16}}, sp)
+	restore(c)
+	layer_stack_end(ls, c)
+	flush(c)
+	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "differs from the canvas's")
+	// The tile repeats: its first row's red at x 2 and again at x 10.
+	at :: proc(px: []u8, x, y: int) -> [4]u8 {return (^[4]u8)(&px[(y * W + x) * 4])^}
+	testing.expect_value(t, at(scene_t.backend.pixels[:], 10, 1), at(scene_t.backend.pixels[:], 2, 1))
+}
+
+// What the check and scene_record refuse among target brackets.
+@(test)
+test_scene_targets_rejected :: proc(t: ^testing.T) {
+	tg: Effects_Target
+	effects_open(&tg, 8, 8)
+	defer effects_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	begin :: proc(s: ^Scene) -> (id: Transform_Id, square: Path_Id, frame: Scene_Image_Id, reader: Scene_Look) {
+		scene_clear(s)
+		id = scene_add_transform(s, TRANSFORM_IDENTITY)
+		square = effects_polygon(s, {{0, 0}, {4, 0}, {4, 4}, {0, 4}})
+		frame = scene_add_image(s, Frame_Image{4, 4, .RGBA8_Premul})
+		reader = scene_look(scene_add_paint(s, Scene_Image_Paint{image = frame, transform = id, tint = {1, 1, 1, 1}}))
+		return
+	}
+	// A frame image read before it is drawn, and inside its own bracket.
+	id, square, frame, reader := begin(&s)
+	scene_draw(&s, Scene_Fill{path = square, transform = id, look = reader})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Dependency_Order, .Draws, 0})
+	id, square, frame, reader = begin(&s)
+	scene_draw(&s, Target_Push{frame})
+	scene_draw(&s, Scene_Fill{path = square, transform = id, look = reader})
+	scene_draw(&s, Target_Pop{})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Dependency_Order, .Draws, 1})
+	// A bracket into a view, one inside a bracket of the same image, one
+	// in a mask's draws, and a layer closed by a Target_Pop.
+	id, square, frame, reader = begin(&s)
+	px := [4]u8{}
+	view := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
+	scene_draw(&s, Target_Push{view})
+	scene_draw(&s, Target_Pop{})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+	id, square, frame, reader = begin(&s)
+	scene_draw(&s, Target_Push{frame})
+	scene_draw(&s, Target_Push{frame})
+	scene_draw(&s, Target_Pop{})
+	scene_draw(&s, Target_Pop{})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 1})
+	id, square, frame, reader = begin(&s)
+	r := scene_add_draws(&s, {Target_Push{frame}, Target_Pop{}})
+	append(&s.masks, Scene_Mask{draws = r})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+	id, square, frame, reader = begin(&s)
+	scene_draw(&s, Target_Push{frame})
+	scene_draw(&s, Layer_Push{opacity = 1})
+	scene_draw(&s, Target_Pop{})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Unbalanced, .Draws, 2})
+	// A frame image of no size.
+	id, square, frame, reader = begin(&s)
+	scene_add_image(&s, Frame_Image{0, 4, .RGBA8_Premul})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Invalid_Image, .Images, 1})
+	// scene_record: a bracket inside a layer; a frame image read with
+	// mip levels.
+	id, square, frame, reader = begin(&s)
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true})
+	scene_draw(&s, Target_Push{frame})
+	scene_draw(&s, Target_Pop{})
+	scene_draw(&s, Layer_Pop{})
+	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 1})
+	id, square, frame, reader = begin(&s)
+	s.paints[reader.paint - 1] = Scene_Image_Paint{image = frame, transform = id, sampling = .Area, tint = {1, 1, 1, 1}}
+	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Images, 0})
+}

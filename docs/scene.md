@@ -205,8 +205,17 @@ carries maps to it.
 Scene_Image :: union {
 	Image_Id,          // persistent: in the backend's store, for UI assets and GPU textures
 	Pixel_View,        // borrowed for this render: format, data, width, height, stride
+	Frame_Image,       // made for this render: width, height, RGBA8_Premul or RGBA16F
 }
 ```
+
+An image paint says how it reads its image: sampled (`Linear`, `Nearest`,
+`Area`) and repeated along X, Y or both (clamped otherwise). Every paint of
+one image reads it the same way, and a store image's flags must say it.
+
+A frame image is drawn by `Target_Push` / `Target_Pop` brackets in `main`
+(see Drawing into images) and read only after one: the backend allocates it
+and shares its memory by lifetime, and nothing of it outlives the render.
 
 Formats say what they mean (today's Gray8 samples as an alpha mask, and a
 caller with an opaque grey scan stores it as RGBA, 4 times larger):
@@ -276,6 +285,8 @@ Draw :: union {
 	External,    // the host's callback (today's run_external, 3D interop)
 	Image_Filter,  // an Image_Filter from one store image into another (today's filter_image)
 	Backdrop_Blur, // the target under a path blurred and filled back in (today's layer_backdrop_blur)
+	Target_Push,   // the draws to the matching pop go into a store or frame image
+	Target_Pop,
 }
 ```
 
@@ -727,7 +738,9 @@ and parity. Each is released on its own.
    a frame was built first and measured: 381 clips on a topographic map
    held 190 Mpx (1.9 GB) at once, so images go by lifetime instead. R8
    images, a quarter of the memory, wait for Gray8 render targets.
-3. **Drawing into images (for review).** Apps draw into images every
+3. **Drawing into images.** Decided: A, and built (`Frame_Image`,
+   `Target_Push`, `Target_Pop`; brackets begin where no clip or layer is
+   open, for now). Apps draw into images every
    frame (`set_render_target`, `layer_image_begin`, pattern tiles) and read
    them later in the same frame, while a Scene draws into one target. The
    canvas can't build Scenes until a Scene can say "these draws go into
@@ -774,7 +787,7 @@ and parity. Each is released on its own.
      only its composite; the two differ where a blur or filter spreads
      across the scissor's edge. The builder keeps the canvas's meaning by
      putting the clip inside the layer as well, or the canvas takes the
-     Scene's meaning (needs your call).
+     Scene's meaning. Decided: the builder keeps the canvas's meaning.
    - `filter_image`, `layer_backdrop_blur` and hairlines of kept shapes:
      done, as `Scene_Image_Filter`, `Scene_Backdrop_Blur` and a hairline
      `Scene_Stroke` of a kept path; markers as `Scene_Markers`.

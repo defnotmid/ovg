@@ -72,6 +72,8 @@ Scene_Renderer :: struct {
 	layer_ops:   [dynamic]Composite_Operation,
 	// The open bounded images, innermost last.
 	bounded:     [dynamic]Image_Id,
+	// How each image's paints read it (temp, for one record).
+	reads:       []Scene_Image_Read,
 	// Motion blur, when the scene has motion and the canvas records it:
 	// the surface the last draw started (its Motion_Id plus 1, 0 before
 	// the first) and the motion set for it.
@@ -154,15 +156,15 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 	if p := scene_record_supported(s); p.error != .None {
 		return p
 	}
-	// Images: a store image as it is (sampling as its flags say, which
-	// must be what its paints ask); a view uploaded for this render,
-	// sampling as its paints ask.
-	sampling, _, _ := scene_sampling(s)
+	// Images: a store image as it is (sampled and wrapped as its flags
+	// say, which must be what its paints ask); a view uploaded for this
+	// render and a frame image made at its first bracket, as their paints
+	// ask.
+	reads, _, _ := scene_sampling(s)
 	for img, i in s.images {
-		if id, stored := img.(Image_Id); stored {
+		if id, stored := img.(Image_Id); stored && reads[i].named {
 			info, _ := image_info(c, id)
-			has := Image_Sampling.Nearest if .Nearest in info.flags else .Area if .Generate_Mipmaps in info.flags else .Linear
-			if has != sampling[i] {
+			if scene_image_flags(reads[i]) != info.flags & {.Nearest, .Generate_Mipmaps, .Repeat_X, .Repeat_Y} {
 				return {.Unsupported, .Images, i}
 			}
 		}
@@ -173,9 +175,12 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 		case Image_Id:
 			append(&r.images, v)
 		case Pixel_View:
-			append(&r.images, scene_upload(r, c, v, sampling[i]))
+			append(&r.images, scene_upload(r, c, v, reads[i]))
+		case Frame_Image:
+			append(&r.images, Image_Id{})
 		}
 	}
+	r.reads = reads
 	// A blend mode reads the target as an image: then the frame is drawn
 	// in a root layer.
 	root := false
@@ -230,7 +235,7 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 	// Motion and filters inside a group drawn in passes (non-isolated,
 	// knockout, or under a Porter-Duff operation) would be drawn more than
 	// once: not yet. Programs and external calls go outside every layer.
-	Open :: enum u8 {Rect, Path_Clip, Isolated, Bounded, Group, Knockout}
+	Open :: enum u8 {Rect, Path_Clip, Target, Isolated, Bounded, Group, Knockout}
 	opens := make([dynamic]Open, 0, 16, context.temp_allocator)
 	inside, passes, layers := 0, 0, 0
 	for d, k in s.draws {
@@ -258,6 +263,13 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 			if layers > 0 {
 				return {.Unsupported, .Draws, k}
 			}
+		case Target_Push:
+			// A bracket begins where nothing but brackets is open.
+			for o in opens {
+				if o != .Target {
+					return {.Unsupported, .Draws, k}
+				}
+			}
 		}
 		if inside > 0 && l.blend.op != .Source_Over {
 			return {.Unsupported, .Draws, k}
@@ -278,7 +290,9 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 		case Clip_Push:
 			_, rect := v.shape.(Clip_Rect)
 			append(&opens, Open.Rect if rect else .Path_Clip)
-		case Layer_Pop, Clip_Pop:
+		case Target_Push:
+			append(&opens, Open.Target)
+		case Layer_Pop, Clip_Pop, Target_Pop:
 			if len(opens) > 0 {
 				o := pop(&opens)
 				inside -= int(o >= .Group)
@@ -360,7 +374,7 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 				}
 			case Scene_Clear:
 				return {.Unsupported, .Draws, int(k)}
-			case Clip_Pop, Layer_Pop, Scene_Program, Scene_External, Scene_Image_Filter, Scene_Backdrop_Blur:
+			case Clip_Pop, Layer_Pop, Scene_Program, Scene_External, Scene_Image_Filter, Scene_Backdrop_Blur, Target_Push, Target_Pop:
 			}
 			if !has_look || l.paint == 0 {
 				continue
@@ -380,35 +394,70 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 	}
 	// Sampling is an image's here: every paint of an image must ask for the
 	// same, and a stored image must already sample that way.
-	if _, i, ok := scene_sampling(s); !ok {
+	reads, i, ok := scene_sampling(s)
+	if !ok {
 		return {.Unsupported, .Paints, i}
+	}
+	// A frame image is drawn, not uploaded: no mip levels for it yet.
+	for img, k in s.images {
+		if _, made := img.(Frame_Image); made && reads[k].sampling == .Area {
+			return {.Unsupported, .Images, k}
+		}
 	}
 	return {}
 }
 
-// The sampling each image is drawn with (Linear when no paint names it),
-// or false and the first paint that disagrees with another of its image.
+// How an image's paints read it: sampled and wrapped one way (Linear and
+// clamped when no paint names it).
+@(private)
+Scene_Image_Read :: struct {
+	named:    bool,
+	sampling: Image_Sampling,
+	repeat:   Image_Repeat,
+}
+
+// How each image is read, or false and the first paint that disagrees
+// with another of its image.
 @(private = "file")
-scene_sampling :: proc(s: ^Scene) -> (sampling: []Image_Sampling, bad: int, ok: bool) {
-	sampling = make([]Image_Sampling, len(s.images), context.temp_allocator)
-	named := make([]bool, len(s.images), context.temp_allocator)
+scene_sampling :: proc(s: ^Scene) -> (reads: []Scene_Image_Read, bad: int, ok: bool) {
+	reads = make([]Scene_Image_Read, len(s.images), context.temp_allocator)
 	for p, i in s.paints {
 		ip, is_image := p.(Scene_Image_Paint)
 		if !is_image {
 			continue
 		}
 		k := int(ip.image) - 1
-		if named[k] && sampling[k] != ip.sampling {
+		if reads[k].named && (reads[k].sampling != ip.sampling || reads[k].repeat != ip.repeat) {
 			return nil, i, false
 		}
-		named[k], sampling[k] = true, ip.sampling
+		reads[k] = {true, ip.sampling, ip.repeat}
 	}
-	return sampling, 0, true
+	return reads, 0, true
+}
+
+// The image flags that read an image as `read` says.
+@(private = "file")
+scene_image_flags :: proc "contextless" (read: Scene_Image_Read) -> Image_Flags {
+	flags: Image_Flags
+	switch read.sampling {
+	case .Linear:
+	case .Nearest:
+		flags += {.Nearest}
+	case .Area:
+		flags += {.Generate_Mipmaps}
+	}
+	if .X in read.repeat {
+		flags += {.Repeat_X}
+	}
+	if .Y in read.repeat {
+		flags += {.Repeat_Y}
+	}
+	return flags
 }
 
 // A borrowed view as an image of this render, in the format it says.
 @(private = "file")
-scene_upload :: proc(r: ^Scene_Renderer, c: ^Canvas, v: Pixel_View, sampling: Image_Sampling) -> Image_Id {
+scene_upload :: proc(r: ^Scene_Renderer, c: ^Canvas, v: Pixel_View, read: Scene_Image_Read) -> Image_Id {
 	src := Image_Source{width = v.width, height = v.height, data = v.data, row_stride = v.stride}
 	flags: Image_Flags
 	switch v.format {
@@ -437,13 +486,7 @@ scene_upload :: proc(r: ^Scene_Renderer, c: ^Canvas, v: Pixel_View, sampling: Im
 		src.format = .RGBA16F
 		flags = {.Premultiplied}
 	}
-	switch sampling {
-	case .Linear:
-	case .Nearest:
-		flags += {.Nearest}
-	case .Area:
-		flags += {.Generate_Mipmaps}
-	}
+	flags += scene_image_flags(read)
 	id, err := create_image(c, src, flags)
 	if err != nil {
 		return {}
@@ -766,6 +809,11 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			run_external(c, v.fn, v.user)
 		case Scene_Image_Filter:
 			filter_image(c, r.images[v.target - 1], v.filter, r.images[v.source - 1])
+		case Target_Push:
+			scene_target_begin(r, c, ls, s, v.image)
+		case Target_Pop:
+			restore(c)
+			layer_offscreen_end(ls, c)
 		case Scene_Backdrop_Blur:
 			if v.opacity <= 0 {
 				continue
@@ -779,6 +827,30 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			restore(c)
 		}
 	}
+}
+
+// Draws go into image `id` until the matching Target_Pop: a store image
+// as it is, a frame image made the first time (pooled, transient: its
+// memory shared by lifetime) and kept after, under a fresh state.
+@(private = "file")
+scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
+	k := int(id) - 1
+	#partial switch v in s.images[k] {
+	case Image_Id:
+		info, _ := image_info(c, v)
+		layer_offscreen_into(ls, c, v, info.width, info.height, info.format, true)
+	case Frame_Image:
+		format := Pixel_Format.RGBA16F if v.format == .RGBA16F else .RGBA8
+		if image_id_valid(r.images[k]) {
+			layer_offscreen_into(ls, c, r.images[k], v.width, v.height, format, true)
+		} else {
+			flags := Image_Flags{.Premultiplied, .Transient} + scene_image_flags(r.reads[k])
+			r.images[k] = layer_offscreen_begin(ls, c, &ls.images, v.width, v.height, format, flags)
+		}
+	}
+	save(c)
+	reset_transform(c)
+	reset_scissor(c)
 }
 
 // Motion blur: a draw with motion `m` starts a surface where the motion

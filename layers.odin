@@ -376,11 +376,11 @@ layer_image_release :: proc(ls: ^Layer_Stack, id: Image_Id) {
 	}
 }
 
-// An image of `pool` free this frame (exact size and format), else a new
-// one, made the render target. Layers pushed until `layer_offscreen_end`
-// work in it: a blend reads it as the backdrop, so its layers must be its
-// size, and they keep its precision.
-@(private = "file")
+// An image of `pool` free this frame (exact size, format and flags), else
+// a new one, made the render target. Layers pushed until
+// `layer_offscreen_end` work in it: a blend reads it as the backdrop, so
+// its layers must be its size, and they keep its precision.
+@(private)
 layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
 	id := Image_Id{}
 	// Reused within the frame only once released, and then only where that
@@ -388,6 +388,9 @@ layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pool
 	again := !c.backend.transient_by_lifetime
 	for &t in pool {
 		if !t.in_use && t.w == w && t.h == h && t.format == format && (again || t.last_used != ls.frame) {
+			if info, _ := image_info(c, t.id); info.flags != flags {
+				continue
+			}
 			t.in_use = true
 			t.last_used = ls.frame
 			id = t.id
@@ -398,14 +401,22 @@ layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pool
 		id, _ = create_image_empty(c, w, h, format, flags)
 		append(pool, Pooled_Layer{id, w, h, format, true, ls.frame, 0})
 	}
-	layer_target_begin(ls, c, id)
-	top := &ls.targets[len(ls.targets) - 1]
-	top.outer, top.outer_format = {ls.width, ls.height}, ls.format
-	ls.width, ls.height, ls.format = w, h, format
+	layer_offscreen_into(ls, c, id, w, h, format, false)
 	return id
 }
 
-@(private = "file")
+// Makes image `id` (`w x h`, `format`) the render target until
+// `layer_offscreen_end`, as layer_offscreen_begin does: cleared, or with
+// what it holds when `keep`.
+@(private)
+layer_offscreen_into :: proc(ls: ^Layer_Stack, c: ^Canvas, id: Image_Id, w, h: u32, format: Pixel_Format, keep: bool) {
+	layer_target_begin(ls, c, id, keep)
+	top := &ls.targets[len(ls.targets) - 1]
+	top.outer, top.outer_format = {ls.width, ls.height}, ls.format
+	ls.width, ls.height, ls.format = w, h, format
+}
+
+@(private)
 layer_offscreen_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	top := ls.targets[len(ls.targets) - 1]
 	ls.width, ls.height, ls.format = top.outer.x, top.outer.y, top.outer_format

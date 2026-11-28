@@ -101,8 +101,17 @@ Scene_Image_Paint :: struct {
 	image:     Scene_Image_Id,
 	transform: Transform_Id,
 	sampling:  Image_Sampling,
+	// The axes the image repeats along; clamped to its edge along the
+	// others. Every paint of an image asks for the same.
+	repeat:    Image_Repeat,
 	tint:      [4]f32,
 }
+
+Repeat_Axis :: enum u8 {
+	X,
+	Y,
+}
+Image_Repeat :: bit_set[Repeat_Axis;u8]
 
 // A pattern cell drawn per lattice cell; an uncoloured cell's draws are
 // coverage, painted in `color`.
@@ -154,11 +163,20 @@ Pixel_View :: struct {
 	stride:        u32,
 }
 
-// A persistent image in the backend's store, or a view borrowed for this
-// render.
+// An image made for this render only, transparent until a Target_Push
+// draws into it and read only after that bracket's Target_Pop: the backend
+// allocates it and shares its memory by lifetime. RGBA8_Premul or RGBA16F.
+Frame_Image :: struct {
+	width, height: u32,
+	format:        Scene_Pixel_Format,
+}
+
+// A persistent image in the backend's store, a view borrowed for this
+// render, or an image made for it.
 Scene_Image :: union {
 	Image_Id,
 	Pixel_View,
+	Frame_Image,
 }
 
 // A glyph: an outline path and its transform from the glyph's units to
@@ -272,6 +290,18 @@ Layer_Push :: struct {
 
 Layer_Pop :: struct {}
 
+// The draws to the matching Target_Pop go into `image`, a store image or
+// a frame image, its top-left pixel at the device origin: the drawing state
+// starts afresh (no clip or layer open around the bracket reaches in), and
+// the image keeps no velocity. A store image keeps what it holds; a frame
+// image is transparent the first time and keeps what it holds after.
+// Nothing reads the image inside its own bracket.
+Target_Push :: struct {
+	image: Scene_Image_Id,
+}
+
+Target_Pop :: struct {}
+
 // A registered program run into `target` (a store image, RGBA8 or
 // RGBA16F) at its place in the draw list, as run_program: its uniform
 // block a range of `bytes`, its channels Scene images (0: none). Clips,
@@ -341,6 +371,8 @@ Scene_Draw :: union {
 	Scene_External,
 	Scene_Image_Filter,
 	Scene_Backdrop_Blur,
+	Target_Push,
+	Target_Pop,
 }
 
 // A filter graph (filter.odin's Filter, as rows): ranges of the scene's
@@ -630,6 +662,8 @@ Scene_Error :: enum u8 {
 	// draws; a program or image filter whose target isn't a store image, or
 	// that reads its own target; markers with neither fill nor stroke.
 	Misplaced,
+	// A frame image of no size, or in a format it can't be drawn in.
+	Invalid_Image,
 	// Valid, but not something this renderer draws yet (scene_record).
 	Unsupported,
 }
@@ -747,6 +781,11 @@ scene_check :: proc(s: ^Scene) -> Scene_Problem {
 			return {e, .Patterns, i}
 		}
 	}
+	for img, i in s.images {
+		if f, ok := img.(Frame_Image); ok && (f.width == 0 || f.height == 0 || f.format != .RGBA8_Premul && f.format != .RGBA16F) {
+			return {.Invalid_Image, .Images, i}
+		}
+	}
 	for f, i in s.filters {
 		if !in_range(f.primitives, len(s.filter_primitives)) || !in_range(f.refs, len(s.filter_refs)) || !in_range(f.values, len(s.filter_values)) || !in_range(f.images, len(s.filter_images)) {
 			return {.Range_Out_Of_Bounds, .Filters, i}
@@ -794,8 +833,34 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 	before :: proc "contextless" (dep, r: Range, is_main: bool) -> bool {
 		return is_main || dep.start + dep.count <= r.start
 	}
-	look :: proc(s: ^Scene, l: Scene_Look, r: Range, is_main: bool, paint_required := true) -> Scene_Error {
+	// What each image is as a target here: 0 not drawn, 1 its bracket
+	// open, 2 drawn. A bracket's image isn't read inside it, and a frame
+	// image only once drawn (outside main: never, as it renders first).
+	reads :: proc(s: ^Scene, img: Scene_Image_Id, state: []u8) -> Scene_Error {
+		if img == 0 {
+			return .None
+		}
+		if state[img - 1] == 1 {
+			return .Dependency_Order
+		}
+		if _, made := s.images[img - 1].(Frame_Image); made && state[img - 1] != 2 {
+			return .Dependency_Order
+		}
+		return .None
+	}
+	paint_reads :: proc(s: ^Scene, p: Paint_Id, state: []u8) -> Scene_Error {
+		if p != 0 {
+			if ip, ok := s.paints[p - 1].(Scene_Image_Paint); ok {
+				return reads(s, ip.image, state)
+			}
+		}
+		return .None
+	}
+	look :: proc(s: ^Scene, l: Scene_Look, r: Range, is_main: bool, state: []u8, paint_required := true) -> Scene_Error {
 		if e := handle(u32(l.paint), len(s.paints), paint_required); e != .None {
+			return e
+		}
+		if e := paint_reads(s, l.paint, state); e != .None {
 			return e
 		}
 		if e := handle(u32(l.mask), len(s.masks), false); e != .None {
@@ -825,8 +890,10 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 		return .None if ok else .Misplaced
 	}
 	// The pushes open, innermost last: a pop must close the last one.
-	Open :: enum u8 {Clip, Layer}
+	Open :: enum u8 {Clip, Layer, Target}
 	open := make([dynamic]Open, context.temp_allocator)
+	targets := make([dynamic]Scene_Image_Id, context.temp_allocator)
+	state := make([]u8, len(s.images), context.temp_allocator)
 	for k in r.start ..< r.start + r.count {
 		e := Scene_Error.None
 		switch d in s.draws[k] {
@@ -836,7 +903,7 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				e = handle(u32(d.transform), len(s.transforms), true)
 			}
 			if e == .None {
-				e = look(s, d.look, r, is_main)
+				e = look(s, d.look, r, is_main, state)
 			}
 		case Scene_Stroke:
 			e = handle(u32(d.path), len(s.paths), true)
@@ -847,7 +914,7 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				e = handle(u32(d.style), len(s.strokes), true)
 			}
 			if e == .None {
-				e = look(s, d.look, r, is_main)
+				e = look(s, d.look, r, is_main, state)
 			}
 		case Scene_Glyphs:
 			e = handle(u32(d.run), len(s.runs), true)
@@ -855,7 +922,7 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				e = handle(u32(d.stroke), len(s.strokes), false)
 			}
 			if e == .None {
-				e = look(s, d.look, r, is_main)
+				e = look(s, d.look, r, is_main, state)
 			}
 		case Scene_Markers:
 			e = handle(u32(d.transform), len(s.transforms), true)
@@ -866,7 +933,10 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				e = handle(u32(d.stroke), len(s.paints), false)
 			}
 			if e == .None {
-				e = .Misplaced if d.paint == 0 && d.stroke == 0 || d.kind == .None else look(s, d.look, r, is_main, false)
+				e = .Misplaced if d.paint == 0 && d.stroke == 0 || d.kind == .None else look(s, d.look, r, is_main, state, false)
+			}
+			if e == .None {
+				e = paint_reads(s, d.stroke, state)
 			}
 			if e == .None && d.stroke != 0 {
 				if pp, ok := s.paints[d.stroke - 1].(Scene_Pattern_Paint); ok && !before(s.patterns[pp.pattern - 1].draws, r, is_main) {
@@ -880,6 +950,12 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			}
 			if e == .None && d.source == d.target {
 				e = .Misplaced
+			}
+			if e == .None {
+				e = reads(s, d.source, state)
+			}
+			if e == .None && state[d.target - 1] == 1 {
+				e = .Dependency_Order
 			}
 		case Scene_Backdrop_Blur:
 			e = .Misplaced if !is_main else handle(u32(d.path), len(s.paths), true)
@@ -913,6 +989,14 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			if e == .None {
 				e = handle(u32(d.filter), len(s.filters), false)
 			}
+			if e == .None && d.filter != 0 {
+				f := s.filters[d.filter - 1]
+				for img in s.filter_images[f.images.start:][:f.images.count] {
+					if e == .None {
+						e = reads(s, img, state)
+					}
+				}
+			}
 			if e == .None {
 				e = handle(u32(d.transform), len(s.transforms), d.filter != 0 || d.blur != 0)
 			}
@@ -929,6 +1013,9 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			if e == .None && int(d.uniforms.start) + int(d.uniforms.count) > len(s.bytes) {
 				e = .Range_Out_Of_Bounds
 			}
+			if e == .None && state[d.target - 1] == 1 {
+				e = .Dependency_Order
+			}
 			for ch in d.channels {
 				if e == .None {
 					e = handle(u32(ch), len(s.images), false)
@@ -936,12 +1023,33 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				if e == .None && ch == d.target {
 					e = .Misplaced
 				}
+				if e == .None {
+					e = reads(s, ch, state)
+				}
 			}
 		case Scene_External:
 			e = .Misplaced if !is_main else .Missing_Handle if d.fn == nil else .None
 		case Layer_Pop:
 			if last, ok := pop_safe(&open); !ok || last != .Layer {
 				e = .Unbalanced
+			}
+		case Target_Push:
+			e = .Misplaced if !is_main else handle(u32(d.image), len(s.images), true)
+			if e == .None {
+				if _, view := s.images[d.image - 1].(Pixel_View); view || state[d.image - 1] == 1 {
+					e = .Misplaced
+				}
+			}
+			if e == .None {
+				append(&open, Open.Target)
+				append(&targets, d.image)
+				state[d.image - 1] = 1
+			}
+		case Target_Pop:
+			if last, ok := pop_safe(&open); !ok || last != .Target {
+				e = .Unbalanced
+			} else {
+				state[pop(&targets) - 1] = 2
 			}
 		case:
 			e = .Missing_Handle
