@@ -11,6 +11,7 @@ struct Shape_Instance {
     vec4 uv;
     uvec4 data;
     vec4 clip;
+    uvec4 state;
 };
 
 layout(std430) readonly buffer Instances { Shape_Instance rows[]; } instances;
@@ -29,6 +30,8 @@ layout(location = 2) flat out vec4 uv;
 // The instance's data, its w the instance's index, with bit 31 set when its
 // quad reaches out of its scissor.
 layout(location = 3) flat out uvec4 data;
+// The instance's state row.
+layout(location = 4) flat out uint state;
 
 void main() {
     uint id = first + uint(gl_VertexID) / 6u;
@@ -53,6 +56,7 @@ void main() {
     vec2 qmax = max(max(c0, c0 + ex), max(c0 + ey, c0 + ex + ey));
     bool cut = any(lessThan(qmin, s.clip.xy)) || any(greaterThan(qmax, s.clip.zw));
     data = uvec4(s.data.xyz, id | (cut ? 0x80000000u : 0u));
+    state = s.state.x;
     vec2 p = d - view.zw;
     gl_Position = vec4(2.0 * p.x / view.x - 1.0, 1.0 - 2.0 * p.y / view.y, 0.0, 1.0);
 }

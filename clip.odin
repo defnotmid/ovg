@@ -214,11 +214,11 @@ clip_set :: proc "contextless" (c: ^Recorder, k: u32) {
 	}
 }
 
-// Notes that `inst` is drawn under its paint row's clip: its pixels widen
+// Notes that `inst` is drawn under its state row's clip: its pixels widen
 // what the clip's cell (and each parent's) renders.
 @(private)
 clip_use :: proc(c: ^Recorder, inst: Shape_Instance) {
-	k := c.paints[inst.paint].clip
+	k := c.draw_states[inst.state].clip
 	if k == 0 {
 		return
 	}
@@ -274,8 +274,8 @@ clip_seal :: proc(c: ^Recorder) {
 			r.used = NO_PIXELS
 		}
 	}
-	for &pr in c.paints {
-		pr.clip = eff[pr.clip]
+	for &d in c.draw_states {
+		d.clip = eff[d.clip]
 	}
 	// Each clip's lifetime in commands: its first reader (where it is
 	// rendered) to its last; a child's render reads its parent.
@@ -289,7 +289,7 @@ clip_seal :: proc(c: ^Recorder) {
 			continue
 		}
 		for inst in c.shapes[d.instances.start:][:d.instances.count] {
-			if k := c.paints[inst.paint].clip; k != 0 {
+			if k := c.draw_states[inst.state].clip; k != 0 {
 				first[k - 1] = min(first[k - 1], ci)
 				last[k - 1] = max(last[k - 1], ci)
 			}
@@ -354,27 +354,26 @@ clip_seal :: proc(c: ^Recorder) {
 			i += 1
 		}
 	}
-	// The paint rows read their clip's cell; a clip without an image cuts
+	// The state rows read their clip's cell; a clip without an image cuts
 	// its draws away.
-	for &pr in c.paints {
-		if k := pr.clip; k != 0 {
+	for &d in c.draw_states {
+		if k := d.clip; k != 0 {
 			r := c.clips[k - 1].used
-			pr.clip_cell = {f32(r[0]), f32(r[1]), f32(r[2]), f32(r[3])} if image_id_valid(image_of[k - 1]) else {}
+			d.clip_cell = {f32(r[0]), f32(r[1]), f32(r[2]), f32(r[3])} if image_id_valid(image_of[k - 1]) else {}
 		}
 	}
-	// The renders' paint rows: white, each under its clip's parent.
-	white := make([]u32, n, context.temp_allocator)
+	// The renders: white, each under its clip's parent.
+	white := solid_paint(c, {1, 1, 1, 1})
+	under := make([]u32, n, context.temp_allocator)
 	for k in order {
-		params := default_params()
-		params.shader_type = .Fill_Color
-		params.inner_col, params.outer_col = {1, 1, 1, 1}, {1, 1, 1, 1}
-		params.stroke_mult, params.stroke_thr = 1, -1
 		if p := c.clips[k].parent; p != 0 {
-			params.clip = p
+			d := NO_DRAW_STATE
+			d.clip = p
 			r := c.clips[p - 1].used
-			params.clip_cell = {f32(r[0]), f32(r[1]), f32(r[2]), f32(r[3])}
+			d.clip_cell = {f32(r[0]), f32(r[1]), f32(r[2]), f32(r[3])}
+			append(&c.draw_states, d)
+			under[k] = u32(len(c.draw_states) - 1)
 		}
-		white[k] = add_paint(c, params)
 	}
 	// The commands again: each clip rendered before its first reader, onto
 	// the target that is current there.
@@ -393,7 +392,7 @@ clip_seal :: proc(c: ^Recorder) {
 			append(&c.commands, Command{type = Cmd_Clear_Rect{u32(r[0]), u32(r[1]), u32(r[2] - r[0]), u32(r[3] - r[1]), TRANSPARENT}, composite_operation = composite_state_from_op(.Copy)})
 			inst := c.clips[k].inst
 			if inst.words.count > 0 {
-				inst.paint = white[k]
+				inst.paint, inst.state = white, under[k]
 				append(&c.shapes, inst)
 				if c.motion_blur {
 					append(&c.motions, Shape_Motion{})
@@ -411,14 +410,14 @@ clip_seal :: proc(c: ^Recorder) {
 		}
 		out := cmd
 		if d, is_draw := cmd.type.(Cmd_Draw_Shapes); is_draw && d.instances.count > 0 {
-			if k := c.paints[c.shapes[d.instances.start].paint].clip; k != 0 {
+			if k := c.draw_states[c.shapes[d.instances.start].state].clip; k != 0 {
 				out.clip_image = image_of[k - 1]
 			}
 			// Draws that a clip change split (push_shape) and whose clips
 			// are now one (a covering clip dropped): one command again.
 			if len(c.commands) > 0 {
 				last := &c.commands[len(c.commands) - 1]
-				if ld, ok := &last.type.(Cmd_Draw_Shapes); ok && ld.instances.start + ld.instances.count == d.instances.start && ld.group == d.group && last.image == out.image && last.composite_operation == out.composite_operation && last.scissor_rect == out.scissor_rect && c.paints[c.shapes[ld.instances.start].paint].clip == c.paints[c.shapes[d.instances.start].paint].clip {
+				if ld, ok := &last.type.(Cmd_Draw_Shapes); ok && ld.instances.start + ld.instances.count == d.instances.start && ld.group == d.group && last.image == out.image && last.composite_operation == out.composite_operation && last.scissor_rect == out.scissor_rect && c.draw_states[c.shapes[ld.instances.start].state].clip == c.draw_states[c.shapes[d.instances.start].state].clip {
 					ld.instances.count += d.instances.count
 					continue
 				}

@@ -87,6 +87,49 @@ Scene_Renderer :: struct {
 	moving:      bool,
 	surface:     u32,
 	motion:      Shape_Motion,
+	// Per Scene paint, its row for this record (scene_paint_row), made in
+	// the mode current then: `mode` names the current one (main's, a
+	// pattern cell's, a knockout's shape pass), `modes` counts them.
+	paint_rows:  [dynamic]Scene_Paint_Row,
+	mode:        u32,
+	modes:       u32,
+}
+
+// A Scene paint's row in the frame, the mode it was made in, and whether
+// its colours are opaque (text drawn with it needs no group).
+@(private)
+Scene_Paint_Row :: struct {
+	row:    Paint_Row,
+	mode:   u32,
+	opaque: bool,
+}
+
+// Scene paint `id`'s row: made once in each mode a record draws it in, in
+// drawing coordinates (the Scene's transform onto the base, no draw's
+// transform between), then named by every draw of it.
+@(private)
+scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_Id) -> Scene_Paint_Row {
+	e := &r.paint_rows[id - 1]
+	if e.mode != r.mode {
+		p := scene_canvas_paint(r, s, id, TRANSFORM_IDENTITY)
+		e^ = {rec_paint_row(c, p, TRANSFORM_IDENTITY), r.mode, flavor_opaque(p)}
+	}
+	return e^
+}
+
+// Starts a mode whose paints differ from the current one's; returns the
+// current one, for scene_mode_end.
+@(private)
+scene_mode_begin :: proc(r: ^Scene_Renderer) -> u32 {
+	outer := r.mode
+	r.modes += 1
+	r.mode = r.modes
+	return outer
+}
+
+@(private)
+scene_mode_end :: proc(r: ^Scene_Renderer, outer: u32) {
+	r.mode = outer
 }
 
 @(private)
@@ -142,6 +185,7 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 	delete(r.pushed_layer)
 	delete(r.mask_images)
 	delete(r.tiles)
+	delete(r.paint_rows)
 	delete(r.layer_ops)
 	delete(r.bounded)
 }
@@ -232,6 +276,9 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 	clear(&r.layer_ops)
 	clear(&r.bounded)
 	r.alpha_pass, r.shape_pass = false, false
+	resize(&r.paint_rows, len(s.paints))
+	slice.zero(r.paint_rows[:])
+	r.mode, r.modes = 1, 1
 	r.moving, r.surface = len(s.motions) > 0 && c.motion_blur, 0
 	r.glyph_words = nil
 	scene_render_masks(r, c, ls, s)
@@ -663,13 +710,16 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
 				f := d.(Scene_Fill)
 				t := scene_xf(r, s, f.transform)
-				p := scene_canvas_paint(r, s, f.paint, t)
-				p.fill_rule = f.rule
-				p.anti_alias = f.edge.kind != .Aliased
-				p.feather = f.edge.feather if f.edge.kind == .Smooth else 0
+				row := scene_paint_row(r, c, s, f.paint).row
+				// The draw's edge; its paint is the row's.
+				p := Paint {
+					fill_rule  = f.rule,
+					anti_alias = f.edge.kind != .Aliased,
+					feather    = f.edge.feather if f.edge.kind == .Smooth else 0,
+				}
 				set_transform(c, t)
 				if sh := s.paths[f.path - 1].shape; sh != nil {
-					rec_fill_shape(c, sh, p)
+					rec_fill_shape(c, sh, p, row = row)
 				} else {
 					// Words straight from the Scene's verbs and points, at
 					// fill_path's tolerance.
@@ -677,7 +727,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					shape_builder_reset(b)
 					b.tol = 1.0 / 256
 					shape_add_scene_path(b, s, f.path, t)
-					fill_built(c, p, t)
+					fill_built(c, p, t, row)
 				}
 			}, d)
 		case Scene_Stroke:
@@ -685,12 +735,13 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				st := d.(Scene_Stroke)
 				t := scene_xf(r, s, st.transform)
 				style := s.strokes[st.style - 1]
-				p := scene_canvas_paint(r, s, st.paint, t)
+				row := scene_paint_row(r, c, s, st.paint).row
+				p := Paint{anti_alias = true}
 				if sh := s.paths[st.path - 1].shape; sh != nil {
 					// A kept shape's hairline (scene_record_supported):
 					// its outline under the draw's transform.
 					set_transform(c, t)
-					rec_hairline_shape(c, sh, p, style.width)
+					rec_hairline_shape(c, sh, p, style.width, row = row)
 					return
 				}
 				scene_path_into(s, st.path, &r.path)
@@ -700,7 +751,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					// pixels whatever the transform does.
 					set_transform(c, t)
 					if fg, ok := scene_path_words(r, c, s, st.path, true); ok && style.width > 0 {
-						push_words_instance(c, fg, p, style.width, TRANSFORM_IDENTITY)
+						push_words_instance(c, fg, p, style.width, TRANSFORM_IDENTITY, row)
 					}
 					return
 				}
@@ -715,7 +766,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					path_length    = style.path_length,
 				}
 				set_transform(c, t)
-				rec_stroke_path(c, &r.path, p)
+				rec_stroke_path(c, &r.path, p, row)
 			}, d)
 		case Scene_Glyphs:
 			scene_record_glyphs(r, c, ls, s, v)
@@ -724,14 +775,17 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				m := d.(Scene_Markers)
 				t := scene_xf(r, s, m.transform)
 				fill, stroke: Maybe(Paint)
+				fill_row, stroke_row: Paint_Row
 				if m.paint != 0 {
 					fill = scene_canvas_paint(r, s, m.paint, t)
+					fill_row = scene_paint_row(r, c, s, m.paint).row
 				}
 				if m.stroke != 0 {
 					stroke = scene_canvas_paint(r, s, m.stroke, t)
+					stroke_row = scene_paint_row(r, c, s, m.stroke).row
 				}
 				set_transform(c, t)
-				rec_draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count])
+				rec_draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count], fill_row, stroke_row)
 			}, d)
 		case Scene_Clear:
 			save(c)
@@ -1161,7 +1215,9 @@ scene_knockout :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^S
 		shape := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
 		shape_pass := r.shape_pass
 		r.shape_pass = true
+		mode := scene_mode_begin(r)
 		scene_record_range(r, c, ls, s, el)
+		scene_mode_end(r, mode)
 		r.shape_pass = shape_pass
 		rec_layer_image_end(ls, c)
 		x := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
@@ -1335,7 +1391,9 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene
 	scissor(c, 0, 0, (cell.clip.maxx - cell.clip.minx) * k.x, (cell.clip.maxy - cell.clip.miny) * k.y)
 	base, white := r.base, r.white
 	r.base, r.white = to_tile, cell.uncoloured
+	mode := scene_mode_begin(r)
 	scene_record_range(r, c, ls, s, cell.draws)
+	scene_mode_end(r, mode)
 	r.base, r.white = base, white
 	restore(c)
 	rec_layer_pattern_end(ls, c)
@@ -1470,14 +1528,21 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 			g := d.(Scene_Glyphs)
 			run := s.runs[g.run - 1]
 			rt := scene_xf(r, s, run.transform)
-			p := scene_canvas_paint(r, s, g.paint, rt)
-			p.fill_rule = .Non_Zero
 			set_transform(c, rt)
-			cmd, row := shape_paint(c, p)
+			pr := scene_paint_row(r, c, s, g.paint)
+			cmd, row := paint_command(c, pr.row), pr.row.row
 			group: u32
-			if !paint_opaque(c, p) {
-				group = row + 1
+			st := state(c)
+			if !(pr.opaque && st.alpha >= 1 && st.composite_operation == composite_state_from_op(.Source_Over)) {
+				// White glyphs at full opacity under the run's scissor and
+				// clip, tinted once by the paint at the run's opacity: the
+				// group's own row, so the next run is a group of its own.
+				tinted := scene_canvas_paint(r, s, g.paint, rt)
+				paint_mul_alpha(&tinted, st.alpha)
+				group = rec_paint_row(c, tinted, rt).row + 1
 				row = solid_paint(c, {1, 1, 1, 1})
+				save(c)
+				set_global_alpha(c, 1)
 			}
 			for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
 				local := s.transforms[gl.transform - 1]
@@ -1486,6 +1551,9 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 				} else if fg, ok := scene_path_words(r, c, s, gl.path, false); ok {
 					push_words_at(c, cmd, fg, local, row, .Non_Zero, group)
 				}
+			}
+			if group != 0 {
+				restore(c)
 			}
 		}, g)
 		return

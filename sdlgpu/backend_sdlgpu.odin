@@ -92,6 +92,8 @@ SDL_Backend :: struct {
 	// The frame's vertices and paints, uploaded once per frame.
 	vertex_stream:    Stream,
 	paint_stream:     Stream,
+	// The frame's draw states (vg.Draw_State) as the shaders read them.
+	state_stream:     Stream,
 	instance_stream:  Stream,
 	// Motion blur: the instances' motions (row for row), the twins of the
 	// frame's twinned targets (`twin_of`), and the velocity and nearness of
@@ -305,6 +307,7 @@ destroy :: proc(b: ^SDL_Backend) {
 	release_image(b, b.offscreen)
 	stream_release(b, &b.vertex_stream)
 	stream_release(b, &b.paint_stream)
+	stream_release(b, &b.state_stream)
 	stream_release(b, &b.instance_stream)
 	stream_release(b, &b.motion_stream)
 	// Always: the map allocates on its first shape, but a frame of only its

@@ -742,6 +742,62 @@ test_font_shapes_own_allocator :: proc(t: ^testing.T) {
 	testing.expect(t, dark > 30)
 }
 
+// Translucent text (a group: white glyphs tinted once by the paint) under a
+// clip path is cut by the clip like any draw: nothing lands outside it.
+@(test)
+test_translucent_text_clipped :: proc(t: ^testing.T) {
+	font, _ := font_load(DEFAULT_FONT_DATA)
+	defer font_destroy(&font)
+	sc := font_scale_for_em(&font, 40)
+	glyphs: [dynamic]Positioned_Glyph
+	defer delete(glyphs)
+	x: f32 = 4
+	for r in "MMMM" {
+		g := font_glyph_index(&font, r)
+		append(&glyphs, Positioned_Glyph{g, x, 44})
+		adv, _ := font_glyph_advance(&font, g)
+		x += f32(adv) * sc
+	}
+	W, H :: 160, 56
+	b: Software_Backend
+	software_backend_init(&b)
+	defer software_backend_destroy(&b)
+	c: Canvas
+	canvas_init(&c, software_backend(&b))
+	defer canvas_destroy(&c)
+	set_size(&c, W, H)
+	clear_rect(&c, 0, 0, W, H, TRANSPARENT)
+	// The left half, by a path that is no rectangle (a clip image).
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	path_move_to(&p, 0, 0)
+	path_line_to(&p, 80, 0)
+	path_line_to(&p, 80, H)
+	path_line_to(&p, 0, H)
+	path_line_to(&p, 0, 30)
+	path_close(&p)
+	save(&c)
+	clip_path(&c, &p)
+	set_global_alpha(&c, 0.5)
+	fill_glyph_outlines(&c, &font, glyphs[:], sc, paint_color(WHITE), nil)
+	restore(&c)
+	flush(&c)
+	inside, outside := 0, 0
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			a := b.pixels[(y * W + x) * 4 + 3]
+			if x < 79 {
+				inside = max(inside, int(a))
+			} else if x >= 81 {
+				outside = max(outside, int(a))
+			}
+		}
+	}
+	testing.expectf(t, inside > 100, "nothing drawn inside the clip (alpha %v)", inside)
+	testing.expect_value(t, outside, 0)
+}
+
 @(test)
 test_translucent_text_fills_as_one :: proc(t: ^testing.T) {
 	// Overlapping glyphs (negative spacing), drawn translucent three ways

@@ -84,8 +84,9 @@ Software_Backend :: struct {
 	// variant: the shading the SDL_GPU backend's shaders do, from the same
 	// source. Each is compiled the first time a run draws with it.
 	programs:  [Sw_Unit][2]Sw_Program_Unit,
-	// The frame's paints and motions as the shaders read them.
+	// The frame's paints, draw states and motions as the shaders read them.
 	paint_rows:  [dynamic][14][4]f32,
+	state_rows:  [dynamic][5][4]f32,
 	motion_rows: [dynamic]Shader_Motion,
 	// A run's groups (Cmd_Draw_Shapes.group), built before its bands: their
 	// grids and members' words, the members' rows and motions as the shaders
@@ -160,6 +161,7 @@ Sw_Program_Unit :: struct {
 	module:        ^oksl.Module,
 	uv_at:         int,
 	data_at:       int,
+	state_at:      int,
 	rc_linear_at:  int,
 	rc_offset_at:  int,
 	quad_tc_at:    int,
@@ -198,6 +200,7 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b.velocity = make([dynamic][2]f32, allocator)
 	b.nearness = make([dynamic]f32, allocator)
 	b.paint_rows = make([dynamic][14][4]f32, allocator)
+	b.state_rows = make([dynamic][5][4]f32, allocator)
 	b.motion_rows = make([dynamic]Shader_Motion, allocator)
 	b.group_words = make([dynamic]u32, allocator)
 	b.group_rows = make([dynamic]Shader_Instance, allocator)
@@ -238,7 +241,7 @@ sw_programs_need :: proc(b: ^Software_Backend, needs: bit_set[Sw_Unit], motion: 
 			u, has := oksl.find_uniform(m, name)
 			return u.offset if has else -1
 		}
-		p^ = {module = m, uv_at = at(m, "uv"), data_at = at(m, "data"), rc_linear_at = at(m, "rc_linear"), rc_offset_at = at(m, "rc_offset"), quad_tc_at = at(m, "quad_tc"), paint_at = at(m, "quad_paint")}
+		p^ = {module = m, uv_at = at(m, "uv"), data_at = at(m, "data"), state_at = at(m, "state"), rc_linear_at = at(m, "rc_linear"), rc_offset_at = at(m, "rc_offset"), quad_tc_at = at(m, "quad_tc"), paint_at = at(m, "quad_paint")}
 	}
 }
 
@@ -269,6 +272,7 @@ software_backend_destroy :: proc(b: ^Software_Backend) {
 	delete(b.velocity)
 	delete(b.nearness)
 	delete(b.paint_rows)
+	delete(b.state_rows)
 	delete(b.motion_rows)
 	delete(b.group_words)
 	delete(b.group_rows)
@@ -489,10 +493,14 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 		resize(&b.bounds, len(frame.shapes))
 	}
 	sw_glyph_frame(b, len(frame.shapes))
-	// The paints and motions as the shaders read them, once a frame.
+	// The paints, states and motions as the shaders read them, once a frame.
 	resize(&b.paint_rows, len(frame.paints))
 	for p, i in frame.paints {
 		b.paint_rows[i] = pack_frag_uniforms(p)
+	}
+	resize(&b.state_rows, len(frame.draw_states))
+	for d, i in frame.draw_states {
+		b.state_rows[i] = pack_draw_state(d)
 	}
 	resize(&b.motion_rows, len(frame.motions))
 	for m, i in frame.motions {
@@ -918,7 +926,7 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame, cm
 					if !fill {
 						b.bounds[i] = instance_bounds(frame.shapes[i], frame.shape_words)
 						if cmd.composite_operation == composite_state_from_op(.Source_Over) {
-							b.bounds[i] = sw_scissor_cut(&b.paint_rows[frame.shapes[i].paint], b.bounds[i])
+							b.bounds[i] = sw_scissor_cut(&b.state_rows[frame.shapes[i].state], b.bounds[i])
 						}
 						t := frame.shapes[i].transform
 						if c.group == 0 && sw_glyph_assign(b, frame, cmd, target, i) {
@@ -1105,6 +1113,7 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 		// With a twin, the units' motion variants, whose motion goes over it.
 		motion := int(r.twin.pixels != nil)
 		paints := slice.reinterpret([]u32, b.paint_rows[:])
+		states := slice.reinterpret([]u32, b.state_rows[:])
 		if g := b.group_of[k]; g >= 0 {
 			group := b.groups[g]
 			grid := group.grid
@@ -1112,9 +1121,9 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 			// Cell units at the pixel: the group's records map them to
 			// drawing coordinates.
 			to_cells := Transform2D{1 / grid.cell.x, 0, 0, 1 / grid.cell.y, -grid.area.minx / grid.cell.x, -grid.area.miny / grid.cell.y}
-			buffers := [4][]u32{paints, b.group_words[:], slice.reinterpret([]u32, b.group_rows[:]), slice.reinterpret([]u32, b.group_motions[:])}
+			buffers := [5][]u32{paints, b.group_words[:], slice.reinterpret([]u32, b.group_rows[:]), states, slice.reinterpret([]u32, b.group_motions[:])}
 			prog := b.programs[unit][motion]
-			uniforms := sw_shape_uniforms(prog, to_cells, {}, {u32(grid.head), c.group - 1, group.first, 0})
+			uniforms := sw_shape_uniforms(prog, to_cells, {}, {u32(grid.head), c.group - 1, group.first, 0}, 0)
 			sw_shade_rect(lanes, &r, prog, sw_pixels(&r, grid.area), uniforms[:], buffers[:], textures[:])
 			return
 		}
@@ -1137,10 +1146,10 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 			unit := Sw_Unit.Shape_Box if inst.transform[1] == 0 && inst.transform[2] == 0 else .Shape
 			uv, data := shader_instance_inputs(inst, 0)
 			data.w = it.inst
-			buffers := [4][]u32{paints, words, nil, slice.reinterpret([]u32, b.motion_rows[:])}
+			buffers := [5][]u32{paints, words, nil, states, slice.reinterpret([]u32, b.motion_rows[:])}
 			prog := b.programs[unit][motion]
 			to_rc := transform_inverse(inst.transform)
-			uniforms := sw_shape_uniforms(prog, to_rc, uv, data)
+			uniforms := sw_shape_uniforms(prog, to_rc, uv, data, inst.state)
 			// A fill: its coverage accumulated from its pieces, and its paint
 			// shaded where it covers: at coverage 1, scaled by the pixel's (the
 			// paint's colour and motion are linear in it). An aliased fill's
@@ -1150,7 +1159,7 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 				continue
 			}
 			inside := b.programs[.Shape_Inside][motion]
-			inside_uniforms := sw_shape_uniforms(inside, to_rc, uv, data)
+			inside_uniforms := sw_shape_uniforms(inside, to_rc, uv, data, inst.state)
 			sw_shade_quads(lanes, &r, inside, px, lanes.inside[:], inside_uniforms[:], buffers[:], textures[:])
 			if inst.edge == .Aliased {
 				sw_shade_quads(lanes, &r, prog, px, lanes.edge[:], uniforms[:], buffers[:], textures[:])
@@ -1709,15 +1718,18 @@ SW_SHADE_QUADS :: 16 * oksl.LANES / 4
 @(private = "file")
 SW_UNIFORM_BYTES :: 256
 
-// A shape unit's uniforms: uv, data and `to_rc` (the map from fpos, a
-// pixel's centre, to rc).
+// A shape unit's uniforms: uv, data, its state row and `to_rc` (the map
+// from fpos, a pixel's centre, to rc).
 @(private = "file")
-sw_shape_uniforms :: proc "contextless" (prog: Sw_Program_Unit, to_rc: Transform2D, uv: [4]f32, data: [4]u32) -> (uniforms: [SW_UNIFORM_BYTES]u8) {
+sw_shape_uniforms :: proc "contextless" (prog: Sw_Program_Unit, to_rc: Transform2D, uv: [4]f32, data: [4]u32, state: u32) -> (uniforms: [SW_UNIFORM_BYTES]u8) {
 	if prog.uv_at >= 0 {
 		(^[4]f32)(&uniforms[prog.uv_at])^ = uv
 	}
 	if prog.data_at >= 0 {
 		(^[4]u32)(&uniforms[prog.data_at])^ = data
+	}
+	if prog.state_at >= 0 {
+		(^u32)(&uniforms[prog.state_at])^ = state
 	}
 	if prog.rc_linear_at >= 0 {
 		(^[4]f32)(&uniforms[prog.rc_linear_at])^ = {to_rc[0], to_rc[1], to_rc[2], to_rc[3]}
@@ -2256,10 +2268,10 @@ sw_blit_op :: proc "contextless" (blend: Composite_Operation_State) -> (op: Sw_B
 
 // Axis-aligned scissor bounds where the horizontal mask is 1 across `[x0, x0 + w)`.
 @(private = "file")
-sw_scissor_x :: proc "contextless" (pr: ^[14][4]f32, x0, w: int, is_copy: bool) -> (has_scissor: bool, in_x0, in_x1: int, alive: bool) {
-	ax, bx, ex, sx := pr[0][0], pr[2][0], pr[8][0], pr[8][2]
-	ay, by := pr[1][1], pr[2][1]
-	has_scissor = ax != 0 || ay != 0 || bx != 0 || by != 0 || pr[8] != {1, 1, 1, 1}
+sw_scissor_x :: proc "contextless" (sr: ^[5][4]f32, x0, w: int, is_copy: bool) -> (has_scissor: bool, in_x0, in_x1: int, alive: bool) {
+	ax, bx, ex, sx := sr[0][0], sr[2][0], sr[3][0], sr[3][2]
+	ay, by := sr[1][1], sr[2][1]
+	has_scissor = ax != 0 || ay != 0 || bx != 0 || by != 0 || sr[3] != {1, 1, 1, 1}
 	in_x0, in_x1 = 0, w
 	if !has_scissor {
 		return false, 0, w, true
@@ -2318,7 +2330,7 @@ sw_match_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Com
 		return
 	}
 	pr := &b.paint_rows[inst.paint]
-	tex, ox_i, oy_i, tflip, tstraight, _, map_ok := sw_texel_map(images, cmd, pr, true)
+	tex, ox_i, oy_i, tflip, tstraight, _, map_ok := sw_texel_map(images, cmd, pr, &b.state_rows[inst.state], true)
 	if !map_ok {
 		return
 	}
@@ -2390,7 +2402,7 @@ sw_match_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Com
 // flipped), and whether texels are straight (premultiplied as the shader's
 // apply_tt does) or read as luminance (`luminance_ok`).
 @(private = "file")
-sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[14][4]f32, luminance_ok: bool) -> (tex: Sw_Texture, ox, oy: i32, flip, straight, luminance, ok: bool) {
+sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[14][4]f32, sr: ^[5][4]f32, luminance_ok: bool) -> (tex: Sw_Texture, ox, oy: i32, flip, straight, luminance, ok: bool) {
 	// A luminance read's tex_type picks its weights; an image's is 0 for
 	// premultiplied texels and 1 for straight ones. A bounded image is an
 	// image (sw_blit_image skips its transparent texels).
@@ -2401,7 +2413,7 @@ sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[14][4]f32, lumina
 		return
 	}
 	straight = image && pr[10][2] == 1
-	if pr[0][1] != 0 || pr[1][0] != 0 {
+	if sr[0][1] != 0 || sr[1][0] != 0 {
 		return
 	}
 	if pr[3][0] != 1 || pr[3][1] != 0 || pr[4][0] != 0 || (pr[4][1] != 1 && pr[4][1] != -1) {
@@ -2449,15 +2461,16 @@ sw_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, 
 	}
 	w := int(x1 - x0)
 	pr := &b.paint_rows[inst.paint]
-	tint := pr[6]
-	has_scissor, in_x0, in_x1, alive := sw_scissor_x(pr, int(x0), w, op == .Copy)
+	sr := &b.state_rows[inst.state]
+	tint := pr[6] * sr[4][0]
+	has_scissor, in_x0, in_x1, alive := sw_scissor_x(sr, int(x0), w, op == .Copy)
 	if !alive {
 		return true
 	}
 	// A clip (clip_path): each pixel's coverage its clip image's, through
 	// the per-pixel loops; one cut away whole draws nothing.
-	clipped := pr[0][3] != 0
-	if pr[0][3] < 0 {
+	clipped := sr[0][3] != 0
+	if sr[0][3] < 0 {
 		return true
 	}
 	clip_px: []u32
@@ -2469,7 +2482,7 @@ sw_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, 
 		}
 		clip_px = slice.reinterpret([]u32, ct.pixels)
 		clip_w = int(ct.width)
-		clip_x0, clip_y0, clip_x1, clip_y1 = int(pr[1][3]), int(pr[2][3]), int(pr[3][3]), int(pr[4][3])
+		clip_x0, clip_y0, clip_x1, clip_y1 = int(sr[1][3]), int(sr[2][3]), int(sr[4][1]), int(sr[4][2])
 	}
 	// The clip's coverage at drawing x on a row of clip texels `crow`.
 	clip_k :: #force_inline proc "contextless" (crow: []u32, x, x0, x1: int) -> f32 {
@@ -2492,8 +2505,8 @@ sw_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, 
 	dst_stride := int(r.target.width)
 	sx0 := int(x0 - ox)
 	dx0 := int(x0 - r.ox)
-	ax, bx, ex, sx := pr[0][0], pr[2][0], pr[8][0], pr[8][2]
-	ay, by, ey, sy := pr[1][1], pr[2][1], pr[8][1], pr[8][3]
+	ax, bx, ex, sx := sr[0][0], sr[2][0], sr[3][0], sr[3][2]
+	ay, by, ey, sy := sr[1][1], sr[2][1], sr[3][1], sr[3][3]
 	inv255 := #simd[4]f32{1.0 / 255, 1.0 / 255, 1.0 / 255, 1.0 / 255}
 	half := #simd[4]f32{0.5, 0.5, 0.5, 0.5}
 	c255 := #simd[4]f32{255, 255, 255, 255}
@@ -2740,11 +2753,12 @@ sw_can_fill_solid :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Comma
 		return false
 	}
 	pr := &b.paint_rows[inst.paint]
+	sr := &b.state_rows[inst.state]
 	if pr[10][3] == f32(Shader_Type.Fill_Color) {
-		return pr[0][1] == 0 && pr[1][0] == 0
+		return sr[0][1] == 0 && sr[1][0] == 0
 	}
 	// A 1:1 image under source-over: its texels give each pixel's colour.
-	_, _, _, _, _, _, ok := sw_texel_map(images, cmd, pr, false)
+	_, _, _, _, _, _, ok := sw_texel_map(images, cmd, pr, sr, false)
 	return ok && cmd.composite_operation == composite_state_from_op(.Source_Over)
 }
 
@@ -2766,10 +2780,11 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 		return false
 	}
 	pr := &b.paint_rows[inst.paint]
+	sr := &b.state_rows[inst.state]
 	// A clip (clip_path): each pixel's coverage times its clip image's, the
 	// shaders' clip_coverage; one cut away whole draws nothing.
-	clipped := pr[0][3] != 0
-	if pr[0][3] < 0 {
+	clipped := sr[0][3] != 0
+	if sr[0][3] < 0 {
 		return true
 	}
 	clip_px: []u32
@@ -2781,7 +2796,7 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 		}
 		clip_px = slice.reinterpret([]u32, ct.pixels)
 		clip_w = int(ct.width)
-		clip_x0, clip_y0, clip_x1, clip_y1 = int(pr[1][3]), int(pr[2][3]), int(pr[3][3]), int(pr[4][3])
+		clip_x0, clip_y0, clip_x1, clip_y1 = int(sr[1][3]), int(sr[2][3]), int(sr[4][1]), int(sr[4][2])
 	}
 	// The clip's coverage at pixel x of a row whose clip texels are `crow`
 	// (none outside the cell).
@@ -2796,12 +2811,12 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 	tflip, tstraight, texels: bool
 	if pr[10][3] != f32(Shader_Type.Fill_Color) {
 		ok: bool
-		tex, tox, toy, tflip, tstraight, _, ok = sw_texel_map(images, cmd, pr, false)
+		tex, tox, toy, tflip, tstraight, _, ok = sw_texel_map(images, cmd, pr, sr, false)
 		if !ok || is_copy {
 			return false
 		}
 		texels = true
-	} else if pr[0][1] != 0 || pr[1][0] != 0 {
+	} else if sr[0][1] != 0 || sr[1][0] != 0 {
 		return false
 	}
 	x0, y0, x1, y1 := px[0], px[1], px[2], px[3]
@@ -2810,9 +2825,9 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 	}
 	w, h := int(x1 - x0), int(y1 - y0)
 	// Axis-aligned scissor bounds where x mask == 1 across all rows.
-	ax, bx, ex, sx := pr[0][0], pr[2][0], pr[8][0], pr[8][2]
-	ay, by, ey, sy := pr[1][1], pr[2][1], pr[8][1], pr[8][3]
-	has_scissor, in_x0, in_x1, alive := sw_scissor_x(pr, int(x0), w, is_copy)
+	ax, bx, ex, sx := sr[0][0], sr[2][0], sr[3][0], sr[3][2]
+	ay, by, ey, sy := sr[1][1], sr[2][1], sr[3][1], sr[3][3]
+	has_scissor, in_x0, in_x1, alive := sw_scissor_x(sr, int(x0), w, is_copy)
 	if !alive {
 		return true
 	}
@@ -2825,8 +2840,9 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 		sw_accumulate_pieces(L, b, list, x0, y0, w, h, stride)
 	}
 
-	// Base premultiplied color scaled by stroke_mask(0.5, 1).
-	base := saturate4(pr[6] * min(f32(1), pr[10][0]))
+	// Base premultiplied color times the opacity, scaled by
+	// stroke_mask(0.5, 1).
+	base := saturate4(pr[6] * sr[4][0] * min(f32(1), pr[10][0]))
 	packed_src := transmute(u32)to_unorm8x4(base)
 	opaque_src := is_copy || base[3] >= 1
 	base255_s := simd.from_array(base * 255)
@@ -2854,7 +2870,7 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 		// coverage and scissor, source-over.
 		src_px := slice.reinterpret([]u32, tex.pixels)
 		tw, th := int(tex.width), int(tex.height)
-		tint4 := simd.from_array(pr[6] * min(f32(1), pr[10][0]))
+		tint4 := simd.from_array(pr[6] * sr[4][0] * min(f32(1), pr[10][0]))
 		inv255 := #simd[4]f32{1.0 / 255, 1.0 / 255, 1.0 / 255, 1.0 / 255}
 		for row in 0 ..< h {
 			py := int(y0) + row
@@ -3367,7 +3383,8 @@ sw_glyph_assign :: proc(b: ^Software_Backend, frame: Frame, cmd: Command, target
 		return false
 	}
 	pr := &b.paint_rows[inst.paint]
-	if pr[10][3] != f32(Shader_Type.Fill_Color) || pr[0][1] != 0 || pr[1][0] != 0 {
+	sr := &b.state_rows[inst.state]
+	if pr[10][3] != f32(Shader_Type.Fill_Color) || sr[0][1] != 0 || sr[1][0] != 0 {
 		return false
 	}
 	bb := b.bounds[i]
@@ -3538,22 +3555,22 @@ sw_grow :: proc(a: ^[dynamic]$T, n: int) {
 // axis-aligned scissor's pixels whose centres the scissor mask leaves
 // above 0 (shape.frag's scissor_mask).
 @(private = "file")
-sw_scissor_cut :: proc "contextless" (pr: ^[14][4]f32, bb: Bounds) -> Bounds {
+sw_scissor_cut :: proc "contextless" (sr: ^[5][4]f32, bb: Bounds) -> Bounds {
 	bb := bb
-	if pr[0][3] < 0 {
+	if sr[0][3] < 0 {
 		bb.maxx, bb.maxy = bb.minx, bb.miny
 		return bb
 	}
-	if pr[0][3] > 0 {
-		bb.minx, bb.miny = max(bb.minx, pr[1][3]), max(bb.miny, pr[2][3])
-		bb.maxx, bb.maxy = min(bb.maxx, pr[3][3]), min(bb.maxy, pr[4][3])
+	if sr[0][3] > 0 {
+		bb.minx, bb.miny = max(bb.minx, sr[1][3]), max(bb.miny, sr[2][3])
+		bb.maxx, bb.maxy = min(bb.maxx, sr[4][1]), min(bb.maxy, sr[4][2])
 		if bb.minx > bb.maxx || bb.miny > bb.maxy {
 			bb.maxx, bb.maxy = bb.minx, bb.miny
 		}
 	}
-	ax, bx, ex, sx := pr[0][0], pr[2][0], pr[8][0], pr[8][2]
-	ay, by, ey, sy := pr[1][1], pr[2][1], pr[8][1], pr[8][3]
-	if pr[0][1] != 0 || pr[1][0] != 0 || ax == 0 || ay == 0 || sx <= 0 || sy <= 0 {
+	ax, bx, ex, sx := sr[0][0], sr[2][0], sr[3][0], sr[3][2]
+	ay, by, ey, sy := sr[1][1], sr[2][1], sr[3][1], sr[3][3]
+	if sr[0][1] != 0 || sr[1][0] != 0 || ax == 0 || ay == 0 || sx <= 0 || sy <= 0 {
 		return bb
 	}
 	// |a * centre + b| < e + 0.5 / s, widened by half a pixel to the

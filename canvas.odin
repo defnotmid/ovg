@@ -38,6 +38,9 @@ Recorder :: struct {
 	states:                [dynamic]State,
 	commands:              [dynamic]Command,
 	paints:                [dynamic]Params,
+	// The draws' states (Draw_State), row 0 none: a run of shape draws
+	// under one state shares a row.
+	draw_states:           [dynamic]Draw_State,
 	// Uniform blocks of custom program runs (program.odin).
 	bytes:                 [dynamic]u8,
 	filters:               [dynamic]Image_Filter,
@@ -91,6 +94,7 @@ canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator
 		states          = make([dynamic]State, allocator),
 		commands        = make([dynamic]Command, allocator),
 		paints          = make([dynamic]Params, allocator),
+		draw_states     = make([dynamic]Draw_State, allocator),
 		shapes          = make([dynamic]Shape_Instance, allocator),
 		shape_words     = make([dynamic]u32, allocator),
 		motions         = make([dynamic]Shape_Motion, allocator),
@@ -113,6 +117,7 @@ canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator
 	gradient_store_init(&c.gradients, allocator)
 	slot_map_init(&c.programs, allocator)
 	append(&c.states, default_state())
+	append(&c.draw_states, NO_DRAW_STATE)
 	builder_init(&c.build, allocator)
 }
 
@@ -132,6 +137,7 @@ canvas_destroy :: proc(c: ^Canvas) {
 	delete(c.states)
 	delete(c.commands)
 	delete(c.paints)
+	delete(c.draw_states)
 	delete(c.bytes)
 	delete(c.filters)
 	delete(c.runs)
@@ -530,7 +536,7 @@ rec_fill_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
 // Fills the canvas's builder's curves (drawing coordinates) with `paint`,
 // as a shape for this frame; `t` is the transform they were made under.
 @(private)
-fill_built :: proc(c: ^Recorder, paint: Paint, t: Transform2D) {
+fill_built :: proc(c: ^Recorder, paint: Paint, t: Transform2D, row := Paint_Row{}) {
 	start := len(c.shape_words)
 	// The pieces alone, on every backend: each builds what it reads from
 	// them (the GPU's and the software shader's grids, cv.grid_append).
@@ -547,7 +553,7 @@ fill_built :: proc(c: ^Recorder, paint: Paint, t: Transform2D) {
 		return
 	}
 	cmd: Command
-	cmd, inst.paint = shape_paint(c, paint)
+	cmd, inst.paint = draw_paint(c, paint, row)
 	push_shape(c, cmd, inst)
 }
 
@@ -573,19 +579,19 @@ paint_instance :: proc "contextless" (paint: Paint, t: Transform2D) -> Shape_Ins
 // units (its path's, or a glyph's font units, y down) to current units.
 // The paint fills as with fill_path (fill rule, anti-aliasing, feather).
 // The frame keeps `s`'s address: the shape must stay there, undestroyed,
-// until the frame has been rendered. With `slot` the paint's row is the
-// slot's while it holds (Paint_Slot).
-rec_fill_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
-	push_shape_instance(c, s, paint, 0, local, slot)
+// until the frame has been rendered. With a `row` made for the paint
+// (rec_paint_row) the draw names it rather than making one.
+rec_fill_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, local := TRANSFORM_IDENTITY, row := Paint_Row{}) {
+	r := row
+	push_shape_instance(c, s, paint, 0, local, &r)
 }
 
 // `fill_shape` at each of `locals`, sharing one paint row: a shape drawn
 // many times (an editor's anchors and handles) costs an instance each.
-rec_fill_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, locals: []Transform2D, slot: ^Paint_Slot = nil) {
-	own: Paint_Slot
-	sl := slot if slot != nil else &own
+rec_fill_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, locals: []Transform2D, row := Paint_Row{}) {
+	r := row
 	for local in locals {
-		push_shape_instance(c, s, paint, 0, local, sl)
+		push_shape_instance(c, s, paint, 0, local, &r)
 	}
 }
 
@@ -601,7 +607,15 @@ Paint_Slot :: struct {
 	canvas: ^Recorder,
 	gen:    u64,
 	row:    u32,
-	cmd:    Command,
+}
+
+// A paint's row in the frame and the image or gradient ramp it samples
+// (Command.image), made by rec_paint_row and named by every draw of the
+// paint, whatever state each is drawn under (its Draw_State).
+Paint_Row :: struct {
+	row:   u32,
+	image: Image_Id,
+	made:  bool,
 }
 
 // Draws the outline of `s` (built with one: shape_from_path's `outline`)
@@ -610,21 +624,21 @@ Paint_Slot :: struct {
 // no stroke to build. Contours the path leaves open stay open; ends and
 // corners round. A pixel takes its share within width / 2 of the outline
 // (cv.hairline); the paint's fill rule, anti-aliasing and feather do not
-// apply. As with fill_shape, the frame keeps `s`'s address, and `slot`
-// holds the paint's row (Paint_Slot), the same row its fills take.
-rec_hairline_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
+// apply. As with fill_shape, the frame keeps `s`'s address, and a `row`
+// made for the paint is named rather than a new one made.
+rec_hairline_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, local := TRANSFORM_IDENTITY, row := Paint_Row{}) {
 	if width > 0 {
-		push_shape_instance(c, s, paint, width, local, slot)
+		r := row
+		push_shape_instance(c, s, paint, width, local, &r)
 	}
 }
 
 // `hairline_shape` at each of `locals`, sharing one paint row.
-rec_hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, slot: ^Paint_Slot = nil) {
+rec_hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, row := Paint_Row{}) {
 	if width > 0 {
-		own: Paint_Slot
-		sl := slot if slot != nil else &own
+		r := row
 		for local in locals {
-			push_shape_instance(c, s, paint, width, local, sl)
+			push_shape_instance(c, s, paint, width, local, &r)
 		}
 	}
 }
@@ -639,7 +653,7 @@ rec_hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, l
 // costs its pixels' closed-form coverage (cv.marker) where a shape costs
 // its curves. A fill and a stroke both drawing images take two batches (a
 // draw binds one image).
-rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint), points: []Vec2) {
+rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint), points: []Vec2, fill_row := Paint_Row{}, stroke_row := Paint_Row{}) {
 	fp, filled := fill.?
 	sp, stroked := stroke.?
 	stroked &&= outline > 0
@@ -658,8 +672,8 @@ rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, 
 		return false
 	}
 	if filled && stroked && image(fp) && image(sp) {
-		rec_draw_markers(c, kind, radius, outline, fill, nil, points)
-		rec_draw_markers(c, kind, radius, outline, nil, stroke, points)
+		rec_draw_markers(c, kind, radius, outline, fill, nil, points, fill_row)
+		rec_draw_markers(c, kind, radius, outline, nil, stroke, points, {}, stroke_row)
 		return
 	}
 	cmd: Command
@@ -680,15 +694,11 @@ rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, 
 			// The fill's row on each marker, the stroke's the group's tint;
 			// the command binds the image one of them draws.
 			if filled {
-				p := fp
-				p.feather, p.fill_rule = 0, .Non_Zero
-				cmd, row = shape_paint(c, p)
+				cmd, row = draw_paint(c, fp, fill_row)
 			}
 			if stroked {
-				p := sp
-				p.feather, p.fill_rule = 0, .Non_Zero
 				scmd: Command
-				scmd, tint = shape_paint(c, p)
+				scmd, tint = draw_paint(c, sp, stroke_row)
 				if !filled || image(sp) {
 					cmd = scmd
 				}
@@ -716,10 +726,9 @@ rec_fill_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, 
 
 // One instance of `s` at `local` (under the current transform), a fill or
 // a hairline `hairline` pixels wide, unless it lies outside the target;
-// the paint's row is `slot`'s while it holds, else added (and kept in
-// `slot` when there is one).
+// the paint's row is `row`'s, made now when it has none (and kept there).
 @(private)
-push_shape_instance :: #force_inline proc(c: ^Recorder, s: ^Shape, paint: Paint, hairline: f32, local: Transform2D, slot: ^Paint_Slot) {
+push_shape_instance :: #force_inline proc(c: ^Recorder, s: ^Shape, paint: Paint, hairline: f32, local: Transform2D, row: ^Paint_Row) {
 	to := transform_multiply(local, state(c).transform)
 	inst := Shape_Instance{hairline = hairline} if hairline > 0 else paint_instance(paint, to)
 	inst.transform = transform_multiply(shape_local(s), to)
@@ -727,17 +736,11 @@ push_shape_instance :: #force_inline proc(c: ^Recorder, s: ^Shape, paint: Paint,
 		return
 	}
 	inst.shape = s
-	if slot != nil && slot.canvas == c && slot.gen == c.paint_gen {
-		inst.paint = slot.row
-		push_shape(c, slot.cmd, inst)
-		return
+	if !row.made {
+		row^ = rec_paint_row(c, paint, state(c).transform)
 	}
-	cmd: Command
-	cmd, inst.paint = shape_paint(c, paint)
-	if slot != nil {
-		slot^ = {c, c.paint_gen, inst.paint, cmd}
-	}
-	push_shape(c, cmd, inst)
+	inst.paint = row.row
+	push_shape(c, paint_command(c, row^), inst)
 }
 
 
@@ -747,9 +750,12 @@ push_shape_instance :: #force_inline proc(c: ^Recorder, s: ^Shape, paint: Paint,
 @(private)
 paint_opaque :: proc(c: ^Recorder, paint: Paint) -> bool {
 	st := state(c)
-	if st.alpha < 1 || st.composite_operation != composite_state_from_op(.Source_Over) {
-		return false
-	}
+	return st.alpha >= 1 && st.composite_operation == composite_state_from_op(.Source_Over) && flavor_opaque(paint)
+}
+
+// Whether every colour `paint` gives is opaque (an image's may not be).
+@(private)
+flavor_opaque :: proc(paint: Paint) -> bool {
 	opaque :: proc(gc: Gradient_Colors) -> bool {
 		switch g in gc {
 		case Two_Stop_Gradient:
@@ -786,19 +792,26 @@ paint_opaque :: proc(c: ^Recorder, paint: Paint) -> bool {
 // current state; several shapes may share them.
 @(private)
 shape_paint :: proc(c: ^Recorder, paint: Paint) -> (cmd: Command, row: u32) {
-	st := state(c)
+	return draw_paint(c, paint, {})
+}
+
+// The command and paint row a draw of `paint` takes under the current
+// state: `prepared`'s row when it has one, else one made now.
+@(private)
+draw_paint :: proc(c: ^Recorder, paint: Paint, prepared: Paint_Row) -> (cmd: Command, row: u32) {
+	pr := prepared if prepared.made else rec_paint_row(c, paint, state(c).transform)
+	return paint_command(c, pr), pr.row
+}
+
+// `paint`'s row under `t` (its user units to drawing coordinates): made
+// once and named by every draw of the paint, whatever each one's scissor,
+// clip and opacity (its state row, push_shape).
+@(private)
+rec_paint_row :: proc(c: ^Recorder, paint: Paint, t: Transform2D) -> Paint_Row {
 	flavor := paint.flavor
-	flavor_mul_alpha(&flavor, st.alpha)
-	sc, clip, exact := clip_scissor(c)
-	cmd = {
-		composite_operation = st.composite_operation,
-		scissor_rect        = scissor_rect_of(c, sc),
-	}
+	cmd: Command
 	attach_paint_image(c, &cmd, &flavor)
-	params := params_from_paint(&c.images, paint_space(paint, st.transform), &flavor, sc, c.fringe_width, c.fringe_width, -1)
-	if exact {
-		params.scissor_scale = {1, 1}
-	}
+	params := params_from_paint(&c.images, paint_space(paint, t), &flavor, c.fringe_width, c.fringe_width, -1)
 	if c.image_bounded && params.shader_type == .Fill_Image {
 		params.shader_type = .Fill_Image_Bounded
 	}
@@ -807,8 +820,39 @@ shape_paint :: proc(c: ^Recorder, paint: Paint) -> (cmd: Command, row: u32) {
 		params.tex_type = 1 if l == .Pdf else 0
 	}
 	params.spread = f32(u8(paint.spread) | transmute(u8)paint.gradient_clip << 2)
-	params.clip = clip
-	return cmd, add_paint(c, params)
+	return {add_paint(c, params), cmd.image, true}
+}
+
+// The command a draw of paint row `p` takes under the current state: its
+// blend and axis-aligned scissor, and the paint's image.
+@(private)
+paint_command :: proc(c: ^Recorder, p: Paint_Row) -> Command {
+	sc, _, _ := clip_scissor(c)
+	return {composite_operation = state(c).composite_operation, scissor_rect = scissor_rect_of(c, sc), image = p.image}
+}
+
+// The current state's row of the frame's draw states: its scissor, clip
+// and global alpha, the last row again when that is the same.
+@(private)
+draw_state_row :: proc(c: ^Recorder) -> u32 {
+	sc, clip, exact := clip_scissor(c)
+	d := NO_DRAW_STATE
+	d.clip, d.opacity = clip, state(c).alpha
+	if sc.has_extent && sc.extent[0] >= -0.5 && sc.extent[1] >= -0.5 {
+		m := sc.transform
+		d.scissor_mat = transform_to_mat3x4(transform_inverse(m))
+		d.scissor_ext = sc.extent
+		d.scissor_scale = {math.hypot(m[0], m[2]) / c.fringe_width, math.hypot(m[1], m[3]) / c.fringe_width}
+		if exact {
+			d.scissor_scale = {1, 1}
+		}
+	}
+	n := len(c.draw_states)
+	if c.draw_states[n - 1] == d {
+		return u32(n - 1)
+	}
+	append(&c.draw_states, d)
+	return u32(n)
 }
 
 // `fill_shape` with a paint row from `shape_paint`.
@@ -834,7 +878,7 @@ push_words_at :: proc(c: ^Recorder, cmd: Command, fg: Frame_Glyph, local: Transf
 // `push_shape_instance` for a glyph built into the frame (frame_glyph): a
 // fill with `paint`, or a hairline `hairline` pixels wide.
 @(private)
-push_words_instance :: proc(c: ^Recorder, fg: Frame_Glyph, paint: Paint, hairline: f32, local: Transform2D, slot: ^Paint_Slot = nil) {
+push_words_instance :: proc(c: ^Recorder, fg: Frame_Glyph, paint: Paint, hairline: f32, local: Transform2D, row := Paint_Row{}) {
 	to := transform_multiply(local, state(c).transform)
 	inst := Shape_Instance{hairline = hairline} if hairline > 0 else paint_instance(paint, to)
 	inst.transform = transform_multiply(fg.local, to)
@@ -842,16 +886,8 @@ push_words_instance :: proc(c: ^Recorder, fg: Frame_Glyph, paint: Paint, hairlin
 		return
 	}
 	inst.words = fg.words
-	if slot != nil && slot.canvas == c && slot.gen == c.paint_gen {
-		inst.paint = slot.row
-		push_shape(c, slot.cmd, inst)
-		return
-	}
 	cmd: Command
-	cmd, inst.paint = shape_paint(c, paint)
-	if slot != nil {
-		slot^ = {c, c.paint_gen, inst.paint, cmd}
-	}
+	cmd, inst.paint = draw_paint(c, paint, row)
 	push_shape(c, cmd, inst)
 }
 
@@ -885,13 +921,15 @@ device_bounds :: proc "contextless" (sb: Bounds, t: Transform2D, grow: f32) -> B
 // command's clip image is one, and its lifetime is by command).
 @(private)
 push_shape :: proc(c: ^Recorder, base: Command, inst: Shape_Instance, group: u32 = 0) {
+	inst := inst
+	inst.state = draw_state_row(c)
 	clip_use(c, inst)
 	append(&c.shapes, inst)
 	push_motions(c, 1)
 	at := u32(len(c.shapes) - 1)
 	if n := len(c.commands); n > 0 {
 		last := &c.commands[n - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.paints[c.shapes[at - 1].paint].clip == c.paints[inst.paint].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[inst.state].clip {
 			d.instances.count += 1
 			return
 		}
@@ -904,14 +942,17 @@ push_shape :: proc(c: ^Recorder, base: Command, inst: Shape_Instance, group: u32
 // `push_shape` for the last `n` instances appended at once.
 @(private)
 push_instances :: proc(c: ^Recorder, base: Command, n: int, group: u32 = 0) {
-	for inst in c.shapes[len(c.shapes) - n:] {
+	row := draw_state_row(c)
+	for &inst in c.shapes[len(c.shapes) - n:] {
+		inst.state = row
 		clip_use(c, inst)
 	}
 	push_motions(c, n)
 	at := u32(len(c.shapes) - n)
-	if k := len(c.commands); k > 0 {
+	// A group is one call's: never one with the last.
+	if k := len(c.commands); k > 0 && group == 0 {
 		last := &c.commands[k - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.paints[c.shapes[at - 1].paint].clip == c.paints[c.shapes[at].paint].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
 			d.instances.count += u32(n)
 			return
 		}
@@ -924,7 +965,7 @@ push_instances :: proc(c: ^Recorder, base: Command, n: int, group: u32 = 0) {
 // Strokes `p` with `paint`: the stroke's outline (stroke.odin) filled by
 // coverage like fill_path, each pixel once however the stroke overlaps
 // itself.
-rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
+rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint, row := Paint_Row{}) {
 	t := state(c).transform
 	scale := transform_average_scale(t)
 	if scale <= 0 {
@@ -942,7 +983,7 @@ rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
 	}
 	fill := paint
 	fill.fill_rule = .Non_Zero
-	fill_built(c, fill, t)
+	fill_built(c, fill, t, row)
 }
 
 // Adds a paint row to the frame and returns its index.
@@ -987,6 +1028,7 @@ attach_paint_image :: proc(c: ^Recorder, cmd: ^Command, flavor: ^Paint_Flavor) {
 Recorder_Mark :: struct {
 	commands: int,
 	paints:   int,
+	draw_states: int,
 	bytes:    int,
 	filters:  int,
 	runs:     int,
@@ -996,7 +1038,7 @@ Recorder_Mark :: struct {
 }
 
 rec_mark :: proc "contextless" (c: ^Recorder) -> Recorder_Mark {
-	return {len(c.commands), len(c.paints), len(c.bytes), len(c.filters), len(c.runs), len(c.shapes), len(c.shape_words), len(c.clips)}
+	return {len(c.commands), len(c.paints), len(c.draw_states), len(c.bytes), len(c.filters), len(c.runs), len(c.shapes), len(c.shape_words), len(c.clips)}
 }
 
 // Drops everything recorded since `m`. The render target must be the one
@@ -1010,6 +1052,7 @@ rec_truncate :: proc(c: ^Recorder, m: Recorder_Mark) {
 		}
 	}
 	resize(&c.paints, m.paints)
+	resize(&c.draw_states, max(m.draw_states, 1))
 	paint_rows_stale(c)
 	resize(&c.bytes, m.bytes)
 	resize(&c.filters, m.filters)
@@ -1043,6 +1086,8 @@ rec_flush :: proc(c: ^Recorder, output: Render_Output = 0) {
 	clear(&c.filters)
 	clear(&c.runs)
 	clear(&c.paints)
+	clear(&c.draw_states)
+	append(&c.draw_states, NO_DRAW_STATE)
 	clear(&c.shapes)
 	clear(&c.shape_words)
 	append(&c.shape_words, ..carried)
@@ -1054,7 +1099,7 @@ rec_flush :: proc(c: ^Recorder, output: Render_Output = 0) {
 // The frame recorded so far, as `flush` hands it over.
 @(private)
 canvas_frame :: proc "contextless" (c: ^Recorder) -> Frame {
-	return {paints = c.paints[:], commands = c.commands[:], bytes = c.bytes[:], filters = c.filters[:], runs = c.runs[:], shapes = c.shapes[:], shape_words = c.shape_words[:], motion = c.motion_blur, motions = c.motions[:]}
+	return {paints = c.paints[:], draw_states = c.draw_states[:], commands = c.commands[:], bytes = c.bytes[:], filters = c.filters[:], runs = c.runs[:], shapes = c.shapes[:], shape_words = c.shape_words[:], motion = c.motion_blur, motions = c.motions[:]}
 }
 
 @(private)
@@ -1080,6 +1125,7 @@ Recorded_Frame :: struct {
 	height:      u32,
 	dpi:         f32,
 	paints:      [dynamic]Params,
+	draw_states: [dynamic]Draw_State,
 	commands:    [dynamic]Command,
 	bytes:       [dynamic]u8,
 	filters:     [dynamic]Image_Filter,
@@ -1095,6 +1141,7 @@ Recorded_Frame :: struct {
 
 recorded_frame_destroy :: proc(f: ^Recorded_Frame) {
 	delete(f.paints)
+	delete(f.draw_states)
 	delete(f.commands)
 	delete(f.bytes)
 	delete(f.filters)
@@ -1127,6 +1174,8 @@ rec_canvas_take :: proc(c: ^Recorder, out: ^Recorded_Frame) {
 	clip_seal(c)
 	carried := clip_carry(c)
 	swap_clear(&c.paints, &out.paints)
+	swap_clear(&c.draw_states, &out.draw_states)
+	append(&c.draw_states, NO_DRAW_STATE)
 	swap_clear(&c.commands, &out.commands)
 	swap_clear(&c.bytes, &out.bytes)
 	swap_clear(&c.filters, &out.filters)
@@ -1160,19 +1209,11 @@ params_from_paint :: proc(
 	images: ^Image_Store,
 	global_transform: Transform2D,
 	flavor: ^Paint_Flavor,
-	scissor: Scissor,
 	stroke_width: f32,
 	fringe_width: f32,
 	stroke_thr: f32,
 ) -> Params {
 	p := default_params()
-
-	if scissor.has_extent && scissor.extent[0] >= -0.5 && scissor.extent[1] >= -0.5 {
-		m := scissor.transform
-		p.scissor_mat = transform_to_mat3x4(transform_inverse(m))
-		p.scissor_ext = scissor.extent
-		p.scissor_scale = {math.hypot(m[0], m[2]) / fringe_width, math.hypot(m[1], m[3]) / fringe_width}
-	}
 
 	p.stroke_mult = (stroke_width * 0.5 + fringe_width * 0.5) / fringe_width
 	p.stroke_thr = stroke_thr

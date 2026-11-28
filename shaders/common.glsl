@@ -58,8 +58,6 @@ vec2 transform_point(int base, vec2 p) {
 
 vec4 inner_col() { return P(6); }
 vec4 outer_col() { return P(7); }
-vec2 scissor_ext() { return P(8).xy; }
-vec2 scissor_scale() { return P(8).zw; }
 vec2 extent() { return P(9).xy; }
 float radius() { return P(9).z; }
 float feather() { return P(9).w; }
@@ -72,12 +70,6 @@ float sd_round_rect(vec2 pt, vec2 ext, float rad) {
     vec2 ext2 = ext - vec2(rad, rad);
     vec2 d = abs(pt) - ext2;
     return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - rad;
-}
-
-float scissor_mask(vec2 p) {
-    vec2 sc = abs(transform_point(0, p)) - scissor_ext();
-    sc = vec2(0.5, 0.5) - sc * scissor_scale();
-    return clamp(sc.x, 0.0, 1.0) * clamp(sc.y, 0.0, 1.0);
 }
 
 // Coverage from the vertex (u, v): a pyramid across the stroke with a

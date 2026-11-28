@@ -126,12 +126,15 @@ sdl_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 	}
 	vert_count := len(b.verts)
 	paint_count := len(frame.paints) + len(b.paints)
+	// Row 0 at least: the groups' records and the planner's quads take it.
+	state_count := max(len(frame.draw_states), 1)
 	instance_count := len(frame.shapes) + len(b.groups)
 	motion_count := len(frame.motions)
 	// A frame whose buffers the device can't provide (out of memory, a lost
 	// device) is dropped, not drawn from nil buffers.
 	if !stream_reserve(b, &b.vertex_stream, vert_count * size_of(Vertex), {.VERTEX}) ||
 	   !stream_reserve(b, &b.paint_stream, paint_count * size_of(Paint), {.GRAPHICS_STORAGE_READ}) ||
+	   !stream_reserve(b, &b.state_stream, state_count * size_of([5][4]f32), {.GRAPHICS_STORAGE_READ}) ||
 	   !stream_reserve(b, &b.instance_stream, instance_count * size_of(vg.Shader_Instance), {.GRAPHICS_STORAGE_READ}) ||
 	   (motion_count > 0 && !stream_reserve(b, &b.motion_stream, motion_count * size_of(vg.Shader_Motion), {.GRAPHICS_STORAGE_READ})) {
 		return
@@ -176,6 +179,15 @@ sdl_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 		} else {
 			uploaded = false
 		}
+	}
+	if states := ([^][5][4]f32)(stream_map(b, &b.state_stream, state_count)); states != nil {
+		states[0] = vg.pack_draw_state(vg.NO_DRAW_STATE)
+		for d, i in frame.draw_states {
+			states[i] = vg.pack_draw_state(d)
+		}
+		stream_commit(b, &b.state_stream, copy_pass, state_count * size_of([5][4]f32))
+	} else {
+		uploaded = false
 	}
 	if instance_count > 0 {
 		// Written once, straight into the mapped transfer buffer.
@@ -863,10 +875,10 @@ begin_pass :: proc(r: ^Recorder, target, second: Image, origin: [2]i32) -> bool 
 	sdl.BindGPUVertexBuffers(r.pass, 0, &vertices, 1)
 	// The group shader reads the instances too, and the motion variants
 	// their motions.
-	storage := [4]^sdl.GPUBuffer{r.b.paint_stream.buffer, r.b.shapes.buffer, r.b.instance_stream.buffer, r.b.motion_stream.buffer}
+	storage := [5]^sdl.GPUBuffer{r.b.paint_stream.buffer, r.b.shapes.buffer, r.b.instance_stream.buffer, r.b.state_stream.buffer, r.b.motion_stream.buffer}
 	bound: u32 = 1
-	if storage[1] != nil && storage[2] != nil {
-		bound = 4 if second.texture != nil && storage[3] != nil else 3
+	if storage[1] != nil && storage[2] != nil && storage[3] != nil {
+		bound = 5 if second.texture != nil && storage[4] != nil else 4
 	}
 	sdl.BindGPUFragmentStorageBuffers(r.pass, 0, &storage[0], bound)
 	if instances := r.b.instance_stream.buffer; instances != nil {

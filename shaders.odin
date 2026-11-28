@@ -80,7 +80,7 @@ SHADER_SHAPES :: #load("shaders/shapes.glsl", string)
 // The samplers and storage buffers a fragment unit may read, in the order
 // a backend binds them: a unit reads a prefix of each (shader_bindings_ok).
 SHADER_SAMPLERS :: [2]string{"tex", "glyphtex"}
-SHADER_BUFFERS :: [4]string{"Paints", "Shapes", "Members", "Motions"}
+SHADER_BUFFERS :: [5]string{"Paints", "Shapes", "Members", "States", "Motions"}
 
 // The prelude oksl compiles unit `u` after (its Options.prelude), with
 // `motion` its motion variant's; in `allocator`.

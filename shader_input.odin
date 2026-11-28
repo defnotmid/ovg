@@ -15,6 +15,9 @@ Shader_Instance :: struct {
 	data:   [4]u32,
 	// The scissor's pixels (target pixels x0, y0, x1, y1).
 	clip:   [4]f32,
+	// Its state row (.x; std430 pads the struct to 112 bytes, so the
+	// rest is padding).
+	state:  [4]u32,
 }
 
 // An instance's motion as the shaders read it (`Shape_Motion` in
@@ -39,6 +42,7 @@ shader_instance :: proc(inst: Shape_Instance, frame_words: []u32, offset: u32, c
 		uv = uv,
 		data = data,
 		clip = clip,
+		state = {inst.state, 0, 0, 0},
 	}
 }
 

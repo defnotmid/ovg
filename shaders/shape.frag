@@ -18,6 +18,7 @@ bool shape_is_hairline(uint z) {
 void main() {
     shape_clip();
     paint_index = data.y;
+    state_index = state;
     // The clip first: a pixel it cuts away takes no curve work.
     float clipped = clip_coverage();
     if (clipped < 1.0 / 510.0) {
@@ -56,7 +57,7 @@ void main() {
     if (coverage < 1.0 / 510.0) {
         discard;
     }
-    vec4 c = fill_color(shader_type(), fpos) * (stroke_mask(vec2(0.5, shape_ease(flags, coverage))) * scissor_mask(fpos));
+    vec4 c = fill_color(shader_type(), fpos) * opacity() * (stroke_mask(vec2(0.5, shape_ease(flags, coverage))) * scissor_mask(fpos));
     color = c;
 #ifdef MOTION
     motion = motion_over(data.w & 0x7fffffffu, fpos, c.a, vec4(0.0));

@@ -26,7 +26,7 @@ vec4 main_color() {
         return apply_tex_type(textureLod(tex, ftcoord, 0.0)) * inner_col();
     }
     vec4 result = fill_color(type, fpos);
-    result *= stroke_alpha * scissor_mask(fpos);
+    result *= stroke_alpha;
     return result;
 }
 

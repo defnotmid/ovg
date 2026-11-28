@@ -13,7 +13,8 @@
 // offset in `shapes`, paint row and flags (bit 0: even-odd; bit 1:
 // aliased, the pixel centre's winding; bit 2: an eased edge; a hairline's
 // width instead), and its scissor's pixels (target pixels x0, y0, x1, y1:
-// draws aren't scissored, so instances of any scissor draw together).
+// draws aren't scissored, so instances of any scissor draw together), and
+// its state row (state.x, a row of `states`; the rest is padding).
 struct Shape_Instance {
     vec4 m;
     vec4 t;
@@ -21,6 +22,7 @@ struct Shape_Instance {
     vec4 uv;
     uvec4 data;
     vec4 clip;
+    uvec4 state;
 };
 
 // An instance's motion (ovg Shape_Motion): at drawing coordinates p its
@@ -39,11 +41,31 @@ struct Shape_Motion {
 layout(std430) readonly buffer Shapes { uint words[]; } shapes;
 // The frame's instances (and groups' records), for scissors and groups.
 layout(std430) readonly buffer Members { Shape_Instance rows[]; } members;
+// The draws' states (ovg Draw_State, pack_draw_state), five vec4 a row:
+// the scissor's matrix (rows 0-2 .xyz), extent and edge scale (row 3),
+// the opacity (row 4 .x) and the clip (row 0 .w; its cell in rows 1-2 .w
+// and row 4 .yz). Declared before Motions, so a still variant binds four
+// storage buffers and a motion variant five.
+layout(std430) readonly buffer States { vec4 rows[]; } states;
 #ifdef MOTION
 layout(std430) readonly buffer Motions { Shape_Motion rows[]; } motions;
 #endif
 
 uint curves_word(uint i) { return shapes.words[i]; }
+
+// The fragment's state row (set by each unit's main, with paint_index).
+uint state_index;
+vec4 S(int i) { return states.rows[state_index * 5u + uint(i)]; }
+
+float opacity() { return S(4).x; }
+
+// 1 inside the state's scissor, ramping to 0 across its edge.
+float scissor_mask(vec2 p) {
+    vec2 q = (S(0).xyz * p.x + S(1).xyz * p.y + S(2).xyz).xy;
+    vec2 sc = abs(q) - S(3).xy;
+    sc = vec2(0.5, 0.5) - sc * S(3).zw;
+    return clamp(sc.x, 0.0, 1.0) * clamp(sc.y, 0.0, 1.0);
+}
 
 // uv and data are the same at every pixel of an instance: the software
 // backend passes them as uniforms (shader_cpu_defines), so oksl's CPU program
@@ -54,6 +76,8 @@ uint curves_word(uint i) { return shapes.words[i]; }
 #ifdef SHAPE_FLAT_UNIFORMS
 uniform vec4 uv;
 uniform uvec4 data;
+// The instance's state row.
+uniform uint state;
 // ovg.Transform2D {a, b, c, d, e, f}: rc_linear (a, b, c, d), rc_offset (e, f).
 uniform vec4 rc_linear;
 uniform vec2 rc_offset;
@@ -70,6 +94,8 @@ layout(location = 2) flat in vec4 uv;
 // The instance's data, its w the instance's index, with bit 31 set when its
 // quad reaches out of its scissor.
 layout(location = 3) flat in uvec4 data;
+// The instance's state row.
+layout(location = 4) flat in uint state;
 #endif
 
 layout(location = 0) out vec4 color;
@@ -94,22 +120,22 @@ void shape_clip() {
     }
 }
 
-// The coverage of the paint row's clip at the pixel (ovg clip_path): 1
-// without one (P(0).w 0), 0 for one cut away whole (-1); else its image
+// The coverage of the state row's clip at the pixel (ovg clip_path): 1
+// without one (S(0).w 0), 0 for one cut away whole (-1); else its image
 // (`glyphtex`, its clip's coverage times each parent's) read exactly, by
 // texelFetch at the pixel's drawing coordinates (which stay right on a
-// layer's window too) less its cell's corner (P(1).w, P(2).w), 0 outside
-// the cell (to P(3).w, P(4).w).
+// layer's window too) less its cell's corner (S(1).w, S(2).w), 0 outside
+// the cell (to S(4).y, S(4).z).
 float clip_coverage() {
-    float state = P(0).w;
-    if (state == 0.0) {
+    float clipped = S(0).w;
+    if (clipped == 0.0) {
         return 1.0;
     }
     vec2 p = floor(fpos);
-    if (state < 0.0 || p.x < P(1).w || p.y < P(2).w || p.x >= P(3).w || p.y >= P(4).w) {
+    if (clipped < 0.0 || p.x < S(1).w || p.y < S(2).w || p.x >= S(4).y || p.y >= S(4).z) {
         return 0.0;
     }
-    return texelFetch(glyphtex, ivec2(p - vec2(P(1).w, P(2).w)), 0).a;
+    return texelFetch(glyphtex, ivec2(p - vec2(S(1).w, S(2).w)), 0).a;
 }
 
 // A fill's coverage, eased across its edge (smoothstep) when its flags

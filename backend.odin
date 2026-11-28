@@ -69,15 +69,14 @@ Shader_Type :: enum u8 {
 	Fill_Image_Bounded        = 23,
 }
 
-// A draw's paint (a row of `Frame.paints`). Every backend's shaders read
-// it packed (`pack_frag_uniforms`).
+// A paint (a row of `Frame.paints`), shared by every draw of it: what it
+// draws, in drawing coordinates, whatever a draw's scissor, clip and
+// opacity (its `Draw_State`). Every backend's shaders read it packed
+// (`pack_frag_uniforms`); so do filter passes and the backends' quads.
 Params :: struct {
-	scissor_mat:                 [12]f32,
 	paint_mat:                   [12]f32,
 	inner_col:                   [4]f32,
 	outer_col:                   [4]f32,
-	scissor_ext:                 [2]f32,
-	scissor_scale:               [2]f32,
 	extent:                      [2]f32,
 	radius:                      f32,
 	feather:                     f32,
@@ -100,35 +99,22 @@ Params :: struct {
 	// longer step in level 0's texels from one pixel to the next, at least
 	// 0. The paint is affine, so it holds at every pixel.
 	image_lod:                   f32,
-	// The draw's clip (clip_path): one-based in the canvas's frame clips, 0
-	// for none, and the drawing-coordinate pixels its image covers (x0, y0,
-	// x1, y1; empty when it has none, cutting the draw away), set when the
-	// frame is sealed.
-	clip:                        u32,
-	clip_cell:                   [4]f32,
 }
 
 default_params :: proc "contextless" () -> Params {
-	return {scissor_ext = {1, 1}, scissor_scale = {1, 1}}
+	return {}
 }
 
-// The 14 x vec4 uniform array the fragment shader reads as `frag[]`.
+// The 14 x vec4 uniform array the fragment shader reads as `frag[]`. Rows
+// 0-2 and 8 are unused (a draw's scissor and clip are its state's,
+// `pack_draw_state`): the layout stays until the row shrinks to the
+// paint's.
 pack_frag_uniforms :: proc "contextless" (p: Params) -> (out: [14][4]f32) {
-	// The clip (shapes.glsl clip_coverage) in the rows' spare lanes: 0 none,
-	// 1 its image's cell in the next four, -1 cut away whole.
-	clipped: f32 = 0
-	if p.clip != 0 {
-		clipped = 1 if p.clip_cell[0] < p.clip_cell[2] && p.clip_cell[1] < p.clip_cell[3] else -1
-	}
-	out[0] = {p.scissor_mat[0], p.scissor_mat[1], p.scissor_mat[2], clipped}
-	out[1] = {p.scissor_mat[4], p.scissor_mat[5], p.scissor_mat[6], p.clip_cell[0]}
-	out[2] = {p.scissor_mat[8], p.scissor_mat[9], p.scissor_mat[10], p.clip_cell[1]}
-	out[3] = {p.paint_mat[0], p.paint_mat[1], p.paint_mat[2], p.clip_cell[2]}
-	out[4] = {p.paint_mat[4], p.paint_mat[5], p.paint_mat[6], p.clip_cell[3]}
+	out[3] = {p.paint_mat[0], p.paint_mat[1], p.paint_mat[2], 0}
+	out[4] = {p.paint_mat[4], p.paint_mat[5], p.paint_mat[6], 0}
 	out[5] = {p.paint_mat[8], p.paint_mat[9], p.paint_mat[10], 0}
 	out[6] = p.inner_col
 	out[7] = p.outer_col
-	out[8] = {p.scissor_ext[0], p.scissor_ext[1], p.scissor_scale[0], p.scissor_scale[1]}
 	out[9] = {p.extent[0], p.extent[1], p.radius, p.feather}
 	out[10] = {p.stroke_mult, p.stroke_thr, p.tex_type, f32(p.shader_type)}
 	out[11] = {
@@ -139,6 +125,47 @@ pack_frag_uniforms :: proc "contextless" (p: Params) -> (out: [14][4]f32) {
 	}
 	out[12] = {p.image_blur_filter_coeff[0], p.image_blur_filter_coeff[1], p.image_blur_filter_coeff[2], p.image_blur_filter_edge}
 	out[13] = {p.spread, p.focal[0], p.focal[1], p.focal[2]}
+	return
+}
+
+// What a shape draw takes from the state it is drawn under, apart from its
+// paint (a row of `Frame.draw_states`; consecutive draws under one state
+// share one, and row 0 is none of it): its scissor (the inverse of the
+// scissor's transform, its half extent, and its edge ramp's scale), its
+// clip (clip_path: one-based in the frame's clips, 0 for none, and the
+// drawing-coordinate pixels its image covers, x0, y0, x1, y1, empty when it
+// has none and cuts the draw away, set when the frame is sealed) and its
+// opacity, which multiplies the paint's colour.
+Draw_State :: struct {
+	scissor_mat:   [12]f32,
+	scissor_ext:   [2]f32,
+	scissor_scale: [2]f32,
+	clip:          u32,
+	clip_cell:     [4]f32,
+	opacity:       f32,
+}
+
+// A draw under no scissor or clip, at full opacity (row 0 of a frame's).
+NO_DRAW_STATE :: Draw_State {
+	scissor_ext   = {1, 1},
+	scissor_scale = {1, 1},
+	opacity       = 1,
+}
+
+// The five vec4 the shape shaders read of a state row (shapes.glsl S()):
+// the scissor's matrix in rows 0-2 (.xyz), its extent and scale in row 3,
+// the opacity in row 4 .x, and the clip in the spare lanes: row 0 .w 0
+// none, 1 its image's cell (rows 1-2 .w, row 4 .yz), -1 cut away whole.
+pack_draw_state :: proc "contextless" (d: Draw_State) -> (out: [5][4]f32) {
+	clipped: f32 = 0
+	if d.clip != 0 {
+		clipped = 1 if d.clip_cell[0] < d.clip_cell[2] && d.clip_cell[1] < d.clip_cell[3] else -1
+	}
+	out[0] = {d.scissor_mat[0], d.scissor_mat[1], d.scissor_mat[2], clipped}
+	out[1] = {d.scissor_mat[4], d.scissor_mat[5], d.scissor_mat[6], d.clip_cell[0]}
+	out[2] = {d.scissor_mat[8], d.scissor_mat[9], d.scissor_mat[10], d.clip_cell[1]}
+	out[3] = {d.scissor_ext[0], d.scissor_ext[1], d.scissor_scale[0], d.scissor_scale[1]}
+	out[4] = {d.opacity, d.clip_cell[2], d.clip_cell[3], 0}
 	return
 }
 
@@ -289,6 +316,8 @@ Shape_Instance :: struct {
 	words:       Range,
 	transform:   Transform2D,
 	paint:       u32,
+	// Its row of `Frame.draw_states`.
+	state:       u32,
 	rule:        Fill_Rule,
 	edge:        Shape_Edge,
 	marker:      Marker_Kind,
@@ -387,6 +416,7 @@ Command :: struct {
 // Everything one `flush` hands to the backend.
 Frame :: struct {
 	paints:    []Params,
+	draw_states: []Draw_State,
 	commands:  []Command,
 	// Uniform blocks of program runs (`Program_Run.uniforms`).
 	bytes:     []u8,
