@@ -45,8 +45,6 @@ Builder :: struct {
 	// of what a caller's paint or filter points at.
 	image_rows: map[u64]Scene_Image_Id,
 	virtuals:   [dynamic]Image_Id,
-	transform:  Transform2D,
-	transform_row: Transform_Id,
 	nearness:   f32,
 	motion_row: Motion_Id,
 	// Per font drawn this frame (the first `nfonts`): its glyphs' path rows.
@@ -214,14 +212,16 @@ b_draw :: proc(c: ^Canvas, d: Scene_Draw) -> int {
 	return len(seg) - 1
 }
 
+// `t` as a transform row: the last one again when it is the same (it was
+// just written, so the compare reads what is in cache).
 @(private)
 b_transform :: proc(c: ^Canvas, t: Transform2D) -> Transform_Id {
-	b := &c.build
-	if b.transform_row == 0 || b.transform != t {
-		b.transform = t
-		b.transform_row = scene_add_transform(&b.scene, t)
+	rows := &c.build.scene.transforms
+	if n := len(rows); n > 0 && rows[n - 1] == t {
+		return Transform_Id(n)
 	}
-	return b.transform_row
+	append(rows, t)
+	return Transform_Id(len(rows))
 }
 
 // `p` (drawing units) as a Scene path.
@@ -1147,7 +1147,7 @@ b_reset :: proc(c: ^Canvas) {
 		image_store_remove(&c.images, id)
 	}
 	clear(&b.virtuals)
-	b.transform_row, b.motion_row = 0, 0
+	b.motion_row = 0
 	for &f in b.fonts[:b.nfonts] {
 		for g in f.set {
 			f.paths[g] = 0
