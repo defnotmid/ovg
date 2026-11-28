@@ -21,6 +21,7 @@ Mask_Id :: distinct u32
 Stroke_Id :: distinct u32
 Motion_Id :: distinct u32
 Lut_Id :: distinct u32
+Filter_Id :: distinct u32
 // A Scene's image row (Scene_Image), not the image store's Image_Id.
 Scene_Image_Id :: distinct u32
 
@@ -254,17 +255,41 @@ Clip_Push :: struct {
 
 Clip_Pop :: struct {}
 
-// The draws to the matching pop composited as one.
+// The draws to the matching pop composited as one. `blur` (a standard
+// deviation) and `filter` (none: 0) are in the user space of `transform`,
+// required with either; a blurred or filtered layer is isolated and
+// composites source-over.
 Layer_Push :: struct {
-	opacity:  f32,
-	blend:    Scene_Blend,
-	isolated: bool,
-	knockout: bool,
-	filters:  Range,
-	mask:     Mask_Id,
+	opacity:   f32,
+	blend:     Scene_Blend,
+	isolated:  bool,
+	knockout:  bool,
+	mask:      Mask_Id,
+	blur:      f32,
+	filter:    Filter_Id,
+	transform: Transform_Id,
 }
 
 Layer_Pop :: struct {}
+
+// A registered program run into `target` (a store image, RGBA8 or
+// RGBA16F) at its place in the draw list, as run_program: its uniform
+// block a range of `bytes`, its channels Scene images (0: none). Clips,
+// transforms and layers don't apply to it.
+Scene_Program :: struct {
+	program:  Program_Id,
+	target:   Scene_Image_Id,
+	uniforms: Range,
+	channels: [PROGRAM_MAX_CHANNELS]Scene_Image_Id,
+	flags:    Program_Flags,
+}
+
+// The host's procedure called with `user` at its place in the draw list,
+// as run_external. `user` must outlive the render.
+Scene_External :: struct {
+	fn:   External_Proc,
+	user: rawptr,
+}
 
 Scene_Draw :: union {
 	Scene_Fill,
@@ -275,6 +300,20 @@ Scene_Draw :: union {
 	Clip_Pop,
 	Layer_Push,
 	Layer_Pop,
+	Scene_Program,
+	Scene_External,
+}
+
+// A filter graph (filter.odin's Filter, as rows): ranges of the scene's
+// filter tables. A primitive's merge inputs, kernel and transfer values
+// and feImage index into its own graph's ranges.
+Scene_Filter :: struct {
+	primitives: Range,
+	refs:       Range,
+	values:     Range,
+	images:     Range,
+	region:     Filter_Region,
+	srgb:       bool,
 }
 
 // How a mask reads its group.
@@ -326,8 +365,17 @@ Scene :: struct {
 	masks:      [dynamic]Scene_Mask,
 	patterns:   [dynamic]Pattern_Cell,
 	luts:       [dynamic][256]u8,
-	filters:    [dynamic]Image_Filter,
-	motions:    [dynamic]Shape_Motion,
+	filters:           [dynamic]Scene_Filter,
+	filter_primitives: [dynamic]Filter_Primitive,
+	filter_refs:       [dynamic]Filter_Ref,
+	filter_values:     [dynamic]f32,
+	filter_images:     [dynamic]Scene_Image_Id,
+	// Where a moving draw was when the shutter opened: set_motion's
+	// argument, from where it is at the middle (device space). A surface is
+	// a run of consecutive draws with the same motion, none included.
+	motions:           [dynamic]Transform2D,
+	// Program uniform blocks.
+	bytes:             [dynamic]u8,
 }
 
 scene_init :: proc(s: ^Scene, allocator := context.allocator) {
@@ -346,8 +394,13 @@ scene_init :: proc(s: ^Scene, allocator := context.allocator) {
 	s.masks = make([dynamic]Scene_Mask, allocator)
 	s.patterns = make([dynamic]Pattern_Cell, allocator)
 	s.luts = make([dynamic][256]u8, allocator)
-	s.filters = make([dynamic]Image_Filter, allocator)
-	s.motions = make([dynamic]Shape_Motion, allocator)
+	s.filters = make([dynamic]Scene_Filter, allocator)
+	s.filter_primitives = make([dynamic]Filter_Primitive, allocator)
+	s.filter_refs = make([dynamic]Filter_Ref, allocator)
+	s.filter_values = make([dynamic]f32, allocator)
+	s.filter_images = make([dynamic]Scene_Image_Id, allocator)
+	s.motions = make([dynamic]Transform2D, allocator)
+	s.bytes = make([dynamic]u8, allocator)
 }
 
 scene_destroy :: proc(s: ^Scene) {
@@ -367,7 +420,12 @@ scene_destroy :: proc(s: ^Scene) {
 	delete(s.patterns)
 	delete(s.luts)
 	delete(s.filters)
+	delete(s.filter_primitives)
+	delete(s.filter_refs)
+	delete(s.filter_values)
+	delete(s.filter_images)
 	delete(s.motions)
+	delete(s.bytes)
 	s^ = {}
 }
 
@@ -391,7 +449,12 @@ scene_clear :: proc(s: ^Scene) {
 	clear(&s.patterns)
 	clear(&s.luts)
 	clear(&s.filters)
+	clear(&s.filter_primitives)
+	clear(&s.filter_refs)
+	clear(&s.filter_values)
+	clear(&s.filter_images)
 	clear(&s.motions)
+	clear(&s.bytes)
 }
 
 scene_add_transform :: proc(s: ^Scene, t: Transform2D) -> Transform_Id {
@@ -443,6 +506,42 @@ scene_add_image :: proc(s: ^Scene, image: Scene_Image) -> Scene_Image_Id {
 	return Scene_Image_Id(len(s.images))
 }
 
+// A filter graph copied into the scene's tables, its feImage inputs as
+// Scene images (`images[i]` for `f.images[i]`).
+scene_add_filter :: proc(s: ^Scene, f: Filter, images: []Scene_Image_Id = nil) -> Filter_Id {
+	row := Scene_Filter {
+		primitives = {u32(len(s.filter_primitives)), u32(len(f.primitives))},
+		refs       = {u32(len(s.filter_refs)), u32(len(f.merge_refs))},
+		values     = {u32(len(s.filter_values)), u32(len(f.values))},
+		images     = {u32(len(s.filter_images)), u32(len(images))},
+		region     = f.region,
+		srgb       = f.srgb,
+	}
+	append(&s.filter_primitives, ..f.primitives)
+	append(&s.filter_refs, ..f.merge_refs)
+	append(&s.filter_values, ..f.values)
+	append(&s.filter_images, ..images)
+	append(&s.filters, row)
+	return Filter_Id(len(s.filters))
+}
+
+// A motion: `opened`, where what is drawn was when the shutter opened, as
+// set_motion takes it.
+scene_add_motion :: proc(s: ^Scene, opened: Transform2D) -> Motion_Id {
+	append(&s.motions, opened)
+	return Motion_Id(len(s.motions))
+}
+
+// A uniform block copied into `bytes`, 16-byte aligned.
+scene_add_bytes :: proc(s: ^Scene, b: []u8) -> Range {
+	for len(s.bytes) % 16 != 0 {
+		append(&s.bytes, 0)
+	}
+	at := u32(len(s.bytes))
+	append(&s.bytes, ..b)
+	return {at, u32(len(b))}
+}
+
 // Appends a draw to `main`. A scene is built dependencies first: the
 // draws of its masks and pattern cells (scene_add_draws), then main, which
 // stays the draws' last range. A range appended after main has begun would
@@ -487,6 +586,10 @@ Scene_Error :: enum u8 {
 	// A Clip_Pop or Layer_Pop without its push, or a push without its pop,
 	// within one draw range.
 	Unbalanced,
+	// A draw where it can't be: motion, a program or an external call in a
+	// mask's or a pattern cell's draws; a program whose target isn't a store
+	// image, or whose channel is its target.
+	Misplaced,
 	// Valid, but not something this renderer draws yet (scene_record).
 	Unsupported,
 }
@@ -508,6 +611,7 @@ Scene_Table :: enum u8 {
 	Masks,
 	Patterns,
 	Images,
+	Filters,
 }
 
 // Checks a whole scene once: every handle set where required and inside
@@ -603,6 +707,16 @@ scene_check :: proc(s: ^Scene) -> Scene_Problem {
 			return {e, .Patterns, i}
 		}
 	}
+	for f, i in s.filters {
+		if !in_range(f.primitives, len(s.filter_primitives)) || !in_range(f.refs, len(s.filter_refs)) || !in_range(f.values, len(s.filter_values)) || !in_range(f.images, len(s.filter_images)) {
+			return {.Range_Out_Of_Bounds, .Filters, i}
+		}
+		for img in s.filter_images[f.images.start:][:f.images.count] {
+			if e := handle(u32(img), len(s.images), true); e != .None {
+				return {e, .Filters, i}
+			}
+		}
+	}
 	if !in_range(s.main, len(s.draws)) {
 		return {.Range_Out_Of_Bounds, .Draws, int(s.main.start)}
 	}
@@ -649,6 +763,9 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 		}
 		if e := handle(u32(l.motion), len(s.motions), false); e != .None {
 			return e
+		}
+		if l.motion != 0 && !is_main {
+			return .Misplaced
 		}
 		if l.mask != 0 && !before(s.masks[l.mask - 1].draws, r, is_main) {
 			return .Dependency_Order
@@ -712,11 +829,38 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			}
 		case Layer_Push:
 			append(&open, Open.Layer)
-			if int(d.filters.start) + int(d.filters.count) > len(s.filters) {
-				e = .Range_Out_Of_Bounds
-			} else if e = handle(u32(d.mask), len(s.masks), false); e == .None && d.mask != 0 && !before(s.masks[d.mask - 1].draws, r, is_main) {
+			if e = handle(u32(d.mask), len(s.masks), false); e == .None && d.mask != 0 && !before(s.masks[d.mask - 1].draws, r, is_main) {
 				e = .Dependency_Order
 			}
+			if e == .None {
+				e = handle(u32(d.filter), len(s.filters), false)
+			}
+			if e == .None {
+				e = handle(u32(d.transform), len(s.transforms), d.filter != 0 || d.blur != 0)
+			}
+		case Scene_Program:
+			e = .Misplaced if !is_main else .None
+			if e == .None {
+				e = handle(u32(d.target), len(s.images), true)
+			}
+			if e == .None {
+				if _, stored := s.images[d.target - 1].(Image_Id); !stored {
+					e = .Misplaced
+				}
+			}
+			if e == .None && int(d.uniforms.start) + int(d.uniforms.count) > len(s.bytes) {
+				e = .Range_Out_Of_Bounds
+			}
+			for ch in d.channels {
+				if e == .None {
+					e = handle(u32(ch), len(s.images), false)
+				}
+				if e == .None && ch == d.target {
+					e = .Misplaced
+				}
+			}
+		case Scene_External:
+			e = .Misplaced if !is_main else .Missing_Handle if d.fn == nil else .None
 		case Layer_Pop:
 			if last, ok := pop_safe(&open); !ok || last != .Layer {
 				e = .Unbalanced

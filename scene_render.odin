@@ -7,10 +7,11 @@ import "core:slice"
 // A Scene recorded onto a canvas, through its layer stack, so that either
 // backend draws it with today's machinery (docs/scene.md, staging step 4).
 // What this path can't yet draw exactly is rejected whole, before anything
-// is recorded, rather than drawn approximately: layer filters, motion, a
-// Porter-Duff operation with a mask, what reads its backdrop through a path
-// clip, clips directly inside a knockout group, and the pattern cases
-// listed at scene_record_supported. Non-isolated and knockout groups are
+// is recorded, rather than drawn approximately: a Porter-Duff operation
+// with a mask, clips directly inside a knockout group, motion and filters
+// inside a non-isolated, knockout or Porter-Duff group, programs and
+// external calls inside a layer, and the pattern cases listed at
+// scene_record_supported. Non-isolated and knockout groups are
 // drawn as scene_group and scene_knockout say. A layer or a run
 // under a Porter-Duff operation is drawn into an image first, which then
 // composites with the operation where it isn't transparent (bounded).
@@ -25,8 +26,12 @@ import "core:slice"
 // and outside every layer, into an image of the canvas's size: a luminance
 // mask's group isolated, then over its backdrop colour (PDF's /BC), its
 // transfer table (/TR) applied once to its value. Every reader copies that
-// image into its own mask, 1:1. Clips by path are layers;
-// clipping by coverage is the compile step that comes next.
+// image into its own mask, 1:1. Clips by path and run are clip_path:
+// coverage each draw takes.
+//
+// A layer's blur and filter graph go to layer_push under the layer's
+// transform; motion starts a surface (set_motion) wherever it changes along
+// the draws; programs and external calls are recorded at their place.
 
 // What recording a scene works in, kept by the caller across scenes, and
 // the per-render images and shapes it made, released by
@@ -67,6 +72,12 @@ Scene_Renderer :: struct {
 	layer_ops:   [dynamic]Composite_Operation,
 	// The open bounded images, innermost last.
 	bounded:     [dynamic]Image_Id,
+	// Motion blur, when the scene has motion and the canvas records it:
+	// the surface the last draw started (its Motion_Id plus 1, 0 before
+	// the first) and the motion set for it.
+	moving:      bool,
+	surface:     u32,
+	motion:      Shape_Motion,
 }
 
 // A pattern cell's tile: its image and size in pixels, and the map from
@@ -188,6 +199,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 	clear(&r.layer_ops)
 	clear(&r.bounded)
 	r.alpha_pass, r.shape_pass = false, false
+	r.moving, r.surface = len(s.motions) > 0 && c.motion_blur, 0
 	scene_render_masks(r, c, ls, s)
 	scene_record_range(r, c, ls, s, s.main)
 	restore(c)
@@ -199,9 +211,6 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 @(private = "file")
 scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 	look :: proc(s: ^Scene, l: Scene_Look) -> bool {
-		if l.motion != 0 {
-			return false
-		}
 		// A mask or blend mode draws through a layer, which composites
 		// source-over: a Porter-Duff operation would apply inside it.
 		return l.blend.op == .Source_Over || l.mask == 0 && l.blend.mode == .Normal
@@ -213,9 +222,12 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 	// no Porter-Duff operations, which PDF's groups don't have and the
 	// group's alpha (scene_group) can't follow. A knockout group's elements
 	// are its draws and layers: no clips directly inside one yet.
-	Open :: enum u8 {Rect, Path_Clip, Isolated, Group, Knockout}
+	// Motion and filters inside a group drawn in passes (non-isolated,
+	// knockout, or under a Porter-Duff operation) would be drawn more than
+	// once: not yet. Programs and external calls go outside every layer.
+	Open :: enum u8 {Rect, Path_Clip, Isolated, Bounded, Group, Knockout}
 	opens := make([dynamic]Open, 0, 16, context.temp_allocator)
-	inside := 0
+	inside, passes, layers := 0, 0, 0
 	for d, k in s.draws {
 		l: Scene_Look
 		#partial switch v in d {
@@ -235,21 +247,36 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 			if inside > 0 {
 				return {.Unsupported, .Draws, k}
 			}
+		case Scene_Program, Scene_External:
+			if layers > 0 {
+				return {.Unsupported, .Draws, k}
+			}
 		}
 		if inside > 0 && l.blend.op != .Source_Over {
 			return {.Unsupported, .Draws, k}
 		}
+		if l.motion != 0 && (passes > 0 || l.blend.op != .Source_Over) {
+			return {.Unsupported, .Draws, k}
+		}
 		#partial switch v in d {
 		case Layer_Push:
-			o := Open.Knockout if v.knockout else .Isolated if v.isolated else .Group
+			o := Open.Knockout if v.knockout else .Isolated if v.isolated && v.blend.op == .Source_Over else .Bounded if v.isolated else .Group
+			if (v.filter != 0 || v.blur != 0) && (o != .Isolated || passes > 0) {
+				return {.Unsupported, .Draws, k}
+			}
 			append(&opens, o)
 			inside += int(o >= .Group)
+			passes += int(o >= .Bounded)
+			layers += 1
 		case Clip_Push:
 			_, rect := v.shape.(Clip_Rect)
 			append(&opens, Open.Rect if rect else .Path_Clip)
 		case Layer_Pop, Clip_Pop:
 			if len(opens) > 0 {
-				inside -= int(pop(&opens) >= .Group)
+				o := pop(&opens)
+				inside -= int(o >= .Group)
+				passes -= int(o >= .Bounded)
+				layers -= int(o >= .Isolated)
 			}
 		}
 		ok := true
@@ -281,7 +308,7 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 				}
 			}
 		case Layer_Push:
-			ok = v.filters.count == 0 && (v.blend.op == .Source_Over || v.mask == 0 && v.blend.mode == .Normal && v.isolated && !v.knockout)
+			ok = v.blend.op == .Source_Over || v.mask == 0 && v.blend.mode == .Normal && v.isolated && !v.knockout
 		}
 		if !ok {
 			return {.Unsupported, .Draws, k}
@@ -320,7 +347,7 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 				}
 			case Scene_Clear:
 				return {.Unsupported, .Draws, int(k)}
-			case Clip_Pop, Layer_Pop:
+			case Clip_Pop, Layer_Pop, Scene_Program, Scene_External:
 			}
 			if !has_look {
 				continue
@@ -531,6 +558,16 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			}
 			continue
 		}
+		if r.moving {
+			#partial switch v in d {
+			case Scene_Fill:
+				scene_motion(r, c, s, v.motion)
+			case Scene_Stroke:
+				scene_motion(r, c, s, v.motion)
+			case Scene_Glyphs:
+				scene_motion(r, c, s, v.motion)
+			}
+		}
 		switch v in d {
 		case Scene_Fill:
 			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, d: Scene_Draw) {
@@ -647,6 +684,29 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			}
 			params := Layer_Params{opacity = v.opacity, blend = scene_mode(r, v.blend.mode)}
 			scene_mask_params(s, v.mask, &params)
+			fl: Filter
+			if v.filter != 0 || v.blur != 0 {
+				// Lengths and the filter's user space are the layer's
+				// transform's, as layer_push takes the current one.
+				set_transform(c, scene_xf(r, s, v.transform))
+				params.blur = v.blur
+			}
+			if v.filter != 0 {
+				f := s.filters[v.filter - 1]
+				images := make([]Image_Id, f.images.count, context.temp_allocator)
+				for img, i in s.filter_images[f.images.start:][:f.images.count] {
+					images[i] = r.images[img - 1]
+				}
+				fl = {
+					primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
+					merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
+					srgb       = f.srgb,
+					region     = f.region,
+					values     = s.filter_values[f.values.start:][:f.values.count],
+					images     = images,
+				}
+				params.filter = &fl
+			}
 			layer_push(ls, c, params)
 			append(&r.layer_masks, v.mask)
 			append(&r.layer_ops, v.blend.op)
@@ -658,7 +718,31 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			if op := pop(&r.layer_ops); op != .Source_Over {
 				scene_bounded_end(r, c, ls, op)
 			}
+		case Scene_Program:
+			channels: [PROGRAM_MAX_CHANNELS]Image_Id
+			for ch, i in v.channels {
+				if ch != 0 {
+					channels[i] = r.images[ch - 1]
+				}
+			}
+			run_program(c, v.program, r.images[v.target - 1], s.bytes[v.uniforms.start:][:v.uniforms.count], channels[:], v.flags)
+		case Scene_External:
+			run_external(c, v.fn, v.user)
 		}
+	}
+}
+
+// Motion blur: a draw with motion `m` starts a surface where the motion
+// changes along the draws (a still draw, m = 0, too), as each set_motion
+// call does, and takes that surface's motion again after a restore put an
+// older one back.
+@(private = "file")
+scene_motion :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, m: Motion_Id) {
+	if u32(m) + 1 != r.surface {
+		set_motion(c, s.motions[m - 1] if m != 0 else TRANSFORM_IDENTITY)
+		r.surface, r.motion = u32(m) + 1, state(c).motion
+	} else if state(c).motion != r.motion {
+		state(c).motion = r.motion
 	}
 }
 

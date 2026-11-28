@@ -1,0 +1,375 @@
+package ovg
+
+import "core:slice"
+import "core:testing"
+
+// The Scene's effects (layer blur and filter graphs, motion, programs and
+// external calls) drawn through scene_record against the same content drawn
+// on a canvas directly: the same pixels, byte for byte, and under motion
+// blur the same velocities.
+
+@(private = "file")
+Effects_Target :: struct {
+	backend: Software_Backend,
+	canvas:  Canvas,
+	layers:  Layer_Stack,
+	render:  Scene_Renderer,
+}
+
+@(private = "file")
+effects_open :: proc(t: ^Effects_Target, w, h: u32, motion := false) {
+	software_backend_init(&t.backend)
+	canvas_init(&t.canvas, software_backend(&t.backend))
+	set_size(&t.canvas, w, h)
+	canvas_motion_blur(&t.canvas, motion)
+	scene_renderer_init(&t.render)
+}
+
+@(private = "file")
+effects_close :: proc(t: ^Effects_Target) {
+	scene_renderer_destroy(&t.render, &t.canvas)
+	layer_stack_destroy(&t.layers, &t.canvas)
+	canvas_destroy(&t.canvas)
+	software_backend_destroy(&t.backend)
+}
+
+@(private = "file")
+effects_record :: proc(t: ^Effects_Target, s: ^Scene) -> Scene_Problem {
+	p := scene_record(&t.render, &t.canvas, &t.layers, s)
+	flush(&t.canvas)
+	scene_renderer_release(&t.render, &t.canvas)
+	return p
+}
+
+@(private = "file")
+effects_polygon :: proc(s: ^Scene, pts: []Vec2) -> Path_Id {
+	verbs := make([]Path_Verb, len(pts) + 1, context.temp_allocator)
+	verbs[0] = .Move
+	for i in 1 ..< len(pts) {
+		verbs[i] = .Line
+	}
+	verbs[len(pts)] = .Close
+	return scene_add_path(s, verbs, pts)
+}
+
+@(private = "file")
+effects_path :: proc(p: ^Path, pts: []Vec2) {
+	path_reset(p)
+	path_move_to(p, pts[0].x, pts[0].y)
+	for q in pts[1:] {
+		path_line_to(p, q.x, q.y)
+	}
+	path_close(p)
+}
+
+// Two filter graphs: a blur, offset and colour matrix chained in linear
+// RGB, and a merge of a flood under the source in sRGB, in a user-space
+// region.
+@(private = "file")
+EFFECTS_TRI :: [3]Vec2{{3, 2}, {17, 5}, {7, 15}}
+
+@(private = "file")
+effects_filters :: proc() -> (a, b: Filter) {
+	@(static) prims_a: [3]Filter_Primitive
+	prims_a = {}
+	prims_a[0] = {op = .Gaussian_Blur, std = {1.5, 0.75}}
+	prims_a[1] = {op = .Offset, dx = 2, dy = 1}
+	prims_a[2] = {op = .Color_Matrix, color_matrix = color_matrix_saturate(0.3).m}
+	a = {primitives = prims_a[:], region = {units = .User_Space_On_Use, x = 0, y = 0, w = 22, h = 20}}
+	@(static) prims_b: [2]Filter_Primitive
+	@(static) refs_b: [2]Filter_Ref
+	prims_b = {}
+	prims_b[0] = {op = .Flood, color = {0.2, 0.4, 1, 0.5}, subregion = {2, 2, 10, 8}, has_subregion = true}
+	prims_b[1] = {op = .Merge, merge_first = 0, merge_count = 2}
+	refs_b = {{kind = .Result, index = 0}, {kind = .Source_Graphic}}
+	b = {primitives = prims_b[:], merge_refs = refs_b[:], srgb = true, region = {units = .User_Space_On_Use, x = 1, y = 1, w = 20, h = 18}}
+	return
+}
+
+// A layer's blur and filter graph from the Scene's tables draw what
+// layer_push draws with them, under the layer's transform (scaled, so the
+// lengths are in its units).
+@(test)
+test_scene_filters_match_canvas :: proc(t: ^testing.T) {
+	W, H :: 48, 40
+	scene_t, canvas_t: Effects_Target
+	effects_open(&scene_t, W, H)
+	defer effects_close(&scene_t)
+	effects_open(&canvas_t, W, H)
+	defer effects_close(&canvas_t)
+	fa, fb := effects_filters()
+	xf := Transform2D{2, 0, 0, 2, 1, 0}
+	tri := EFFECTS_TRI
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, xf)
+	path := effects_polygon(&s, tri[:])
+	look := scene_look(scene_add_paint(&s, Scene_Solid{{0.9, 0.5, 0.1, 1}}))
+	ga, gb := scene_add_filter(&s, fa), scene_add_filter(&s, fb)
+	scene_draw(&s, Layer_Push{opacity = 0.8, isolated = true, blur = 1.25, transform = id})
+	scene_draw(&s, Scene_Fill{path = path, transform = id, look = look})
+	scene_draw(&s, Layer_Pop{})
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, filter = ga, transform = id})
+	scene_draw(&s, Scene_Fill{path = path, transform = id, look = look})
+	scene_draw(&s, Layer_Pop{})
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, blend = {mode = .Multiply}, filter = gb, transform = id})
+	scene_draw(&s, Scene_Fill{path = path, transform = id, look = look})
+	scene_draw(&s, Layer_Pop{})
+	p := effects_record(&scene_t, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+
+	c := &canvas_t.canvas
+	q: Path
+	path_init(&q)
+	defer path_destroy(&q)
+	effects_path(&q, tri[:])
+	paint := paint_color({0.9, 0.5, 0.1, 1})
+	layer_stack_begin(&canvas_t.layers, c, W, H, nil, true)
+	save(c)
+	set_transform(c, xf)
+	layer_push(&canvas_t.layers, c, {opacity = 0.8, blur = 1.25})
+	fill_path(c, &q, paint)
+	layer_pop(&canvas_t.layers, c)
+	layer_push(&canvas_t.layers, c, {filter = &fa})
+	fill_path(c, &q, paint)
+	layer_pop(&canvas_t.layers, c)
+	layer_push(&canvas_t.layers, c, {blend = .Multiply, filter = &fb})
+	fill_path(c, &q, paint)
+	layer_pop(&canvas_t.layers, c)
+	restore(c)
+	layer_stack_end(&canvas_t.layers, c)
+	flush(c)
+	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "filtered layers differ from the canvas's")
+	lit := 0
+	for i := 3; i < len(scene_t.backend.pixels); i += 4 {
+		lit += int(scene_t.backend.pixels[i] != 0)
+	}
+	testing.expect(t, lit > 100, "the filtered layers drew something")
+}
+
+// Motion from the Scene's rows draws the velocities set_motion draws: a
+// still draw, a moving node of two draws, a child moving its own way inside
+// a moving group, the group's draw after it (a surface of its own), and a
+// still draw over part of it, which hides that motion.
+@(test)
+test_scene_motion_matches_canvas :: proc(t: ^testing.T) {
+	W, H :: 40, 32
+	scene_t, canvas_t: Effects_Target
+	effects_open(&scene_t, W, H, motion = true)
+	defer effects_close(&scene_t)
+	effects_open(&canvas_t, W, H, motion = true)
+	defer effects_close(&canvas_t)
+	Shape_Of :: struct {
+		pts:    [4]Vec2,
+		motion: int,
+		color:  [4]f32,
+	}
+	A := transform_translation(-3, 0)
+	B := transform_translation(0, 2.5)
+	shapes := [?]Shape_Of {
+		{{{0, 0}, {40, 0}, {40, 32}, {0, 32}}, 0, {0, 0, 0, 1}},
+		{{{2, 2}, {14, 2}, {14, 12}, {2, 12}}, 1, {1, 0, 0, 1}},
+		{{{6, 8}, {18, 8}, {18, 18}, {6, 18}}, 1, {0, 1, 0, 1}},
+		{{{20, 4}, {30, 4}, {30, 14}, {20, 14}}, 2, {0, 0, 1, 1}},
+		{{{22, 16}, {36, 16}, {36, 28}, {22, 28}}, 1, {1, 1, 0, 1}},
+		{{{10, 10}, {26, 10}, {26, 20}, {10, 20}}, 0, {1, 1, 1, 1}},
+	}
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	ma, mb := scene_add_motion(&s, A), scene_add_motion(&s, B)
+	for sh in shapes {
+		pts := sh.pts
+		look := scene_look(scene_add_paint(&s, Scene_Solid{sh.color}))
+		look.motion = Motion_Id(0) if sh.motion == 0 else ma if sh.motion == 1 else mb
+		scene_draw(&s, Scene_Fill{path = effects_polygon(&s, pts[:]), transform = id, look = look})
+	}
+	p := effects_record(&scene_t, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+
+	// The canvas: a node per run of one motion, its children inside it.
+	c := &canvas_t.canvas
+	q: Path
+	path_init(&q)
+	defer path_destroy(&q)
+	fill :: proc(c: ^Canvas, q: ^Path, sh: Shape_Of) {
+		pts := sh.pts
+		effects_path(q, pts[:])
+		fill_path(c, q, paint_color({sh.color[0], sh.color[1], sh.color[2], sh.color[3]}))
+	}
+	save(c)
+	set_motion(c, TRANSFORM_IDENTITY)
+	fill(c, &q, shapes[0])
+	restore(c)
+	save(c)
+	set_motion(c, A)
+	fill(c, &q, shapes[1])
+	fill(c, &q, shapes[2])
+	save(c)
+	set_motion(c, B)
+	fill(c, &q, shapes[3])
+	restore(c)
+	fill(c, &q, shapes[4])
+	restore(c)
+	save(c)
+	set_motion(c, TRANSFORM_IDENTITY)
+	fill(c, &q, shapes[5])
+	restore(c)
+	flush(c)
+
+	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "pixels differ from the canvas's")
+	sv, _ := software_backend_velocity(&scene_t.backend)
+	cv_, _ := software_backend_velocity(&canvas_t.backend)
+	testing.expect(t, slice.equal(sv, cv_), "velocities differ from the canvas's")
+	// The still draw over the moving ones hides their motion; the child's
+	// own shows beside it.
+	at :: proc(v: [][2]f32, x, y: int) -> [2]f32 {return v[y * W + x]}
+	testing.expect_value(t, at(sv, 16, 15), [2]f32{0, 0})
+	testing.expect_value(t, at(sv, 4, 4), [2]f32{3, 0})
+	testing.expect_value(t, at(sv, 28, 6), [2]f32{0, -2.5})
+	testing.expect_value(t, at(sv, 32, 24), [2]f32{3, 0})
+}
+
+// A uniform-coloured program: the first four uniform floats, premultiplied.
+@(private = "file")
+effects_program_cpu :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: Pixel_Format, sampler: Program_Sampler) {
+	col := slice.reinterpret([]f32, uniforms)
+	for y in 0 ..< height {
+		for x in 0 ..< width {
+			p := out[y * stride + x * 4:]
+			for k in 0 ..< 4 {
+				p[k] = u8(col[k] * 255 + 0.5)
+			}
+		}
+	}
+}
+
+@(private = "file")
+Effects_Probe :: struct {
+	image: Image_Id,
+	seen:  [4]u8,
+	calls: int,
+}
+
+// Sees the program's output, then paints the image's first row blue.
+@(private = "file")
+effects_external :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
+	probe := (^Effects_Probe)(user)
+	pixels := image_store_get(images, probe.image).image.pixels
+	probe.seen = (^[4]u8)(&pixels[0])^
+	probe.calls += 1
+	(^[4]u8)(&pixels[0])^ = {0, 0, 255, 255}
+}
+
+// A program runs into its target at its place, an external call after it
+// sees its output, and a fill after both reads what they made.
+@(test)
+test_scene_program_external :: proc(t: ^testing.T) {
+	W, H :: 4, 2
+	scene_t: Effects_Target
+	effects_open(&scene_t, W, H)
+	defer effects_close(&scene_t)
+	c := &scene_t.canvas
+	prog, perr := create_program(c, {uniform_size = 16, cpu = effects_program_cpu})
+	testing.expect_value(t, perr, Error.None)
+	target, _ := create_image_empty(c, 2, 1, .RGBA8, {.Premultiplied, .Nearest})
+	probe := Effects_Probe{image = target}
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	img := scene_add_image(&s, target)
+	col := [4]f32{0, 1, 0, 1}
+	scene_draw(&s, Scene_Program{program = prog, target = img, uniforms = scene_add_bytes(&s, slice.to_bytes(col[:]))})
+	scene_draw(&s, Scene_External{effects_external, &probe})
+	stretch := scene_add_transform(&s, {2, 0, 0, 2, 0, 0})
+	paint := scene_add_paint(&s, Scene_Image_Paint{image = img, transform = stretch, tint = {1, 1, 1, 1}, sampling = .Nearest})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {4, 0}, {4, 2}, {0, 2}}), transform = id, look = scene_look(paint)})
+	p := effects_record(&scene_t, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, probe.seen, [4]u8{0, 255, 0, 255})
+	px := scene_t.backend.pixels
+	testing.expect_value(t, (^[4]u8)(&px[0])^, [4]u8{0, 0, 255, 255})
+	testing.expect_value(t, (^[4]u8)(&px[3 * 4])^, [4]u8{0, 255, 0, 255})
+}
+
+// What the check and scene_record refuse among the effects.
+@(test)
+test_scene_effects_rejected :: proc(t: ^testing.T) {
+	tg: Effects_Target
+	effects_open(&tg, 8, 8)
+	defer effects_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	add :: proc(s: ^Scene) -> (id: Transform_Id, square: Path_Id, look: Scene_Look) {
+		scene_clear(s)
+		id = scene_add_transform(s, TRANSFORM_IDENTITY)
+		square = effects_polygon(s, {{0, 0}, {4, 0}, {4, 4}, {0, 4}})
+		look = scene_look(scene_add_paint(s, Scene_Solid{{1, 1, 1, 1}}))
+		return
+	}
+
+	// Motion in a mask's draws.
+	id, square, look := add(&s)
+	moving := look
+	moving.motion = scene_add_motion(&s, transform_translation(1, 0))
+	r := scene_add_draws(&s, {Scene_Fill{path = square, transform = id, look = moving}})
+	append(&s.masks, Scene_Mask{draws = r})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+
+	// A blurred layer without its transform.
+	id, square, look = add(&s)
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, blur = 2})
+	scene_draw(&s, Layer_Pop{})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Missing_Handle, .Draws, 0})
+
+	// A filter graph whose feImage names no image.
+	id, square, look = add(&s)
+	fa, _ := effects_filters()
+	scene_add_filter(&s, fa, {Scene_Image_Id(3)})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Handle_Out_Of_Range, .Filters, 0})
+
+	// A program into a borrowed view, and one reading its own target.
+	id, square, look = add(&s)
+	px := [4]u8{}
+	view := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
+	scene_draw(&s, Scene_Program{target = view})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+	id, square, look = add(&s)
+	stored, _ := create_image_empty(&tg.canvas, 1, 1, .RGBA8, {.Premultiplied})
+	defer delete_image(&tg.canvas, stored)
+	own := scene_add_image(&s, stored)
+	scene_draw(&s, Scene_Program{target = own, channels = {own, 0, 0, 0}})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+
+	// An external call with no procedure.
+	id, square, look = add(&s)
+	scene_draw(&s, Scene_External{})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Missing_Handle, .Draws, 0})
+
+	// scene_record: a filter on a non-isolated group, motion inside a
+	// knockout group, a program inside a layer.
+	id, square, look = add(&s)
+	scene_draw(&s, Layer_Push{opacity = 1, blur = 1, transform = id})
+	scene_draw(&s, Layer_Pop{})
+	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 0})
+	id, square, look = add(&s)
+	moving = look
+	moving.motion = scene_add_motion(&s, transform_translation(1, 0))
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, knockout = true})
+	scene_draw(&s, Scene_Fill{path = square, transform = id, look = moving})
+	scene_draw(&s, Layer_Pop{})
+	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 1})
+	id, square, look = add(&s)
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true})
+	scene_draw(&s, Scene_External{effects_external, nil})
+	scene_draw(&s, Layer_Pop{})
+	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 1})
+}
