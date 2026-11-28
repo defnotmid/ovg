@@ -822,18 +822,58 @@ within its tolerance.
 - **The SDL_GPU backend's shaders and planner**, which now read the Scene's
   compiled form.
 
-## What goes
+## What goes: the removal ledger
 
-- **From the canvas:** `Params` packing on the canvas side, and `Paint_Slot`
-  and `paint_gen`.
-- **From the CPU path:** `sw_match_blit_image` and `sw_fill_solid`'s
-  pattern matching: the direct cases are read from the Scene's paints and
-  transforms instead.
-- **Elsewhere:**
-  - recording canvases, `Player` and `Shared_Images`, replaced by Scenes;
-  - in odpdf, its per-page shape building. Its decoding of images at about
-    the drawn size stays, so that a huge scan is never held whole; ovg's
-    mipmapped sampling then resamples close to 1:1.
+One way to draw: every path below is a second way, a shim or an
+intermediate form kept only until its replacement lands. Each goes in the
+step named, with no compatibility layer; downstream adapts on upgrade.
+Keep this list current: an entry is added when a shim is made and struck
+when it goes.
+
+**Shims (go before the next tag):**
+
+- `layer_stack_begin` and `layer_stack_end`, empty since step 2, and the
+  `ls: ^Layer_Stack` parameter every canvas layer call takes and ignores
+  (`layer_push`, `layer_pop`, `layer_mask_begin`/`_end`,
+  `layer_image_begin`/`_end`, `layer_pattern_begin`/`_end`,
+  `layer_backdrop_blur`): the canvas's builder owns its layers. Callers
+  drop the stack.
+
+**Intermediate forms (go when the backends read the Scene, "Backends"):**
+
+- The Recorder's drawing calls (`rec_fill_shape`, `rec_stroke_path`,
+  `rec_draw_markers`, `fill_built`, `push_*`), which `scene_record` drives
+  draw by draw, and the `Paint_Row` they take.
+- `scene_canvas_paint` and `rec_paint_row` from a canvas `Paint`: a Scene
+  paint turned into a canvas paint to make its row. Rows are made from the
+  `Scene_Paint` itself.
+- `Frame` as the backends' input, and `Params` packing on the canvas side.
+- The 14-vector paint row: its scissor and clip lanes are unused since
+  step 4; filters and quads take blocks of their own and a paint row the
+  10 vectors a paint uses.
+- The software backend's pattern matching for its direct cases
+  (`sw_match_blit_image`, `sw_fill_solid`'s checks), read from the Scene's
+  paints and transforms instead.
+
+**Second ways (go when their callers have moved):**
+
+- `Paint_Slot` and `paint_gen`'s slot use: sharing a paint across canvas
+  calls. A caller that shares paints builds a Scene (`draw_scene`), which
+  names each paint once. `paint_gen` stays only if the state row cache
+  still needs it.
+- Recording canvases (`canvas_init_recording`, `canvas_take`,
+  `Recorded_Frame`), `Player` and `Shared_Images`: a Scene is the frame
+  handed to another thread. onimite's frame recording and feedback
+  simulation move first.
+- In odpdf: its display list (`interp.Display`) and render.odin's
+  conversion of it into canvas calls, replaced by building Scenes (step
+  5); its per-page shape building. Its decoding of images at about the
+  drawn size stays, so a huge scan is never held whole.
+
+**Gone:** `Layer_Params.clip_path` and `clip_rule` (v0.1.16),
+`set_composite_blend_func`/`_separate`, box gradients, `rec_*` slots
+(`Paint_Slot` on the Recorder), `scene_record` and `Scene_Renderer` as
+public API (`draw_scene` is the one way).
 
 ## Staging
 
