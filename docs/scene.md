@@ -837,6 +837,10 @@ when it goes.
 - The Recorder's drawing calls (`rec_fill_shape`, `rec_stroke_path`,
   `rec_draw_markers`, `fill_built`, `push_*`), which `scene_record` drives
   draw by draw, and the `Paint_Row` they take.
+- `Canvas`'s `using rec: Recorder` and the public procs that take a
+  `^Recorder` through it (state, images, programs, `screenshot`): with the
+  drawing calls gone the Recorder is the package's own and those take a
+  `^Canvas`.
 - `scene_canvas_paint` and `rec_paint_row` from a canvas `Paint`: a Scene
   paint turned into a canvas paint to make its row. Rows are made from the
   `Scene_Paint` itself.

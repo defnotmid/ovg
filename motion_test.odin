@@ -268,3 +268,35 @@ test_motion_recorded :: proc(t: ^testing.T) {
 	moving, _ := mo_at(&direct, 25, 20)
 	testing.expectf(t, abs(moving.x - 1.5) < 0.05 && abs(moving.y + 1) < 0.05, "the faded layer's velocity %v", moving)
 }
+
+// Surfaces go on nearer across draw_scene: what the canvas draws after a
+// Scene lies over it, as what it drew before lies under it.
+@(test)
+test_motion_nearness_across_draw_scene :: proc(t: ^testing.T) {
+	s: Mo
+	mo_open(&s, 48, 8)
+	defer mo_close(&s)
+	c := &s.canvas
+	save(c)
+	set_motion(c, transform_translation(2, 0))
+	mo_rect(&s, 0, 0, 8, 8, WHITE)
+	restore(c)
+	sc: Scene
+	scene_init(&sc)
+	defer scene_destroy(&sc)
+	look := scene_look(scene_add_paint(&sc, Scene_Solid{{1, 1, 1, 1}}))
+	look.motion = scene_add_motion(&sc, transform_translation(0, 2))
+	verbs := [5]Path_Verb{.Move, .Line, .Line, .Line, .Close}
+	pts := [4]Vec2{{20, 0}, {28, 0}, {28, 8}, {20, 8}}
+	scene_draw(&sc, Scene_Fill{path = scene_add_path(&sc, verbs[:], pts[:]), transform = scene_add_transform(&sc, TRANSFORM_IDENTITY), look = look})
+	testing.expect_value(t, draw_scene(c, &sc).error, Scene_Error.None)
+	save(c)
+	set_motion(c, transform_translation(-2, 0))
+	mo_rect(&s, 40, 0, 8, 8, WHITE)
+	restore(c)
+	flush(c)
+	_, a := mo_at(&s, 4, 4)
+	_, b := mo_at(&s, 24, 4)
+	_, d := mo_at(&s, 44, 4)
+	testing.expectf(t, 0 < a && a < b && b < d, "nearness before, in and after the Scene: %v %v %v", a, b, d)
+}

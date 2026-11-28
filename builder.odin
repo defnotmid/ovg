@@ -57,6 +57,10 @@ Builder :: struct {
 	// How many times the canvas has recorded what it built (flush,
 	// canvas_take, draw_scene): a mark holds until the next.
 	records:    u32,
+	// The nearness the frame's last record ended at (1 at its start): the
+	// next record goes on from it, whatever building did to the
+	// Recorder's meanwhile.
+	recorded_nearness: f32,
 }
 
 // A font's glyphs this frame: each glyph's path row (0 not yet asked,
@@ -137,6 +141,7 @@ Builder_Clip :: struct {
 @(private)
 builder_init :: proc(b: ^Builder, allocator := context.allocator) {
 	b.allocator = allocator
+	b.recorded_nearness = 1
 	scene_init(&b.scene, allocator)
 	scene_renderer_init(&b.render, allocator)
 	b.segs = make([dynamic][dynamic]Scene_Draw, allocator)
@@ -1190,8 +1195,6 @@ b_reset :: proc(c: ^Canvas) {
 canvas_prepare :: proc(c: ^Canvas) {
 	b := &c.build
 	b_assemble(c)
-	// The frame's surfaces start again as scene_record sets them.
-	c.nearness = 1
 	b.problem = canvas_record(c, &b.scene)
 	b_reset(c)
 }
@@ -1208,7 +1211,10 @@ canvas_record :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
 	append(&b.saved, ..c.states[:])
 	clear(&c.states)
 	append(&c.states, default_state())
+	// The frame's surfaces go on from the last record's.
+	c.nearness = b.recorded_nearness
 	p := scene_record(&b.render, c, &b.layers, s)
+	b.recorded_nearness = c.nearness
 	clear(&c.states)
 	append(&c.states, ..b.saved[:])
 	paint_rows_stale(c)
@@ -1220,9 +1226,11 @@ canvas_record :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
 // own transforms, clips and looks: the canvas's state doesn't apply to it.
 // It is read now, so it may change or go once this returns, but the kept
 // shapes it names stay the caller's until the frame is rendered (as with
-// fill_shape). Returns what the Scene's check found (scene_check), in
-// which case nothing of it is drawn.
+// fill_shape). It is drawn at the top level: no layer, mask, image or
+// render target the canvas opened may be open. Returns what the Scene's
+// check found (scene_check), in which case nothing of it is drawn.
 draw_scene :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
+	assert(len(c.build.opens) == 0, "draw_scene is drawn at the top level: close the canvas's layers, masks, images and render target first")
 	canvas_prepare(c)
 	return canvas_record(c, s)
 }
@@ -1231,12 +1239,14 @@ flush :: proc(c: ^Canvas, output: Render_Output = 0) {
 	canvas_prepare(c)
 	rec_flush(c, output)
 	scene_renderer_release(&c.build.render, c)
+	c.build.recorded_nearness = 1
 }
 
 canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
 	canvas_prepare(c)
 	rec_canvas_take(c, out)
 	scene_renderer_release(&c.build.render, c)
+	c.build.recorded_nearness = 1
 }
 
 // ---- marks ---------------------------------------------------------------------------
