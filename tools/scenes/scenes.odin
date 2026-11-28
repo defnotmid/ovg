@@ -409,7 +409,13 @@ scene_gradients :: proc(c: ^vg.Canvas, r: ^Resources) {
 	vg.fill_path(c, p, vg.paint_radial_gradient(192, 48, 6, 40, vg.WHITE, vg.rgb(120, 0, 160)))
 	vg.path_reset(p)
 	vg.path_rect(p, 8, 100, 112, 84)
-	vg.fill_path(c, p, vg.paint_box_gradient(24, 116, 80, 52, 10, 14, vg.rgb(20, 20, 20), vg.rgb(240, 240, 200)))
+	// A UI shadow: a feathered rounded rectangle over a light ground.
+	vg.fill_path(c, p, vg.paint_color(vg.rgb(240, 240, 200)))
+	vg.path_reset(p)
+	vg.path_rounded_rect(p, 24, 116, 80, 52, 10)
+	shadow := vg.paint_color(vg.rgb(20, 20, 20))
+	shadow.feather = 5
+	vg.fill_path(c, p, shadow)
 	stops := [?]vg.Gradient_Stop{{0, vg.rgb(255, 0, 0)}, {0.3, vg.rgb(255, 255, 0)}, {0.6, vg.rgba(0, 255, 0, 128)}, {1, vg.rgb(0, 0, 255)}}
 	vg.path_reset(p)
 	vg.path_rect(p, 136, 100, 112, 40)

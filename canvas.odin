@@ -763,8 +763,6 @@ paint_opaque :: proc(c: ^Recorder, paint: Paint) -> bool {
 		return false
 	case Paint_Linear_Gradient:
 		return opaque(f.colors)
-	case Paint_Box_Gradient:
-		return opaque(f.colors)
 	case Paint_Radial_Gradient:
 		return opaque(f.colors)
 	case Paint_Conic_Gradient:
@@ -1219,13 +1217,6 @@ params_from_paint :: proc(
 		// In paint units, which a paint transform may scale (SVG
 		// objectBoundingBox): no one-unit minimum.
 		p.feather = max(d, 1e-6)
-		apply_gradient_colors(&p, f.colors, false)
-	case Paint_Box_Gradient:
-		t := transform_translation(f.pos.x + f.width * 0.5, f.pos.y + f.height * 0.5)
-		inv = transform_inverse(transform_multiply(t, global_transform))
-		p.extent = {f.width * 0.5, f.height * 0.5}
-		p.radius = f.radius
-		p.feather = f.feather
 		apply_gradient_colors(&p, f.colors, false)
 	case Paint_Radial_Gradient:
 		t := transform_translation(f.center.x, f.center.y)

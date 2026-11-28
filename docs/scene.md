@@ -759,10 +759,8 @@ and parity. Each is released on its own.
 ## Decided in review
 
 - **Patterns** are draw ranges outside `main`, with only `main` painted.
-- **Box gradients** leave the core paint union: no app uses them, only
-  ovg's own parity scenes. `paint_box_gradient` becomes a canvas helper that
-  draws a feathered rounded rectangle. That's exact for a transparent outer
-  colour (UI shadows); a two-colour one fills the outer colour first.
+- **Box gradients** are removed: no app used them, only one of ovg's
+  parity scenes, and a feathered rounded rectangle draws a UI shadow.
 - **No `Luma16`** until a caller needs it: odpdf converts 16-bit samples to
   8 while decoding.
 - **Kept shapes stay**, as `Scene_Path.shape`. Building grids per scene would

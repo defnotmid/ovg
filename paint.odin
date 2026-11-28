@@ -68,14 +68,6 @@ Paint_Linear_Gradient :: struct {
 	colors:     Gradient_Colors,
 }
 
-Paint_Box_Gradient :: struct {
-	pos:           Vec2,
-	width, height: f32,
-	radius:        f32,
-	feather:       f32,
-	colors:        Gradient_Colors,
-}
-
 // The gradient runs from `in_radius` to `out_radius` around `center`. With
 // a `focal` offset (SVG fx / fy relative to cx / cy) it is a two-point
 // conical gradient from the focal circle (`center + focal`, `in_radius`)
@@ -100,7 +92,6 @@ Paint_Flavor :: union {
 	Paint_Color,
 	Paint_Image,
 	Paint_Linear_Gradient,
-	Paint_Box_Gradient,
 	Paint_Radial_Gradient,
 	Paint_Conic_Gradient,
 }
@@ -198,9 +189,6 @@ paint_linear_gradient_stops :: proc "contextless" (sx, sy, ex, ey: f32, stops: [
 	return paint_from_flavor(Paint_Linear_Gradient{{sx, sy}, {ex, ey}, gradient_colors_from_stops(stops)})
 }
 
-paint_box_gradient :: proc "contextless" (x, y, w, h, radius, feather: f32, inner, outer: Color) -> Paint {
-	return paint_from_flavor(Paint_Box_Gradient{{x, y}, w, h, radius, feather, Two_Stop_Gradient{inner, outer}})
-}
 
 paint_radial_gradient :: proc "contextless" (cx, cy, in_radius, out_radius: f32, inner, outer: Color) -> Paint {
 	return paint_from_flavor(Paint_Radial_Gradient{center = {cx, cy}, in_radius = in_radius, out_radius = out_radius, colors = Two_Stop_Gradient{inner, outer}})
@@ -239,8 +227,6 @@ flavor_mul_alpha :: proc "contextless" (f: ^Paint_Flavor, a: f32) {
 		v.tint.a *= a
 	case Paint_Linear_Gradient:
 		gradient_colors_mul_alpha(&v.colors, a)
-	case Paint_Box_Gradient:
-		gradient_colors_mul_alpha(&v.colors, a)
 	case Paint_Radial_Gradient:
 		gradient_colors_mul_alpha(&v.colors, a)
 	case Paint_Conic_Gradient:
@@ -252,8 +238,6 @@ flavor_mul_alpha :: proc "contextless" (f: ^Paint_Flavor, a: f32) {
 flavor_gradient_colors :: proc "contextless" (f: ^Paint_Flavor) -> ^Gradient_Colors {
 	#partial switch &v in f {
 	case Paint_Linear_Gradient:
-		return &v.colors
-	case Paint_Box_Gradient:
 		return &v.colors
 	case Paint_Radial_Gradient:
 		return &v.colors
