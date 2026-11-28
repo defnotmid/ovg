@@ -724,3 +724,54 @@ and parity. Each is released on its own.
    a frame was built first and measured: 381 clips on a topographic map
    held 190 Mpx (1.9 GB) at once, so images go by lifetime instead. R8
    images, a quarter of the memory, wait for Gray8 render targets.
+3. **Drawing into images (for review).** Apps draw into images every
+   frame (`set_render_target`, `layer_image_begin`, pattern tiles) and read
+   them later in the same frame, while a Scene draws into one target. The
+   canvas can't build Scenes until a Scene can say "these draws go into
+   that image". Two shapes:
+
+   - **A. Targets inside one Scene** (recommended). A third kind of Scene
+     image, `Frame_Image{width, height, format}`, is an image made for this
+     render only: the backend allocates it and shares its memory by lifetime
+     as it does layers, and nothing outlives the render. `Target_Push{image,
+     origin, clear}` and `Target_Pop` bracket the draws that go into a
+     store image or a frame image, in `main`, at their place. Inside, the
+     drawing state starts afresh, as `layer_image_begin`'s does: no open
+     clip or layer reaches in, pushes and pops balance within the
+     bracket, and an image target keeps no velocity. A paint, a program
+     channel or a filter's feImage may read a frame image only after its
+     `Target_Pop`, which the check enforces (`Dependency_Order`), and a
+     target can't be read inside its own bracket. Store images are read
+     in draw order, so a frame can draw into one, read it, and draw into it
+     again (feedback, as `Scene_Program` already does). One Scene stays one
+     whole frame: the canvas builds one, a recorded frame crosses threads
+     as one, and a backend plans every target's lifetime in one pass.
+     Masks and pattern cells stay ranges outside `main`, rendered first; a
+     frame image is their general form, and they may later become frame
+     images drawn by a bracket.
+   - **B. Several Scenes per frame**, each into one target, run in order:
+     each Scene stays single-target and could compile in parallel. But the
+     canvas would build a list of Scenes and split it at each target
+     switch, images made for one render would have to be shared across
+     them (or become store images, with no lifetime sharing), the
+     cross-thread hand-off becomes an ordered graph, and `Scene_Program`
+     already writes store images from inside one Scene's draws.
+
+   Also decided with it, for the canvas as a builder:
+   - Markers (`fill_markers`, `draw_markers`): a `Scene_Markers` draw
+     naming a range of marker instances, as a run names its glyphs, so a
+     backend keeps drawing them as one instanced batch.
+   - Custom blend factors (`set_composite_blend_func`): `Scene_Blend` keeps
+     its zero value (source-over, Normal); a look names a row of a blend
+     factor table instead (0: none), so the usual look stays small.
+   - Rotated scissors become `Clip_Path` (exact coverage, not the
+     scissor's one-pixel ramp along each rotated axis). Scissors have a
+     second difference: a canvas scissor set before `layer_push` also cuts
+     the layer's drawing, while a Scene clip pushed before a layer cuts
+     only its composite; the two differ where a blur or filter spreads
+     across the scissor's edge. The builder keeps the canvas's meaning by
+     putting the clip inside the layer as well, or the canvas takes the
+     Scene's meaning (needs your call).
+   - `filter_image`, `layer_backdrop_blur` and hairlines of kept shapes:
+     draws of their own (an image filter run into a target image, a
+     backdrop blur under a path, a hairline of a kept shape).
