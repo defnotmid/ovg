@@ -531,6 +531,63 @@ Callers that build Scenes themselves (odpdf, whose display list is already
 this shape) skip the canvas. The svg and lottie packages can move to the
 Scene directly, which removes their use of `Layer_Stack`'s targets.
 
+### Step 2 in detail (for review)
+
+**Two parts inside the canvas.** Today's `Canvas` is the recorder: commands,
+paint rows, shape words, clips, layer machinery. It becomes a private
+`Recorder`, the only thing `scene_record` draws onto, and the public
+`Canvas` becomes the builder: the state stack (transform, scissor, alpha,
+operation, motion), the Scene it appends to, the image store and backend it
+shares with the recorder, and the few maps below. `flush` checks the Scene,
+records it onto the recorder (`scene_record`, the planner until step 3
+replaces it), flushes the recorder to the backend and clears the Scene. One
+path: every canvas frame is a Scene.
+
+**Order of ranges.** A Scene's mask and pattern ranges come before `main`,
+but a canvas records a mask after its layer is pushed, and a bracket while
+layers are open. The builder keeps `main`'s draws in a buffer of their own
+and puts the table together at `flush`: mask ranges, then brackets hoisted
+out of open layers and clips (each moved ahead of the outermost layer or
+clip open at its begin, in the order they began, so a pattern inside an
+SVG group or a shader child inside a composite keeps its place relative to
+the others), then `main`. A hoisted bracket reads nothing of the layer it
+leaves (it can't: that layer isn't drawn yet), so the result is the same.
+
+**Images the canvas makes.** `layer_image_begin` and `layer_pattern_begin`
+return an `Image_Id` the caller paints with at once, while the Scene names
+a `Frame_Image` row. They return a virtual id (as layer stand-ins are
+today), which the builder maps to the frame image when a paint, a program
+channel or a filter names it; a pattern tile is a frame image read nearest
+and repeating. `set_render_target(img)` is a bracket into a store image. An
+image operation while a bracket is open (`filter_image`, `run_program`,
+`run_external`, which ignore the target anyway) closes the bracket and
+opens it again after, so an image can be drawn, filtered and drawn into
+again (oatty does this).
+
+**Paints and slots.** A `Paint` becomes a Scene paint row and the global
+alpha the draw's opacity. `Paint_Slot` keeps the row it made while the
+state it depends on holds, as it keeps a recorder row today.
+
+**Scissors.** An axis-aligned scissor is a `Clip_Rect` when it is whole
+pixels and a `Clip_Path` of its rectangle otherwise (exact, and the
+recorder takes it as a scissor again); a rotated one is a `Clip_Path`.
+Decided: a scissor open at `layer_push` also cuts the layer's drawing (the
+builder pushes it inside the layer as well), as on the canvas today.
+
+**Recorded frames.** A recording canvas (`canvas_init_recording`,
+`canvas_take`) hands over its Scene, with the image and program operations
+made while it was built; the `Player` records that Scene onto its own
+recorder (open question 1).
+
+**What it costs until step 3.** Every canvas frame is built as a Scene and
+then recorded: one more pass over the draws and the Scene's tables held
+alongside the recorder's until the frame is flushed. It is measured before
+it is kept (the UI-like frame on both backends, the svg and Lottie suites,
+onimite's suite, odpdf's corpus through its canvas), with the gate that
+every render is byte-identical to before except where the scissor's
+one-pixel ramp along a rotated axis becomes exact coverage. Step 3 then
+compiles the Scene without the recorder's second copy.
+
 ## Backends
 
 **GPU (SDL_GPU).** Compiling a Scene builds:
