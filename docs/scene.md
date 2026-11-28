@@ -140,8 +140,15 @@ Scene :: struct {
 	masks:      [dynamic]Scene_Mask,    // a draw range rendered to a mask once
 	patterns:   [dynamic]Pattern_Cell,  // a draw range drawn per lattice cell
 	luts:       [dynamic][256]u8,       // masks' transfer functions
-	filters:    [dynamic]Image_Filter,  // as today
-	motions:    [dynamic]Shape_Motion,  // empty without motion blur
+
+	// Effects
+	filters:           [dynamic]Scene_Filter,     // a filter graph: ranges of the four below, region, sRGB
+	filter_primitives: [dynamic]Filter_Primitive,
+	filter_refs:       [dynamic]Filter_Ref,       // merge inputs
+	filter_values:     [dynamic]f32,              // transfer tables, convolution kernels
+	filter_images:     [dynamic]Scene_Image_Id,   // feImage inputs
+	motions:           [dynamic]Transform2D,      // where a moving draw was at the opening
+	bytes:             [dynamic]u8,               // program uniform blocks
 }
 ```
 
@@ -262,9 +269,9 @@ Draw :: union {
 	Clear,       // rectangle, colour
 	Clip_Push,   // Clip_Shape (below), intersected with the current clip
 	Clip_Pop,
-	Layer_Push,  // opacity, blend mode, isolated, knockout, filter range, mask
+	Layer_Push,  // opacity, blend mode, isolated, knockout, mask; blur and filter in its transform's units
 	Layer_Pop,
-	Program,     // a custom program run into an image (today's run_program)
+	Program,     // a custom program run into a store image (today's run_program)
 	External,    // the host's callback (today's run_external, 3D interop)
 }
 ```
@@ -386,12 +393,43 @@ nowhere in the Scene: the CPU covers each (outline, linear transform, phase
 to 1/1024 px) once a frame and copies it, as v0.1.15's glyph table does, so
 glyphs a caller put on one grid share an entry.
 
+### Filters
+
+A layer carries a blur (a standard deviation) and a filter graph
+(`Filter_Id`, none: 0), both in the user space of its transform
+(`Layer_Push.transform`), as `Layer_Params` takes them under the current
+transform. A graph is a `Scene_Filter` row: ranges of `filter_primitives`,
+`filter_refs`, `filter_values` and `filter_images`, its region and whether
+it works in sRGB. A primitive's merge inputs, kernel or transfer values and
+feImage index into its own graph's ranges, so a graph is rows and ranges,
+with no pointer, and two layers may share one. The filter code is today's:
+the layer's image runs through it. A filtered or blurred layer is isolated
+and composites source-over (an SVG filter makes a group), with any blend
+mode and mask.
+
 ### Motion blur
 
-As today: per-draw motion, held in `motions` and named by a draw's
-`Motion_Id` (none: the draw doesn't move), so draws that never move, and the
-structural ones (clips, layers), have no row. Only the GPU backend and its CPU reference implement velocity
-twins.
+Per draw, as today: a moving draw names a `motions` row, where it was when
+the shutter opened (`set_motion`'s argument: from where the draw is at the
+middle of the shutter, in device space, to where it was). A surface is a run
+of consecutive draws with the same motion, none included: each starts
+nearer than everything drawn before it, as each `set_motion` call does, so a
+still draw over a moving one hides that motion, and a group's draws around
+a moving child are two surfaces, as a restore makes them. No nearness is
+stored. Rows count only when the canvas records motion blur; mask and
+pattern draws don't move. Only the GPU backend and its CPU reference
+implement velocity twins.
+
+### Programs and external work
+
+`Program` runs a registered program (`Program_Id`) into a store image (a
+Scene image row holding an `Image_Id`, RGBA8 or RGBA16F) at its place in the
+draw list: its uniform block a range of `bytes`, up to four channels (Scene
+image rows, 0 for none), its flags. Clips, transforms and layers don't apply
+to it; later draws read its output. `External` calls the host's procedure
+with its pointer at its place, between the draws before and after it. Both
+are today's `run_program` and `run_external`; the pointer is the one thing
+in a Scene a backend doesn't own, and it must outlive the render.
 
 ### Contract
 
@@ -571,9 +609,10 @@ within its tolerance.
 
 ## What stays, at first
 
-- **On today's code:** filters (`Image_Filter`), custom programs, external
-  callbacks and motion blur. A filter's input is a layer image, and today's
-  filter code runs on it. Programs and externals target images, as today.
+- **On today's code:** filters, custom programs, external callbacks and
+  motion blur run as they do; the Scene carries their data (above). A
+  filter's input is a layer image, and today's filter code runs on it.
+  Programs and externals target images, as today.
 - **Fonts and text layout**, oglyph, ocurves' booleans, and path utilities.
 - **The SDL_GPU backend's shaders and planner**, which now read the Scene's
   compiled form.
