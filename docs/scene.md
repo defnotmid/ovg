@@ -546,12 +546,16 @@ path: every canvas frame is a Scene.
 **Order of ranges.** A Scene's mask and pattern ranges come before `main`,
 but a canvas records a mask after its layer is pushed, and a bracket while
 layers are open. The builder keeps `main`'s draws in a buffer of their own
-and puts the table together at `flush`: mask ranges, then brackets hoisted
-out of open layers and clips (each moved ahead of the outermost layer or
-clip open at its begin, in the order they began, so a pattern inside an
-SVG group or a shader child inside a composite keeps its place relative to
-the others), then `main`. A hoisted bracket reads nothing of the layer it
-leaves (it can't: that layer isn't drawn yet), so the result is the same.
+and puts the table together at `flush`: mask ranges, then `main`. A
+bracket begun while a layer or clip is open moves to just before the
+outermost layer or clip push open at its begin (inside any bracket around
+it), after everything drawn before that push, in the order brackets began:
+so it can't pass a store image's earlier drawing, program or filter that it
+reads, and a pattern inside an SVG group or a shader child inside a
+composite keeps its place relative to the others. A hoisted bracket reads
+nothing of the layer it leaves (that layer isn't drawn yet), so the result
+is the same. Clips and scissors still open at `flush` are pushed again at
+the start of the next Scene, so a clip held across a flush still holds.
 
 **Images the canvas makes.** `layer_image_begin` and `layer_pattern_begin`
 return an `Image_Id` the caller paints with at once, while the Scene names
