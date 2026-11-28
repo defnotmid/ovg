@@ -54,6 +54,9 @@ Builder :: struct {
 	scratch:    Path,
 	saved:      [dynamic]State,
 	problem:    Scene_Problem,
+	// How many times the canvas has recorded what it built (flush,
+	// canvas_take, draw_scene): a mark holds until the next.
+	records:    u32,
 }
 
 // A font's glyphs this frame: each glyph's path row (0 not yet asked,
@@ -1176,21 +1179,43 @@ b_reset :: proc(c: ^Canvas) {
 // the Recorder has flushed.
 @(private)
 canvas_prepare :: proc(c: ^Canvas) {
+	b := &c.build
+	b_assemble(c)
+	// The frame's surfaces start again as scene_record sets them.
+	c.nearness = 1
+	b.problem = canvas_record(c, &b.scene)
+	b_reset(c)
+}
+
+// Records Scene `s` into the frame, from the default state, the canvas's
+// state kept for what it draws after.
+@(private)
+canvas_record :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
 	// What recording grows (the layer stack's pools, say) is the canvas's.
 	context.allocator = c.allocator
 	b := &c.build
-	b_assemble(c)
+	b.records += 1
 	clear(&b.saved)
 	append(&b.saved, ..c.states[:])
 	clear(&c.states)
 	append(&c.states, default_state())
-	// The frame's surfaces start again as scene_record sets them.
-	c.nearness = 1
-	b.problem = scene_record(&b.render, c, &b.layers, &b.scene)
+	p := scene_record(&b.render, c, &b.layers, s)
 	clear(&c.states)
 	append(&c.states, ..b.saved[:])
 	paint_rows_stale(c)
-	b_reset(c)
+	return p
+}
+
+// Draws Scene `s` into the frame, over what the canvas drew before it and
+// under what it draws after. The Scene is in drawing coordinates with its
+// own transforms, clips and looks: the canvas's state doesn't apply to it.
+// It is read now, so it may change or go once this returns, but the kept
+// shapes it names stay the caller's until the frame is rendered (as with
+// fill_shape). Returns what the Scene's check found (scene_check), in
+// which case nothing of it is drawn.
+draw_scene :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
+	canvas_prepare(c)
+	return canvas_record(c, s)
 }
 
 flush :: proc(c: ^Canvas, output: Render_Output = 0) {
@@ -1209,8 +1234,10 @@ canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
 
 // Where the frame being built stands, to go back to (canvas_truncate):
 // what was drawn since goes, with the layers, masks and brackets begun
-// since.
+// since. A mark holds until the canvas records what it built (flush,
+// canvas_take, draw_scene).
 Canvas_Mark :: struct {
+	records: u32,
 	main:   int,
 	segs:   int,
 	hoists: int,
@@ -1222,11 +1249,12 @@ Canvas_Mark :: struct {
 canvas_mark :: proc(c: ^Canvas) -> Canvas_Mark {
 	b := &c.build
 	b_sync(c)
-	return {len(b.scene.draws), b.nsegs, len(b.hoists), len(b.ended), len(b.opens), len(b.clips)}
+	return {b.records, len(b.scene.draws), b.nsegs, len(b.hoists), len(b.ended), len(b.opens), len(b.clips)}
 }
 
 canvas_truncate :: proc(c: ^Canvas, m: Canvas_Mark) {
 	b := &c.build
+	assert(m.records == b.records, "a mark holds until the canvas records what it built (flush, canvas_take, draw_scene)")
 	resize(&b.scene.draws, m.main)
 	for i in m.segs ..< b.nsegs {
 		clear(&b.segs[i])

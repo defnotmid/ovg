@@ -203,7 +203,7 @@ retired_check :: proc(gpu: ^vgsdl.SDL_Backend, c: ^vg.Canvas, res: ^scenes.Resou
 
 // The scene's pixels, drawn with or without motion blur.
 // Scenes with known answers (tools/scene_truth), drawn through
-// vg.scene_record on both backends, each held to its exact truth within
+// vg.draw_scene on both backends, each held to its exact truth within
 // TRUTH_LEVELS: coverage as exact areas, composites and masks as their
 // formulas. Returns the cases a backend failed.
 truth_check :: proc(sw_canvas, gpu_canvas: ^vg.Canvas) -> int {
@@ -218,10 +218,7 @@ truth_check :: proc(sw_canvas, gpu_canvas: ^vg.Canvas) -> int {
 			s: vg.Scene
 			vg.scene_init(&s)
 			cs.build(&s)
-			r: vg.Scene_Renderer
-			vg.scene_renderer_init(&r)
-			ls: vg.Layer_Stack
-			if p := vg.scene_record(&r, c, &ls, &s); p.error != .None {
+			if p := vg.draw_scene(c, &s); p.error != .None {
 				fmt.printf("truth %-20s %s: not recorded: %v\n", cs.name, names[k], p)
 				failed += 1
 			}
@@ -233,8 +230,6 @@ truth_check :: proc(sw_canvas, gpu_canvas: ^vg.Canvas) -> int {
 			}
 			worst[k] = cs.worst(shot.pixels, int(shot.width))
 			delete(shot.pixels)
-			vg.layer_stack_destroy(&ls, c)
-			vg.scene_renderer_destroy(&r, c)
 			vg.scene_destroy(&s)
 		}
 		ok := worst[0] <= TRUTH_LEVELS && worst[1] <= TRUTH_LEVELS

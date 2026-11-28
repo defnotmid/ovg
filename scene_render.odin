@@ -39,6 +39,7 @@ import cv "deps:ocurves"
 // What recording a scene works in, kept by the caller across scenes, and
 // the per-render images it made, released by
 // `scene_renderer_release` once the canvas has flushed.
+@(private)
 Scene_Renderer :: struct {
 	path:      Path,
 	glyph:     Path,
@@ -147,6 +148,7 @@ Scene_Tile :: struct {
 	to_device: Transform2D,
 }
 
+@(private)
 scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) {
 	path_init(&r.path, allocator)
 	path_init(&r.glyph, allocator)
@@ -166,6 +168,7 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 	r.base = TRANSFORM_IDENTITY
 }
 
+@(private)
 scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 	scene_renderer_release(r, c)
 	path_destroy(&r.path)
@@ -192,6 +195,7 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 
 // Frees what recording a scene made for one render (images for borrowed
 // views): call it after the canvas has flushed.
+@(private)
 scene_renderer_release :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 	for id in r.made {
 		delete_image(c, id)
@@ -202,6 +206,7 @@ scene_renderer_release :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 // Checks `s`, then records it onto `c` through `ls` (begun and ended here,
 // over the canvas's size). On a problem nothing is recorded and the first
 // one is returned.
+@(private)
 scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene) -> Scene_Problem {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	if p := scene_check(s); p.error != .None {

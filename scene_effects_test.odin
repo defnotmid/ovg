@@ -734,3 +734,32 @@ test_scene_radial_focal_outside :: proc(t: ^testing.T) {
 	flush(&rec_t.canvas)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], rec_t.backend.pixels[:]), "differs from the recorder's")
 }
+
+// A Scene drawn with draw_scene lands between what the canvas drew before
+// and after it: each over the last.
+@(test)
+test_draw_scene_in_order :: proc(t: ^testing.T) {
+	tg: Effects_Target
+	effects_open(&tg, 16, 4)
+	defer effects_close(&tg)
+	c := &tg.canvas
+	clear_rect(c, 0, 0, 16, 4, {1, 0, 0, 1})
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	green := scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {12, 0}, {12, 4}, {0, 4}}), transform = id, look = {paint = green, opacity = 1}})
+	testing.expect_value(t, draw_scene(c, &s).error, Scene_Error.None)
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	path_rect(&p, 0, 0, 4, 4)
+	fill_path(c, &p, paint_color({0, 0, 1, 1}))
+	flush(c)
+	at :: proc(px: []u8, x: int) -> [4]u8 {return (^[4]u8)(&px[x * 4])^}
+	px := tg.backend.pixels[:]
+	testing.expect_value(t, at(px, 2), [4]u8{0, 0, 255, 255})
+	testing.expect_value(t, at(px, 8), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, at(px, 14), [4]u8{255, 0, 0, 255})
+}
