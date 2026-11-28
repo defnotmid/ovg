@@ -187,9 +187,14 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 			root ||= v.blend.mode != .Normal
 		case Scene_Glyphs:
 			root ||= v.blend.mode != .Normal
+		case Scene_Markers:
+			root ||= v.blend.mode != .Normal
 		case Layer_Push:
 			// A non-isolated group reads its backdrop as an image.
 			root ||= v.blend.mode != .Normal || !v.isolated
+		case Scene_Backdrop_Blur:
+			// It reads what the target holds.
+			root = true
 		}
 	}
 	layer_stack_begin(ls, c, c.width, c.height, nil, root)
@@ -247,7 +252,9 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 			if inside > 0 {
 				return {.Unsupported, .Draws, k}
 			}
-		case Scene_Program, Scene_External:
+		case Scene_Markers:
+			l = v.look
+		case Scene_Program, Scene_External, Scene_Image_Filter, Scene_Backdrop_Blur:
 			if layers > 0 {
 				return {.Unsupported, .Draws, k}
 			}
@@ -284,8 +291,12 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 		case Scene_Fill:
 			ok = look(s, v.look)
 		case Scene_Stroke:
-			// Kept shapes are read by fills only, so far.
-			ok = look(s, v.look) && !kept(s, v.path)
+			// A kept shape's stroke is its hairline, so far.
+			ok = look(s, v.look) && (!kept(s, v.path) || s.strokes[v.style - 1].hairline)
+		case Scene_Markers:
+			ok = look(s, v.look)
+		case Scene_Backdrop_Blur:
+			ok = v.op == .Source_Over
 		case Scene_Glyphs:
 			// A run composites as a group, through a layer, which takes no
 			// Porter-Duff operation yet; no hairline pen for runs yet.
@@ -337,6 +348,8 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 				l, has_look = d.look, true
 			case Scene_Glyphs:
 				l, has_look = d.look, true
+			case Scene_Markers:
+				l, has_look = d.look, true
 			case Clip_Push:
 				if _, rect := d.shape.(Clip_Rect); rect {
 					return {.Unsupported, .Draws, int(k)}
@@ -347,9 +360,9 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 				}
 			case Scene_Clear:
 				return {.Unsupported, .Draws, int(k)}
-			case Clip_Pop, Layer_Pop, Scene_Program, Scene_External:
+			case Clip_Pop, Layer_Pop, Scene_Program, Scene_External, Scene_Image_Filter, Scene_Backdrop_Blur:
 			}
-			if !has_look {
+			if !has_look || l.paint == 0 {
 				continue
 			}
 			if l.mask != 0 {
@@ -566,6 +579,8 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 				scene_motion(r, c, s, v.motion)
 			case Scene_Glyphs:
 				scene_motion(r, c, s, v.motion)
+			case Scene_Markers:
+				scene_motion(r, c, s, v.motion)
 			}
 		}
 		switch v in d {
@@ -591,6 +606,13 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 				t := scene_xf(r, s, st.transform)
 				style := s.strokes[st.style - 1]
 				p := scene_canvas_paint(r, s, st.paint, t)
+				if sh := s.paths[st.path - 1].shape; sh != nil {
+					// A kept shape's hairline (scene_record_supported):
+					// its outline under the draw's transform.
+					set_transform(c, t)
+					hairline_shape(c, sh, p, style.width)
+					return
+				}
 				scene_path_into(s, st.path, &r.path)
 				if style.hairline {
 					// A hairline's width is in device pixels: its outline in
@@ -618,6 +640,20 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			}, d)
 		case Scene_Glyphs:
 			scene_record_glyphs(r, c, ls, s, v)
+		case Scene_Markers:
+			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, d: Scene_Draw) {
+				m := d.(Scene_Markers)
+				t := scene_xf(r, s, m.transform)
+				fill, stroke: Maybe(Paint)
+				if m.paint != 0 {
+					fill = scene_canvas_paint(r, s, m.paint, t)
+				}
+				if m.stroke != 0 {
+					stroke = scene_canvas_paint(r, s, m.stroke, t)
+				}
+				set_transform(c, t)
+				draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count])
+			}, d)
 		case Scene_Clear:
 			save(c)
 			reset_transform(c)
@@ -728,6 +764,19 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			run_program(c, v.program, r.images[v.target - 1], s.bytes[v.uniforms.start:][:v.uniforms.count], channels[:], v.flags)
 		case Scene_External:
 			run_external(c, v.fn, v.user)
+		case Scene_Image_Filter:
+			filter_image(c, r.images[v.target - 1], v.filter, r.images[v.source - 1])
+		case Scene_Backdrop_Blur:
+			if v.opacity <= 0 {
+				continue
+			}
+			scene_path_into(s, v.path, &r.path)
+			save(c)
+			set_transform(c, scene_xf(r, s, v.transform))
+			set_global_alpha(c, v.opacity)
+			set_composite_operation(c, v.op)
+			layer_backdrop_blur(ls, c, &r.path, v.sigma)
+			restore(c)
 		}
 	}
 }

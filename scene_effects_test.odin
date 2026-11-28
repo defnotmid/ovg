@@ -354,6 +354,21 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_External{})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Missing_Handle, .Draws, 0})
 
+	// Markers with neither fill nor stroke; an image filter into a view; a
+	// backdrop blur in a mask's draws.
+	id, square, look = add(&s)
+	scene_draw(&s, Scene_Markers{kind = .Circle, radius = 2, transform = id, look = {opacity = 1}})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+	id, square, look = add(&s)
+	view = scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
+	own = scene_add_image(&s, stored)
+	scene_draw(&s, Scene_Image_Filter{target = view, source = own, filter = Gaussian_Blur{1}})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+	id, square, look = add(&s)
+	r = scene_add_draws(&s, {Scene_Backdrop_Blur{path = square, transform = id, sigma = 1, opacity = 1}})
+	append(&s.masks, Scene_Mask{draws = r})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
+
 	// scene_record: a filter on a non-isolated group, motion inside a
 	// knockout group, a program inside a layer.
 	id, square, look = add(&s)
@@ -372,4 +387,95 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_External{effects_external, nil})
 	scene_draw(&s, Layer_Pop{})
 	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 1})
+}
+
+// Markers, a kept shape's hairline, a backdrop blur and an image filter from
+// a Scene draw what draw_markers, hairline_shape, layer_backdrop_blur and
+// filter_image draw.
+@(test)
+test_scene_canvas_draws_match :: proc(t: ^testing.T) {
+	W, H :: 40, 32
+	scene_t, canvas_t: Effects_Target
+	effects_open(&scene_t, W, H)
+	defer effects_close(&scene_t)
+	effects_open(&canvas_t, W, H)
+	defer effects_close(&canvas_t)
+	tri := EFFECTS_TRI
+	xf := Transform2D{1.5, 0.3, -0.2, 1.4, 4, 2}
+	marks := [3]Vec2{{4, 4}, {10, 6}, {16, 12}}
+	q: Path
+	path_init(&q)
+	defer path_destroy(&q)
+	effects_path(&q, tri[:])
+	kept, built := shape_from_path(&q, outline = true)
+	testing.expect(t, built)
+	defer shape_destroy(&kept)
+	// The filter's source and the canvases' targets, one pair per canvas.
+	stripes: [16 * 16 * 4]u8
+	for i in 0 ..< 16 * 16 {
+		v := u8(255) if (i % 16) / 4 % 2 == 0 else 0
+		stripes[i * 4], stripes[i * 4 + 1], stripes[i * 4 + 2], stripes[i * 4 + 3] = v, v, v, 255
+	}
+	images :: proc(c: ^Canvas, stripes: []u8) -> (source, target: Image_Id) {
+		source, _ = create_image(c, {.RGBA8, stripes, 16, 16, 0}, {.Premultiplied})
+		target, _ = create_image_empty(c, 16, 16, .RGBA8, {.Premultiplied})
+		return
+	}
+	s_src, s_dst := images(&scene_t.canvas, stripes[:])
+	c_src, c_dst := images(&canvas_t.canvas, stripes[:])
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, xf)
+	ident := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	src, dst := scene_add_image(&s, s_src), scene_add_image(&s, s_dst)
+	scene_draw(&s, Scene_Image_Filter{dst, src, Gaussian_Blur{1.5}})
+	ground := scene_add_paint(&s, Scene_Image_Paint{image = dst, transform = scene_add_transform(&s, {W, 0, 0, H, 0, 0}), tint = {1, 1, 1, 1}})
+	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = ident, look = scene_look(ground)})
+	red := scene_add_paint(&s, Scene_Solid{{0.8, 0, 0, 0.8}})
+	blue := scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}})
+	at := u32(len(s.points))
+	append(&s.points, ..marks[:])
+	mlook := scene_look(red)
+	mlook.opacity = 0.75
+	scene_draw(&s, Scene_Markers{kind = .Circle, radius = 3, outline = 1, points = {at, 3}, transform = id, stroke = blue, look = mlook})
+	scene_draw(&s, Scene_Markers{kind = .Square, radius = 2, points = {at, 2}, transform = ident, look = scene_look(blue)})
+	kept_path := scene_add_path(&s, {}, {})
+	s.paths[kept_path - 1].shape = &kept
+	scene_draw(&s, Scene_Stroke{path = kept_path, transform = id, style = scene_add_stroke(&s, {width = 1.5, hairline = true}), look = scene_look(blue)})
+	scene_draw(&s, Scene_Backdrop_Blur{path = effects_polygon(&s, {{18, 2}, {38, 2}, {38, 30}, {18, 30}}), transform = ident, sigma = 2, opacity = 0.9})
+	p := effects_record(&scene_t, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+
+	c := &canvas_t.canvas
+	ls := &canvas_t.layers
+	filter_image(c, c_dst, Gaussian_Blur{1.5}, c_src)
+	layer_stack_begin(ls, c, W, H, nil, true)
+	save(c)
+	path_rect(&q, 0, 0, W, H)
+	path_reset(&q)
+	path_rect(&q, 0, 0, W, H)
+	gp := paint_image_tint(c_dst, 0, 0, 1, 1, 0, {1, 1, 1, 1})
+	gp.transform = {W, 0, 0, H, 0, 0}
+	fill_path(c, &q, gp)
+	save(c)
+	set_global_alpha(c, 0.75)
+	set_transform(c, xf)
+	draw_markers(c, .Circle, 3, 1, paint_color({1, 0, 0, 0.8}), paint_color({0, 0, 1, 1}), marks[:])
+	restore(c)
+	draw_markers(c, .Square, 2, 0, paint_color({0, 0, 1, 1}), nil, marks[:2])
+	save(c)
+	set_transform(c, xf)
+	hairline_shape(c, &kept, paint_color({0, 0, 1, 1}), 1.5)
+	restore(c)
+	effects_path(&q, {{18, 2}, {38, 2}, {38, 30}, {18, 30}})
+	save(c)
+	set_global_alpha(c, 0.9)
+	layer_backdrop_blur(ls, c, &q, 2)
+	restore(c)
+	restore(c)
+	layer_stack_end(ls, c)
+	flush(c)
+	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "differs from the canvas's")
 }

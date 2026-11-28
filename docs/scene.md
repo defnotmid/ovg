@@ -266,6 +266,7 @@ Draw :: union {
 	Fill,        // path, transform, paint, rule, edge (exact, aliased, feather)
 	Stroke,      // path, transform, stroke style, paint; hairline: device width
 	Glyphs,      // run, paint, stroke (none: filled)
+	Markers,     // kind, radius and outline in device pixels, a range of points, fill and stroke paints
 	Clear,       // rectangle, colour
 	Clip_Push,   // Clip_Shape (below), intersected with the current clip
 	Clip_Pop,
@@ -273,6 +274,8 @@ Draw :: union {
 	Layer_Pop,
 	Program,     // a custom program run into a store image (today's run_program)
 	External,    // the host's callback (today's run_external, 3D interop)
+	Image_Filter,  // an Image_Filter from one store image into another (today's filter_image)
+	Backdrop_Blur, // the target under a path blurred and filled back in (today's layer_backdrop_blur)
 }
 ```
 
@@ -773,5 +776,5 @@ and parity. Each is released on its own.
      putting the clip inside the layer as well, or the canvas takes the
      Scene's meaning (needs your call).
    - `filter_image`, `layer_backdrop_blur` and hairlines of kept shapes:
-     draws of their own (an image filter run into a target image, a
-     backdrop blur under a path, a hairline of a kept shape).
+     done, as `Scene_Image_Filter`, `Scene_Backdrop_Blur` and a hairline
+     `Scene_Stroke` of a kept path; markers as `Scene_Markers`.

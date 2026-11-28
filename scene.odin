@@ -291,10 +291,47 @@ Scene_External :: struct {
 	user: rawptr,
 }
 
+// Markers at `points` (a range of `Scene.points`, in the user space of
+// `transform`), `radius` device pixels whatever the transform scales or
+// turns, as draw_markers: filled with the look's paint (0: none) and
+// outlined `outline` pixels wide with `stroke` (0: none), every outline
+// over every fill, as one batch.
+Scene_Markers :: struct {
+	kind:       Marker_Kind,
+	radius:     f32,
+	outline:    f32,
+	points:     Range,
+	transform:  Transform_Id,
+	stroke:     Paint_Id,
+	using look: Scene_Look,
+}
+
+// `filter(source)` written into `target`, store images of one size and
+// format, at its place in the draw list, as filter_image. The filter's own
+// second input, if it has one, is a store image too.
+Scene_Image_Filter :: struct {
+	target: Scene_Image_Id,
+	source: Scene_Image_Id,
+	filter: Image_Filter,
+}
+
+// What the target holds under `path` blurred by a Gaussian of `sigma` (in
+// the transform's units) and filled back in under it, as
+// layer_backdrop_blur (CSS backdrop-filter: blur()), at `opacity` with
+// Porter-Duff operation `op`.
+Scene_Backdrop_Blur :: struct {
+	path:      Path_Id,
+	transform: Transform_Id,
+	sigma:     f32,
+	opacity:   f32,
+	op:        Composite_Operation,
+}
+
 Scene_Draw :: union {
 	Scene_Fill,
 	Scene_Stroke,
 	Scene_Glyphs,
+	Scene_Markers,
 	Scene_Clear,
 	Clip_Push,
 	Clip_Pop,
@@ -302,6 +339,8 @@ Scene_Draw :: union {
 	Layer_Pop,
 	Scene_Program,
 	Scene_External,
+	Scene_Image_Filter,
+	Scene_Backdrop_Blur,
 }
 
 // A filter graph (filter.odin's Filter, as rows): ranges of the scene's
@@ -586,9 +625,10 @@ Scene_Error :: enum u8 {
 	// A Clip_Pop or Layer_Pop without its push, or a push without its pop,
 	// within one draw range.
 	Unbalanced,
-	// A draw where it can't be: motion, a program or an external call in a
-	// mask's or a pattern cell's draws; a program whose target isn't a store
-	// image, or whose channel is its target.
+	// A draw where it can't be: motion, a program, an image filter, a
+	// backdrop blur or an external call in a mask's or a pattern cell's
+	// draws; a program or image filter whose target isn't a store image, or
+	// that reads its own target; markers with neither fill nor stroke.
 	Misplaced,
 	// Valid, but not something this renderer draws yet (scene_record).
 	Unsupported,
@@ -754,8 +794,8 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 	before :: proc "contextless" (dep, r: Range, is_main: bool) -> bool {
 		return is_main || dep.start + dep.count <= r.start
 	}
-	look :: proc(s: ^Scene, l: Scene_Look, r: Range, is_main: bool) -> Scene_Error {
-		if e := handle(u32(l.paint), len(s.paints), true); e != .None {
+	look :: proc(s: ^Scene, l: Scene_Look, r: Range, is_main: bool, paint_required := true) -> Scene_Error {
+		if e := handle(u32(l.paint), len(s.paints), paint_required); e != .None {
 			return e
 		}
 		if e := handle(u32(l.mask), len(s.masks), false); e != .None {
@@ -770,10 +810,19 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 		if l.mask != 0 && !before(s.masks[l.mask - 1].draws, r, is_main) {
 			return .Dependency_Order
 		}
-		if pp, ok := s.paints[l.paint - 1].(Scene_Pattern_Paint); ok && !before(s.patterns[pp.pattern - 1].draws, r, is_main) {
-			return .Dependency_Order
+		if l.paint != 0 {
+			if pp, ok := s.paints[l.paint - 1].(Scene_Pattern_Paint); ok && !before(s.patterns[pp.pattern - 1].draws, r, is_main) {
+				return .Dependency_Order
+			}
 		}
 		return .None
+	}
+	stored :: proc(s: ^Scene, id: Scene_Image_Id) -> Scene_Error {
+		if e := handle(u32(id), len(s.images), true); e != .None {
+			return e
+		}
+		_, ok := s.images[id - 1].(Image_Id)
+		return .None if ok else .Misplaced
 	}
 	// The pushes open, innermost last: a pop must close the last one.
 	Open :: enum u8 {Clip, Layer}
@@ -807,6 +856,35 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			}
 			if e == .None {
 				e = look(s, d.look, r, is_main)
+			}
+		case Scene_Markers:
+			e = handle(u32(d.transform), len(s.transforms), true)
+			if e == .None && int(d.points.start) + int(d.points.count) > len(s.points) {
+				e = .Range_Out_Of_Bounds
+			}
+			if e == .None {
+				e = handle(u32(d.stroke), len(s.paints), false)
+			}
+			if e == .None {
+				e = .Misplaced if d.paint == 0 && d.stroke == 0 || d.kind == .None else look(s, d.look, r, is_main, false)
+			}
+			if e == .None && d.stroke != 0 {
+				if pp, ok := s.paints[d.stroke - 1].(Scene_Pattern_Paint); ok && !before(s.patterns[pp.pattern - 1].draws, r, is_main) {
+					e = .Dependency_Order
+				}
+			}
+		case Scene_Image_Filter:
+			e = .Misplaced if !is_main else stored(s, d.target)
+			if e == .None {
+				e = stored(s, d.source)
+			}
+			if e == .None && d.source == d.target {
+				e = .Misplaced
+			}
+		case Scene_Backdrop_Blur:
+			e = .Misplaced if !is_main else handle(u32(d.path), len(s.paths), true)
+			if e == .None {
+				e = handle(u32(d.transform), len(s.transforms), true)
 			}
 		case Scene_Clear:
 		case Clip_Push:
