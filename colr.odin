@@ -213,7 +213,7 @@ colr_draw_glyph :: proc(c: ^Recorder, f: ^Font, g: Positioned_Glyph, em: f32, fg
 					push_words_instance(c, fg, paint, 0, {1, 0, 0, -1, 0, 0})
 				}
 			} else if s := kept_glyph_shape(f, Glyph_Index(fill.glyph)); s != nil {
-				fill_shape(c, s, paint, {1, 0, 0, -1, 0, 0})
+				rec_fill_shape(c, s, paint, {1, 0, 0, -1, 0, 0})
 			}
 			continue
 		}
@@ -222,7 +222,7 @@ colr_draw_glyph :: proc(c: ^Recorder, f: ^Font, g: Positioned_Glyph, em: f32, fg
 		path_reset(p)
 		b := info.clip
 		path_rect(p, b[0], b[1], b[2] - b[0], b[3] - b[1])
-		fill_path(c, p, paint)
+		rec_fill_path(c, p, paint)
 	}
 	if info.has_clip {
 		restore(c)

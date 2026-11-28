@@ -330,7 +330,7 @@ fill_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph, 
 	}
 	paint := paint
 	paint.fill_rule = .Non_Zero
-	fill_path(c, scratch, paint)
+	rec_fill_path(c, scratch, paint)
 }
 
 // Draws the glyphs' contours as hairlines `width` pixels wide whatever the
@@ -425,7 +425,7 @@ stroke_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph
 	if path_is_empty(scratch) {
 		return
 	}
-	stroke_path(c, scratch, paint)
+	rec_stroke_path(c, scratch, paint)
 }
 
 // The glyph's bounding box in font units (y up) at the font's instance.

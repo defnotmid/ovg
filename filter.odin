@@ -288,14 +288,14 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_I
 	graphic := source
 	if !f.srgb && !encoded {
 		graphic = layer_acquire(ls, c, w, h, format = format)
-		filter_image(c, graphic, Color_Space_Convert{to_linear = true}, source)
+		rec_filter_image(c, graphic, Color_Space_Convert{to_linear = true}, source)
 		layer_release(ls, source)
 	}
 	alpha := Image_Id{}
 	get_alpha :: proc(ls: ^Layer_Stack, c: ^Recorder, graphic: Image_Id, alpha: ^Image_Id, format: Pixel_Format) -> Image_Id {
 		if !image_id_valid(alpha^) {
 			alpha^ = layer_acquire(ls, c, ls.window.w, ls.window.h, format = format)
-			filter_image(c, alpha^, Color_Matrix{ALPHA_ONLY}, graphic)
+			rec_filter_image(c, alpha^, Color_Matrix{ALPHA_ONLY}, graphic)
 		}
 		return alpha^
 	}
@@ -367,12 +367,12 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_I
 			filter_flood_into(ls, c, out, working(p.color, f.srgb))
 		case .Composite:
 			in2 := resolve(ls, c, p.in2, i, results, graphic, &alpha, format)
-			filter_image(c, out, Composite{p.composite, p.k, in2}, in1)
+			rec_filter_image(c, out, Composite{p.composite, p.k, in2}, in1)
 		case .Blend:
 			in2 := resolve(ls, c, p.in2, i, results, graphic, &alpha, format)
-			filter_image(c, out, Blend{p.blend, in2}, in1)
+			rec_filter_image(c, out, Blend{p.blend, in2}, in1)
 		case .Color_Matrix:
-			filter_image(c, out, Color_Matrix{p.color_matrix}, in1)
+			rec_filter_image(c, out, Color_Matrix{p.color_matrix}, in1)
 		case .Merge:
 			layer_target_begin(ls, c, out)
 			for ref in merge_refs_of(f, p) {
@@ -382,14 +382,14 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_I
 		case .Drop_Shadow:
 			// blur(alpha) -> offset -> flood-in -> under the input.
 			a := layer_acquire(ls, c, w, h, format = format)
-			filter_image(c, a, Color_Matrix{ALPHA_ONLY}, in1)
+			rec_filter_image(c, a, Color_Matrix{ALPHA_ONLY}, in1)
 			blurred := layer_acquire(ls, c, w, h, format = format)
 			layer_blur_into(ls, c, blurred, a, p.std * axis_scale, BLUR_MAX_EXACT_SIGMA)
 			moved := layer_acquire(ls, c, w, h, format = format)
 			filter_offset_into(ls, c, moved, blurred, offset_px(xform, p.dx, p.dy))
 			flood := layer_acquire(ls, c, w, h, format = format)
 			filter_flood_into(ls, c, flood, working(p.color, f.srgb))
-			filter_image(c, a, Composite{.In, {}, moved}, flood)
+			rec_filter_image(c, a, Composite{.In, {}, moved}, flood)
 			layer_target_begin(ls, c, out)
 			layer_blit(ls, c, a, 0, 0, w, h, 1)
 			layer_blit(ls, c, in1, 0, 0, w, h, 1)
@@ -401,29 +401,29 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_I
 		case .Component_Transfer:
 			lut := component_transfer_lut(p.transfer, f.values)
 			id := layer_upload(ls, c, image_source_rgba(lut[:], 256, 1), {.Premultiplied, .Nearest})
-			filter_image(c, out, Component_Transfer{id}, in1)
+			rec_filter_image(c, out, Component_Transfer{id}, in1)
 		case .Morphology:
 			r := p.radius * axis_scale
 			if r.x > 0 && r.y > 0 {
-				filter_image(c, out, Morphology{{r.x, r.y}, p.dilate, valid}, in1)
+				rec_filter_image(c, out, Morphology{{r.x, r.y}, p.dilate, valid}, in1)
 			} else {
 				filter_clear(ls, c, out)
 			}
 		case .Turbulence:
 			filter_turbulence(ls, c, &p, out, xform, axis_scale, region_b)
 		case .Diffuse_Lighting, .Specular_Lighting:
-			filter_image(c, out, filter_lighting(&p, xform, win, valid), in1)
+			rec_filter_image(c, out, filter_lighting(&p, xform, win, valid), in1)
 		case .Tile:
 			t := ref_rect(p.in1, i, rects, region_b)
-			filter_image(c, out, Tile{{t.minx - wx, t.miny - wy, t.maxx - t.minx, t.maxy - t.miny}}, in1)
+			rec_filter_image(c, out, Tile{{t.minx - wx, t.miny - wy, t.maxx - t.minx, t.maxy - t.miny}}, in1)
 		case .Displacement_Map:
 			in2 := resolve(ls, c, p.in2, i, results, graphic, &alpha, format)
-			filter_image(c, out, Displacement_Map{in2, p.scale * axis_scale, p.channels, valid}, in1)
+			rec_filter_image(c, out, Displacement_Map{in2, p.scale * axis_scale, p.channels, valid}, in1)
 		case .Image:
 			filter_draw_image(ls, c, f, &p, out, xform)
 		case .Convolve_Matrix:
 			if m, ok := filter_convolve(&p, f.values, valid); ok {
-				filter_image(c, out, m, in1)
+				rec_filter_image(c, out, m, in1)
 			} else {
 				filter_clear(ls, c, out)
 			}
@@ -457,7 +457,7 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_I
 	layer_release(ls, graphic)
 	if !f.srgb && !encoded {
 		back := layer_acquire(ls, c, w, h)
-		filter_image(c, back, Color_Space_Convert{to_linear = false}, final)
+		rec_filter_image(c, back, Color_Space_Convert{to_linear = false}, final)
 		layer_release(ls, final)
 		final = back
 	}
@@ -490,7 +490,7 @@ filter_turbulence :: proc(ls: ^Layer_Stack, c: ^Recorder, p: ^Filter_Primitive, 
 		scale = {f64(s.x), f64(s.y)},
 		region = {f64(region.minx) - f64(win.x), f64(region.miny) - f64(win.y), f64(region.maxx - region.minx), f64(region.maxy - region.miny)},
 	}
-	filter_image(c, out, t, layer_turbulence_lattice(ls, c, p.seed))
+	rec_filter_image(c, out, t, layer_turbulence_lattice(ls, c, p.seed))
 }
 
 // feImage into `out`: the image fitted into the subregion, converted to
@@ -523,11 +523,11 @@ filter_draw_image :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, p: ^Filter
 	set_transform(c, xform)
 	path_reset(&ls.scratch)
 	path_rect(&ls.scratch, area.x, area.y, area.w, area.h)
-	fill_path(c, &ls.scratch, paint_image(id, img.x, img.y, img.w, img.h, 0))
+	rec_fill_path(c, &ls.scratch, paint_image(id, img.x, img.y, img.w, img.h, 0))
 	restore(c)
 	layer_target_end(ls, c)
 	if !f.srgb {
-		filter_image(c, out, Color_Space_Convert{to_linear = true}, out)
+		rec_filter_image(c, out, Color_Space_Convert{to_linear = true}, out)
 	}
 }
 
@@ -692,7 +692,7 @@ filter_flood_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst: Image_Id, col: Co
 	path_rect(&ls.scratch, 0, 0, f32(ls.window.w), f32(ls.window.h))
 	p := paint_color(col)
 	p.anti_alias = false
-	fill_path(c, &ls.scratch, p)
+	rec_fill_path(c, &ls.scratch, p)
 	restore(c)
 	layer_target_end(ls, c)
 }
@@ -710,7 +710,7 @@ draw_scaled_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, w, 
 	path_rect(&ls.scratch, d.x, d.y, f32(w), f32(h))
 	p := paint_image(src, d.x, d.y, f32(w), f32(h), 0)
 	p.anti_alias = false
-	fill_path(c, &ls.scratch, p)
+	rec_fill_path(c, &ls.scratch, p)
 	restore(c)
 	layer_target_end(ls, c)
 }
@@ -745,7 +745,7 @@ filter_rect_clip :: proc(ls: ^Layer_Stack, c: ^Recorder, r: Rect, xform: Transfo
 	reset_scissor(c)
 	strip :: proc(c: ^Recorder, x0, y0, x1, y1: f32) {
 		if x1 > x0 && y1 > y0 {
-			clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), TRANSPARENT)
+			rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), TRANSPARENT)
 		}
 	}
 	strip(c, wx0, wy0, wx1, y0) // above

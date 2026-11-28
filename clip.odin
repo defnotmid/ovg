@@ -80,7 +80,7 @@ pixels_of :: proc "contextless" (b: Bounds) -> [4]i32 {
 // coverage, until `restore` drops the clip with the state that holds it.
 // A layer pushed under a clip starts unclipped; its composite is what the
 // clip cuts, so a group is clipped once, as a whole.
-clip_path :: proc(c: ^Recorder, p: ^Path, rule := Fill_Rule.Non_Zero) {
+rec_clip_path :: proc(c: ^Recorder, p: ^Path, rule := Fill_Rule.Non_Zero) {
 	st := state(c)
 	b := &c.scratch.builder
 	shape_builder_reset(b)

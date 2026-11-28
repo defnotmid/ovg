@@ -202,7 +202,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 			root = true
 		}
 	}
-	layer_stack_begin(ls, c, c.width, c.height, nil, root)
+	rec_layer_stack_begin(ls, c, c.width, c.height, nil, root)
 	save(c)
 	clear(&r.layer_masks)
 	clear(&r.pushed_layer)
@@ -213,7 +213,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 	scene_render_masks(r, c, ls, s)
 	scene_record_range(r, c, ls, s, s.main)
 	restore(c)
-	layer_stack_end(ls, c)
+	rec_layer_stack_end(ls, c)
 	return {}
 }
 
@@ -637,10 +637,10 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				p.feather = f.edge.feather if f.edge.kind == .Smooth else 0
 				set_transform(c, t)
 				if sh := s.paths[f.path - 1].shape; sh != nil {
-					fill_shape(c, sh, p)
+					rec_fill_shape(c, sh, p)
 				} else {
 					scene_path_into(s, f.path, &r.path)
-					fill_path(c, &r.path, p)
+					rec_fill_path(c, &r.path, p)
 				}
 			}, d)
 		case Scene_Stroke:
@@ -653,7 +653,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					// A kept shape's hairline (scene_record_supported):
 					// its outline under the draw's transform.
 					set_transform(c, t)
-					hairline_shape(c, sh, p, style.width)
+					rec_hairline_shape(c, sh, p, style.width)
 					return
 				}
 				scene_path_into(s, st.path, &r.path)
@@ -665,7 +665,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					p = scene_canvas_paint(r, s, st.paint, TRANSFORM_IDENTITY)
 					if sh, ok := shape_from_path(&r.path, outline = true); ok {
 						append(&r.shapes, sh)
-						hairline_shape(c, &r.shapes[len(r.shapes) - 1], p, style.width)
+						rec_hairline_shape(c, &r.shapes[len(r.shapes) - 1], p, style.width)
 					}
 					return
 				}
@@ -679,7 +679,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					dash_offset    = style.dash_phase,
 				}
 				set_transform(c, t)
-				stroke_path(c, &r.path, p)
+				rec_stroke_path(c, &r.path, p)
 			}, d)
 		case Scene_Glyphs:
 			scene_record_glyphs(r, c, ls, s, v)
@@ -695,7 +695,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					stroke = scene_canvas_paint(r, s, m.stroke, t)
 				}
 				set_transform(c, t)
-				draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count])
+				rec_draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count])
 			}, d)
 		case Scene_Clear:
 			save(c)
@@ -704,7 +704,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			x0, y0 := max(v.rect[0], 0), max(v.rect[1], 0)
 			x1, y1 := v.rect[2], v.rect[3]
 			if x1 > x0 && y1 > y0 {
-				clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), scene_color(v.color))
+				rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), scene_color(v.color))
 			}
 			restore(c)
 		case Clip_Push:
@@ -719,25 +719,25 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				scene_path_into(s, cl.path, &r.clip, scene_xf(r, s, cl.transform))
 				save(c)
 				reset_transform(c)
-				clip_path(c, &r.clip, cl.rule)
+				rec_clip_path(c, &r.clip, cl.rule)
 				append(&r.pushed_layer, false)
 			case Clip_Run:
 				scene_run_union(r, s, cl.run, &r.clip)
 				save(c)
 				reset_transform(c)
-				clip_path(c, &r.clip, .Non_Zero)
+				rec_clip_path(c, &r.clip, .Non_Zero)
 				append(&r.pushed_layer, false)
 			}
 		case Clip_Pop:
 			if pop(&r.pushed_layer) {
-				layer_pop(ls, c)
+				rec_layer_pop(ls, c)
 			} else {
 				restore(c)
 			}
 		case Layer_Push:
 			if r.shape_pass {
 				// A group's shape is its elements' union, whatever it is.
-				layer_push(ls, c, {opacity = 1})
+				rec_layer_push(ls, c, {opacity = 1})
 				append(&r.layer_masks, 0)
 				append(&r.layer_ops, Composite_Operation.Source_Over)
 				continue
@@ -786,14 +786,14 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				}
 				params.filter = &fl
 			}
-			layer_push(ls, c, params)
+			rec_layer_push(ls, c, params)
 			append(&r.layer_masks, v.mask)
 			append(&r.layer_ops, v.blend.op)
 		case Layer_Pop:
 			if m := pop(&r.layer_masks); m != 0 {
 				scene_record_mask(r, c, ls, s, m)
 			}
-			layer_pop(ls, c)
+			rec_layer_pop(ls, c)
 			if op := pop(&r.layer_ops); op != .Source_Over {
 				scene_bounded_end(r, c, ls, op)
 			}
@@ -804,11 +804,11 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					channels[i] = r.images[ch - 1]
 				}
 			}
-			run_program(c, v.program, r.images[v.target - 1], s.bytes[v.uniforms.start:][:v.uniforms.count], channels[:], v.flags)
+			rec_run_program(c, v.program, r.images[v.target - 1], s.bytes[v.uniforms.start:][:v.uniforms.count], channels[:], v.flags)
 		case Scene_External:
-			run_external(c, v.fn, v.user)
+			rec_run_external(c, v.fn, v.user)
 		case Scene_Image_Filter:
-			filter_image(c, r.images[v.target - 1], v.filter, r.images[v.source - 1])
+			rec_filter_image(c, r.images[v.target - 1], v.filter, r.images[v.source - 1])
 		case Target_Push:
 			scene_target_begin(r, c, ls, s, v.image)
 		case Target_Pop:
@@ -823,7 +823,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			set_transform(c, scene_xf(r, s, v.transform))
 			set_global_alpha(c, v.opacity)
 			set_composite_operation(c, v.op)
-			layer_backdrop_blur(ls, c, &r.path, v.sigma)
+			rec_layer_backdrop_blur(ls, c, &r.path, v.sigma)
 			restore(c)
 		}
 	}
@@ -860,7 +860,7 @@ scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 @(private = "file")
 scene_motion :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, m: Motion_Id) {
 	if u32(m) + 1 != r.surface {
-		set_motion(c, s.motions[m - 1] if m != 0 else TRANSFORM_IDENTITY)
+		rec_set_motion(c, s.motions[m - 1] if m != 0 else TRANSFORM_IDENTITY)
 		r.surface, r.motion = u32(m) + 1, state(c).motion
 	} else if state(c).motion != r.motion {
 		state(c).motion = r.motion
@@ -892,9 +892,9 @@ scene_mask_params :: proc "contextless" (s: ^Scene, m: Mask_Id, params: ^Layer_P
 @(private = "file")
 scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) {
 	img := r.mask_images[m - 1]
-	layer_mask_begin(ls, c)
+	rec_layer_mask_begin(ls, c)
 	scene_copy(ls, c, img)
-	layer_mask_end(ls, c)
+	rec_layer_mask_end(ls, c)
 }
 
 // `img` (the canvas's size) drawn over the current target 1:1, unclipped.
@@ -909,7 +909,7 @@ scene_copy :: proc(ls: ^Layer_Stack, c: ^Recorder, img: Image_Id) {
 	path_rect(&ls.scratch, 0, 0, f32(ls.width), f32(ls.height))
 	p := paint_image(img, 0, 0, f32(ls.width), f32(ls.height), 0)
 	p.anti_alias = false
-	fill_path(c, &ls.scratch, p)
+	rec_fill_path(c, &ls.scratch, p)
 	restore(c)
 }
 
@@ -951,16 +951,16 @@ scene_matching_pop :: proc(s: ^Scene, push: u32) -> u32 {
 scene_group :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range) {
 	w, h := ls.width, ls.height
 	b := layer_backdrop(ls, c, .RGBA16F)
-	g := layer_image_begin(ls, c, w, h, .RGBA16F)
+	g := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
 	scene_copy(ls, c, b)
 	scene_record_range(r, c, ls, s, inner)
-	layer_image_end(ls, c)
-	a := layer_image_begin(ls, c, w, h, .RGBA16F)
+	rec_layer_image_end(ls, c)
+	a := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
 	alpha_pass := r.alpha_pass
 	r.alpha_pass = true
 	scene_record_range(r, c, ls, s, inner)
 	r.alpha_pass = alpha_pass
-	layer_image_end(ls, c)
+	rec_layer_image_end(ls, c)
 	own := scene_remove(ls, c, g, a, b)
 	layer_release(ls, b)
 	layer_image_release(ls, g)
@@ -986,7 +986,7 @@ scene_remove :: proc(ls: ^Layer_Stack, c: ^Recorder, g, a, b: Image_Id) -> Image
 	restore(c)
 	layer_target_end(ls, c)
 	out := layer_acquire(ls, c, w, h, format = .RGBA16F)
-	filter_image(c, out, Composite{op = .Arithmetic, k = {0, 1, -1, 0}, backdrop = t}, g)
+	rec_filter_image(c, out, Composite{op = .Arithmetic, k = {0, 1, -1, 0}, backdrop = t}, g)
 	layer_release(ls, t)
 	return out
 }
@@ -997,12 +997,12 @@ scene_remove :: proc(ls: ^Layer_Stack, c: ^Recorder, g, a, b: Image_Id) -> Image
 scene_group_composite :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, own: Image_Id) {
 	params := Layer_Params{opacity = v.opacity, blend = scene_mode(r, v.blend.mode)}
 	scene_mask_params(s, v.mask, &params)
-	layer_push(ls, c, params)
+	rec_layer_push(ls, c, params)
 	scene_copy(ls, c, own)
 	if v.mask != 0 {
 		scene_record_mask(r, c, ls, s, v.mask)
 	}
-	layer_pop(ls, c)
+	rec_layer_pop(ls, c)
 }
 
 // `into` (a pooled image) with `shape`'s alpha f knocked out of it, then
@@ -1060,30 +1060,30 @@ scene_knockout :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^S
 			el = {k, pop_at - k + 1}
 			k = pop_at
 		}
-		shape := layer_image_begin(ls, c, w, h, .RGBA16F)
+		shape := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
 		shape_pass := r.shape_pass
 		r.shape_pass = true
 		scene_record_range(r, c, ls, s, el)
 		r.shape_pass = shape_pass
-		layer_image_end(ls, c)
-		x := layer_image_begin(ls, c, w, h, .RGBA16F)
+		rec_layer_image_end(ls, c)
+		x := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
 		if !isolated {
 			scene_copy(ls, c, b)
 		}
 		scene_record_range(r, c, ls, s, el)
-		layer_image_end(ls, c)
+		rec_layer_image_end(ls, c)
 		if isolated {
 			scene_knock(ls, c, res, shape, x)
 		} else {
 			add := scene_remove(ls, c, x, shape, b)
 			scene_knock(ls, c, res, shape, add)
 			layer_release(ls, add)
-			alone := layer_image_begin(ls, c, w, h, .RGBA16F)
+			alone := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
 			alpha_pass := r.alpha_pass
 			r.alpha_pass = true
 			scene_record_range(r, c, ls, s, el)
 			r.alpha_pass = alpha_pass
-			layer_image_end(ls, c)
+			rec_layer_image_end(ls, c)
 			scene_knock(ls, c, a, shape, alone)
 			layer_image_release(ls, alone)
 		}
@@ -1108,13 +1108,13 @@ scene_knockout :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^S
 // made the layer's window.
 @(private = "file")
 scene_bounded_begin :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack) {
-	append(&r.bounded, layer_image_begin(ls, c, ls.width, ls.height, .RGBA16F if ls.format == .RGBA16F else .RGBA8))
+	append(&r.bounded, rec_layer_image_begin(ls, c, ls.width, ls.height, .RGBA16F if ls.format == .RGBA16F else .RGBA8))
 }
 
 @(private = "file")
 scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, op: Composite_Operation) {
 	img := pop(&r.bounded)
-	layer_image_end(ls, c)
+	rec_layer_image_end(ls, c)
 	save(c)
 	reset_transform(c)
 	set_global_alpha(c, 1)
@@ -1124,7 +1124,7 @@ scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, op
 	p := paint_image(img, 0, 0, f32(ls.width), f32(ls.height), 0)
 	p.anti_alias = false
 	c.image_bounded = true
-	fill_path(c, &ls.scratch, p)
+	rec_fill_path(c, &ls.scratch, p)
 	c.image_bounded = false
 	restore(c)
 }
@@ -1206,7 +1206,7 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene
 	k := Vec2{f32(size.x) / abs(cell.step.x), f32(size.y) / abs(cell.step.y)}
 	to_tile := transform_multiply(transform_translation(-cell.clip.minx, -cell.clip.miny), transform_scaling(k.x, k.y))
 	to_cell := transform_inverse(to_tile)
-	tile := layer_pattern_begin(ls, c, size.x, size.y)
+	tile := rec_layer_pattern_begin(ls, c, size.x, size.y)
 	save(c)
 	reset_transform(c)
 	reset_scissor(c)
@@ -1216,7 +1216,7 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene
 	scene_record_range(r, c, ls, s, cell.draws)
 	r.base, r.white = base, white
 	restore(c)
-	layer_pattern_end(ls, c)
+	rec_layer_pattern_end(ls, c)
 	return {tile, size, transform_multiply(to_cell, s.transforms[cell.transform - 1])}
 }
 
@@ -1231,36 +1231,36 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene
 scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) -> Image_Id {
 	mk := s.masks[m - 1]
 	w, h := c.width, c.height
-	img := layer_image_begin(ls, c, w, h)
+	img := rec_layer_image_begin(ls, c, w, h)
 	save(c)
 	reset_scissor(c)
 	set_global_alpha(c, 1)
 	set_composite_operation(c, .Source_Over)
 	over := mk.read != .Alpha && mk.backdrop != {}
 	if over {
-		clear_rect(c, 0, 0, w, h, scene_color(mk.backdrop))
-		layer_push(ls, c, {opacity = 1})
+		rec_clear_rect(c, 0, 0, w, h, scene_color(mk.backdrop))
+		rec_layer_push(ls, c, {opacity = 1})
 	}
 	// A mask is drawn whatever the clips of its readers.
 	pushed := len(r.pushed_layer)
 	scene_record_range(r, c, ls, s, mk.draws)
 	assert(len(r.pushed_layer) == pushed)
 	if over {
-		layer_pop(ls, c)
+		rec_layer_pop(ls, c)
 	}
 	restore(c)
-	layer_image_end(ls, c)
+	rec_layer_image_end(ls, c)
 	if mk.lut != 0 {
 		// The value as white of that alpha: a luminance read takes the
 		// premultiplied colour's luminance (v0.1.13), an alpha read the
 		// alpha as it is.
-		value := layer_image_begin(ls, c, w, h)
+		value := rec_layer_image_begin(ls, c, w, h)
 		if mk.read != .Alpha {
 			c.image_luminance = .Pdf if mk.read == .Luminance_Pdf else .Rec709
 		}
 		scene_copy(ls, c, img)
 		c.image_luminance = nil
-		layer_image_end(ls, c)
+		rec_layer_image_end(ls, c)
 		// RGB stays white; alpha goes through the table.
 		table := s.luts[mk.lut - 1]
 		lut: [256 * 4]u8
@@ -1270,9 +1270,9 @@ scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: 
 		lut_id, err := create_image(c, image_source_rgba(lut[:], 256, 1), {})
 		if err == nil {
 			append(&r.made, lut_id)
-			img = layer_image_begin(ls, c, w, h)
-			layer_image_end(ls, c)
-			filter_image(c, img, Component_Transfer{lut_id}, value)
+			img = rec_layer_image_begin(ls, c, w, h)
+			rec_layer_image_end(ls, c)
+			rec_filter_image(c, img, Component_Transfer{lut_id}, value)
 		}
 	}
 	r.mask_images[m - 1] = img
@@ -1297,7 +1297,7 @@ scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 	if wrap {
 		params := Layer_Params{opacity = 1, blend = mode}
 		scene_mask_params(s, l.mask, &params)
-		layer_push(ls, c, params)
+		rec_layer_push(ls, c, params)
 	}
 	save(c)
 	set_global_alpha(c, l.opacity)
@@ -1308,7 +1308,7 @@ scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 		if l.mask != 0 {
 			scene_record_mask(r, c, ls, s, l.mask)
 		}
-		layer_pop(ls, c)
+		rec_layer_pop(ls, c)
 	}
 }
 
@@ -1348,7 +1348,7 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 		set_transform(c, rt)
 		for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
 			scene_path_into(s, gl.path, &r.glyph, s.transforms[gl.transform - 1])
-			fill_path(c, &r.glyph, p)
+			rec_fill_path(c, &r.glyph, p)
 		}
 		restore(c)
 		return
@@ -1384,37 +1384,37 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 	if masked {
 		outer := Layer_Params{opacity = 1, blend = mode}
 		scene_mask_params(s, g.mask, &outer)
-		layer_push(ls, c, outer)
+		rec_layer_push(ls, c, outer)
 	}
 	params := Layer_Params{opacity = g.opacity, blend = .Normal if masked else mode, mask_alpha = true}
-	layer_push(ls, c, params)
+	rec_layer_push(ls, c, params)
 	save(c)
 	reset_transform(c)
 	path_reset(&r.path)
 	path_rect(&r.path, b.minx, b.miny, b.maxx - b.minx, b.maxy - b.miny)
-	fill_path(c, &r.path, scene_canvas_paint(r, s, g.paint, TRANSFORM_IDENTITY))
+	rec_fill_path(c, &r.path, scene_canvas_paint(r, s, g.paint, TRANSFORM_IDENTITY))
 	restore(c)
-	layer_mask_begin(ls, c)
+	rec_layer_mask_begin(ls, c)
 	save(c)
 	set_transform(c, rt)
 	white := paint_color({1, 1, 1, 1})
 	for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
 		scene_path_into(s, gl.path, &r.glyph, s.transforms[gl.transform - 1])
 		if g.stroke == 0 {
-			fill_path(c, &r.glyph, white)
+			rec_fill_path(c, &r.glyph, white)
 		} else {
 			st := s.strokes[g.stroke - 1]
 			w := white
 			w.stroke = {miter_limit = st.miter_limit, line_width = st.width, line_cap_start = st.cap_start, line_cap_end = st.cap_end, line_join = st.join, dash = s.dashes[st.dashes.start:][:st.dashes.count], dash_offset = st.dash_phase}
-			stroke_path(c, &r.glyph, w)
+			rec_stroke_path(c, &r.glyph, w)
 		}
 	}
 	restore(c)
-	layer_mask_end(ls, c)
-	layer_pop(ls, c)
+	rec_layer_mask_end(ls, c)
+	rec_layer_pop(ls, c)
 	if masked {
 		scene_record_mask(r, c, ls, s, g.mask)
-		layer_pop(ls, c)
+		rec_layer_pop(ls, c)
 	}
 }
 

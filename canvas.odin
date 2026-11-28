@@ -223,7 +223,7 @@ set_composite_operation :: proc "contextless" (c: ^Recorder, op: Composite_Opera
 // Directs subsequent drawing to `target` (`nil` = screen), whose top-left
 // pixel is at `origin` in drawing coordinates. With motion blur the screen
 // keeps the frame's velocity; an image keeps none.
-set_render_target :: proc(c: ^Recorder, target: Render_Target, origin := [2]i32{}) {
+rec_set_render_target :: proc(c: ^Recorder, target: Render_Target, origin := [2]i32{}) {
 	render_target_set(c, target, origin, target == nil)
 }
 
@@ -272,7 +272,7 @@ canvas_motion_blur :: proc(c: ^Recorder, on: bool) {
 // open). Each call starts a surface nearer than everything drawn before
 // it; call it for every node, still ones too (TRANSFORM_IDENTITY), so each
 // hides the motion of what it covers.
-set_motion :: proc "contextless" (c: ^Recorder, opened: Transform2D) {
+rec_set_motion :: proc "contextless" (c: ^Recorder, opened: Transform2D) {
 	c.nearness += 1
 	m := opened
 	state(c).motion = {{1 - m[0], -m[1], -m[2], 1 - m[3], -m[4], -m[5]}, c.nearness}
@@ -388,7 +388,7 @@ scissor_rect_of :: proc(c: ^Recorder, s: Scissor) -> Maybe(Rect) {
 
 // Overwrites a rectangle of the current target with `color`, ignoring the
 // transform and composite state but honouring an axis-aligned scissor.
-clear_rect :: proc(c: ^Recorder, x, y, width, height: u32, color: Color) {
+rec_clear_rect :: proc(c: ^Recorder, x, y, width, height: u32, color: Color) {
 	append(
 		&c.commands,
 		Command {
@@ -470,7 +470,7 @@ image_set_info :: proc(c: ^Recorder, id: Image_Id, info: Image_Info) -> bool {
 // Writes `filter(source)` into `target` when the frame is flushed. Both
 // images must have the same size and format. Transforms, scissor and the
 // current render target do not apply.
-filter_image :: proc(c: ^Recorder, target: Image_Id, filter: Image_Filter, source: Image_Id) {
+rec_filter_image :: proc(c: ^Recorder, target: Image_Id, filter: Image_Filter, source: Image_Id) {
 	append(&c.filters, filter)
 	append(&c.commands, Command{type = Cmd_Filter_Image{target, u32(len(c.filters) - 1)}, image = source})
 }
@@ -505,7 +505,7 @@ outside_target :: proc(c: ^Recorder, b: Bounds) -> bool {
 // are upright boxes. A feathered paint widens the footprint and eases the
 // coverage in (Shape_Edge.Smooth); one without anti-aliasing takes each
 // pixel center's winding.
-fill_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
+rec_fill_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
 	t := state(c).transform
 	b := &c.scratch.builder
 	shape_builder_reset(b)
@@ -564,13 +564,13 @@ paint_instance :: proc "contextless" (paint: Paint, t: Transform2D) -> Shape_Ins
 // The frame keeps `s`'s address: the shape must stay there, undestroyed,
 // until the frame has been rendered. With `slot` the paint's row is the
 // slot's while it holds (Paint_Slot).
-fill_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
+rec_fill_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
 	push_shape_instance(c, s, paint, 0, local, slot)
 }
 
 // `fill_shape` at each of `locals`, sharing one paint row: a shape drawn
 // many times (an editor's anchors and handles) costs an instance each.
-fill_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, locals: []Transform2D, slot: ^Paint_Slot = nil) {
+rec_fill_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, locals: []Transform2D, slot: ^Paint_Slot = nil) {
 	own: Paint_Slot
 	sl := slot if slot != nil else &own
 	for local in locals {
@@ -601,14 +601,14 @@ Paint_Slot :: struct {
 // (cv.hairline); the paint's fill rule, anti-aliasing and feather do not
 // apply. As with fill_shape, the frame keeps `s`'s address, and `slot`
 // holds the paint's row (Paint_Slot), the same row its fills take.
-hairline_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
+rec_hairline_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
 	if width > 0 {
 		push_shape_instance(c, s, paint, width, local, slot)
 	}
 }
 
 // `hairline_shape` at each of `locals`, sharing one paint row.
-hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, slot: ^Paint_Slot = nil) {
+rec_hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, slot: ^Paint_Slot = nil) {
 	if width > 0 {
 		own: Paint_Slot
 		sl := slot if slot != nil else &own
@@ -628,7 +628,7 @@ hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, local
 // costs its pixels' closed-form coverage (cv.marker) where a shape costs
 // its curves. A fill and a stroke both drawing images take two batches (a
 // draw binds one image).
-draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint), points: []Vec2) {
+rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint), points: []Vec2) {
 	fp, filled := fill.?
 	sp, stroked := stroke.?
 	stroked &&= outline > 0
@@ -647,8 +647,8 @@ draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill
 		return false
 	}
 	if filled && stroked && image(fp) && image(sp) {
-		draw_markers(c, kind, radius, outline, fill, nil, points)
-		draw_markers(c, kind, radius, outline, nil, stroke, points)
+		rec_draw_markers(c, kind, radius, outline, fill, nil, points)
+		rec_draw_markers(c, kind, radius, outline, nil, stroke, points)
 		return
 	}
 	cmd: Command
@@ -695,11 +695,11 @@ draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill
 
 // `draw_markers` in one paint: filled, or with `outline` > 0 outlined that
 // many pixels wide.
-fill_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, paint: Paint, points: []Vec2) {
+rec_fill_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, paint: Paint, points: []Vec2) {
 	if outline > 0 {
-		draw_markers(c, kind, radius, outline, nil, paint, points)
+		rec_draw_markers(c, kind, radius, outline, nil, paint, points)
 	} else {
-		draw_markers(c, kind, radius, 0, paint, nil, points)
+		rec_draw_markers(c, kind, radius, 0, paint, nil, points)
 	}
 }
 
@@ -915,7 +915,7 @@ push_instances :: proc(c: ^Recorder, base: Command, n: int, group: u32 = 0) {
 // Strokes `p` with `paint`: the stroke's outline (stroke.odin) filled by
 // coverage like fill_path, each pixel once however the stroke overlaps
 // itself.
-stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
+rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
 	t := state(c).transform
 	scale := transform_average_scale(t)
 	if scale <= 0 {
@@ -1023,7 +1023,7 @@ canvas_truncate :: proc(c: ^Recorder, m: Canvas_Mark) {
 
 // Renders the recorded frame and clears it. `output` is backend-specific
 // (for SDL_GPU, an `Output` texture; 0 renders offscreen).
-flush :: proc(c: ^Recorder, output: Render_Output = 0) {
+rec_flush :: proc(c: ^Recorder, output: Render_Output = 0) {
 	assert(!c.images.recording, "a recording canvas hands frames over with canvas_take")
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	clip_seal(c)
@@ -1101,7 +1101,7 @@ recorded_frame_destroy :: proc(f: ^Recorded_Frame) {
 
 // Ends the frame on a recording canvas like `flush`, moving it into `out`
 // instead of rendering it. The arrays swap, so both keep their capacity.
-canvas_take :: proc(c: ^Recorder, out: ^Recorded_Frame) {
+rec_canvas_take :: proc(c: ^Recorder, out: ^Recorded_Frame) {
 	assert(c.images.recording)
 	out.width, out.height, out.dpi = c.width, c.height, c.device_px_ratio
 	// A frame's arrays not yet made take the canvas's allocator, so the

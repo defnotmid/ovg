@@ -159,7 +159,7 @@ delete_program :: proc(c: ^Recorder, id: Program_Id) {
 // frame is flushed. `uniforms` is copied; `channels[n]` is the image bound
 // to channel n (zero ids read transparent black) and must not be the
 // target. Transforms, scissor and the current render target do not apply.
-run_program :: proc(c: ^Recorder, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
+rec_run_program :: proc(c: ^Recorder, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
 	p := slot_map_get(&c.programs, id.key)
 	if p == nil {
 		return .General
@@ -222,7 +222,7 @@ Cmd_Run_External :: struct {
 // would submit; render targets and passes resume after it. On a
 // recording canvas `user` must stay valid until the frame is played, and
 // every `player_render` of the frame calls `fn` again.
-run_external :: proc(c: ^Recorder, fn: External_Proc, user: rawptr) {
+rec_run_external :: proc(c: ^Recorder, fn: External_Proc, user: rawptr) {
 	if fn != nil {
 		append(&c.commands, Command{type = Cmd_Run_External{fn, user}})
 	}

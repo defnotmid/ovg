@@ -271,7 +271,7 @@ layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 // `target` (nil = screen). With `root_layer`, the frame itself is drawn into
 // a layer (so blend modes can read it) and `layer_stack_end` copies it to
 // the target.
-layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, width, height: u32, target: Render_Target = nil, root_layer := false) {
+rec_layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, width, height: u32, target: Render_Target = nil, root_layer := false) {
 	ls.width, ls.height = width, height
 	ls.format = .RGBA8
 	ls.frame += 1
@@ -298,7 +298,7 @@ layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, width, height: u32, ta
 }
 
 // Ends a frame begun with `root_layer`: draws the root layer onto the target.
-layer_stack_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_stack_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	if !image_id_valid(ls.root) {
 		return
 	}
@@ -339,11 +339,11 @@ layer_backdrop :: proc(ls: ^Layer_Stack, c: ^Recorder, format: Pixel_Format) -> 
 // goes to it until `layer_pattern_end`, which returns it for an image paint.
 // Tiles sample nearest-neighbour (as resvg's pattern shader), so tile edges
 // stay sharp. Tiles are pooled with the layers, in the layers' format.
-layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32) -> Image_Id {
+rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32) -> Image_Id {
 	return layer_offscreen_begin(ls, c, &ls.tiles, w, h, ls.format, {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient})
 }
 
-layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	layer_offscreen_end(ls, c)
 }
 
@@ -357,12 +357,12 @@ layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 // RGBA16F too, and feTurbulence is unrounded (feComponentTransfer stays an
 // 8-bit lookup, as resvg's). Values past 1, which only a composite that adds makes (`.Lighter`, or
 // blend factors that add), are kept, not clamped.
-layer_image_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
+rec_layer_image_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
 	assert(format == .RGBA8 || format == .RGBA16F, "an offscreen image is RGBA8 or RGBA16F")
 	return layer_offscreen_begin(ls, c, &ls.images, w, h, format, {.Premultiplied, .Transient})
 }
 
-layer_image_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_image_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	layer_offscreen_end(ls, c)
 }
 
@@ -428,7 +428,7 @@ layer_depth :: proc(ls: ^Layer_Stack) -> int {
 }
 
 // Redirects drawing into a new layer until the matching `layer_pop`.
-layer_push :: proc(ls: ^Layer_Stack, c: ^Recorder, params: Layer_Params) {
+rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Recorder, params: Layer_Params) {
 	depth := len(ls.frames)
 	f: Layer_Frame
 	f.mark = canvas_mark(c)
@@ -480,21 +480,21 @@ layer_push :: proc(ls: ^Layer_Stack, c: ^Recorder, params: Layer_Params) {
 
 // Starts drawing the top layer's mask: until `layer_mask_end`, drawing
 // goes to the mask, and the layer shows where the mask is opaque (alpha).
-layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	depth := len(ls.frames) - 1
 	ls.frames[depth].masked = true
 	layer_target_end(ls, c)
 	layer_target_begin(ls, c, ls.stand_ins[depth].mask)
 }
 
-layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	depth := len(ls.frames) - 1
 	layer_target_end(ls, c)
 	layer_target_begin(ls, c, ls.stand_ins[depth].content, keep = true, velocity = ls.frames[depth].velocity)
 }
 
 // Ends the top layer: blurs, clips, masks and composites it.
-layer_pop :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	depth := len(ls.frames) - 1
 	f := pop(&ls.frames)
 	drawn := len(c.commands)
@@ -879,11 +879,11 @@ layer_blend_onto_target :: proc(ls: ^Layer_Stack, c: ^Recorder, src: Image_Id, x
 		faded = layer_acquire(ls, c, w, h)
 		m := COLOR_MATRIX_IDENTITY
 		m.m[18] = opacity
-		filter_image(c, faded, m, src)
+		rec_filter_image(c, faded, m, src)
 		source = faded
 	}
 	blended := layer_acquire(ls, c, w, h, format = format)
-	filter_image(c, blended, Blend{mode, backdrop}, source)
+	rec_filter_image(c, blended, Blend{mode, backdrop}, source)
 	save(c)
 	clip_set(c, 0)
 	set_composite_operation(c, .Copy)
@@ -917,7 +917,7 @@ layer_blit :: proc(ls: ^Layer_Stack, c: ^Recorder, layer: Image_Id, x, y: f32, w
 	path_rect(&ls.scratch, x, y, fw, fh)
 	p := paint_image(layer, x, y, fw, fh, 0, alpha)
 	p.anti_alias = false
-	fill_path(c, &ls.scratch, p)
+	rec_fill_path(c, &ls.scratch, p)
 	restore(c)
 }
 
@@ -959,7 +959,7 @@ layer_blur_cells :: proc(ls: ^Layer_Stack, f: f32) -> (gw, gh, c0, r0, sw, sh: u
 layer_blur_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, sigma: [2]f32, max_exact: f32, edge := Blur_Edge.Transparent) {
 	s := max(sigma.x, sigma.y)
 	if s <= max_exact {
-		filter_image(c, dst, Blur_XY{sigma.x, sigma.y, edge}, src)
+		rec_filter_image(c, dst, Blur_XY{sigma.x, sigma.y, edge}, src)
 		return
 	}
 	win := ls.window
@@ -983,7 +983,7 @@ layer_blur_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, sigm
 		f32(win.h) * f32(gh) / ch,
 	)
 	blurred := layer_acquire(ls, c, sw, sh, format = info.format)
-	filter_image(c, blurred, Blur_XY{sigma.x / f, sigma.y / f, edge}, small)
+	rec_filter_image(c, blurred, Blur_XY{sigma.x / f, sigma.y / f, edge}, small)
 	layer_release(ls, small)
 	layer_draw_image(
 		ls,
@@ -1008,13 +1008,13 @@ layer_bloom_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, thr
 	win := ls.window
 	half_w, half_h := (win.w + 1) / 2, (win.h + 1) / 2
 	bright := layer_acquire(ls, c, half_w, half_h, format = .RGBA16F)
-	filter_image(c, bright, Bloom_Bright{threshold, encoded}, src)
+	rec_filter_image(c, bright, Bloom_Bright{threshold, encoded}, src)
 	s := max(sigma.x, sigma.y)
 	glow: Image_Id
 	uv: [4]f32
 	if s / 2 <= BLUR_MAX_EXACT_SIGMA {
 		glow = layer_acquire(ls, c, half_w, half_h, format = .RGBA16F)
-		filter_image(c, glow, Blur_XY{sigma.x / 2, sigma.y / 2, .Transparent}, bright)
+		rec_filter_image(c, glow, Blur_XY{sigma.x / 2, sigma.y / 2, .Transparent}, bright)
 		uv = {1 / f32(half_w * 2), 1 / f32(half_h * 2), 0, 0}
 	} else {
 		f := s / BLUR_MAX_EXACT_SIGMA
@@ -1024,12 +1024,12 @@ layer_bloom_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, thr
 		small := layer_acquire(ls, c, sw, sh, format = .RGBA16F)
 		layer_draw_image(ls, c, small, sw, sh, bright, f32(win.x) * scale.x - f32(c0), f32(win.y) * scale.y - f32(r0), f32(win.w) * scale.x, f32(win.h) * scale.y)
 		glow = layer_acquire(ls, c, sw, sh, format = .RGBA16F)
-		filter_image(c, glow, Blur_XY{sigma.x / f, sigma.y / f, .Transparent}, small)
+		rec_filter_image(c, glow, Blur_XY{sigma.x / f, sigma.y / f, .Transparent}, small)
 		layer_release(ls, small)
 		uv = {scale.x / f32(sw), scale.y / f32(sh), (f32(win.x) * scale.x - f32(c0)) / f32(sw), (f32(win.y) * scale.y - f32(r0)) / f32(sh)}
 	}
 	layer_release(ls, bright)
-	filter_image(c, dst, Bloom_Add{glow, intensity, uv, encoded}, src)
+	rec_filter_image(c, dst, Bloom_Add{glow, intensity, uv, encoded}, src)
 	layer_release(ls, glow)
 }
 
@@ -1041,7 +1041,7 @@ layer_bloom_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, thr
 // with `root_layer` to draw to the screen) or an offscreen image, with no
 // layer pushed; otherwise nothing is drawn. The fill takes the current
 // scissor, global alpha and blend.
-layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Recorder, p: ^Path, sigma: f32) {
+rec_layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Recorder, p: ^Path, sigma: f32) {
 	top := ls.targets[len(ls.targets) - 1]
 	backdrop, is_image := top.target.(Image_Id)
 	if !is_image || len(ls.frames) > 0 || sigma <= 0 {
@@ -1081,7 +1081,7 @@ layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Recorder, p: ^Path, sigma: f32
 	reset_transform(c)
 	path_reset(&ls.scratch)
 	path_append(&ls.scratch, p, t)
-	fill_path(c, &ls.scratch, paint_image(blurred, x0, y0, f32(w), f32(h), 0, 1))
+	rec_fill_path(c, &ls.scratch, paint_image(blurred, x0, y0, f32(w), f32(h), 0, 1))
 	restore(c)
 	layer_release(ls, blurred)
 }
@@ -1202,7 +1202,7 @@ layer_draw_image :: proc(ls: ^Layer_Stack, c: ^Recorder, dst: Image_Id, dw, dh: 
 	path_rect(&ls.scratch, 0, 0, f32(dw), f32(dh))
 	p := paint_image(src, x, y, w, h, 0)
 	p.anti_alias = false
-	fill_path(c, &ls.scratch, p)
+	rec_fill_path(c, &ls.scratch, p)
 	restore(c)
 	layer_target_end(ls, c)
 }
@@ -1218,7 +1218,7 @@ layer_target_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, layer: Image_Id, keep
 		info, _ := image_info(c, layer)
 		save(c)
 		reset_scissor(c)
-		clear_rect(c, u32(origin.x), u32(origin.y), info.width, info.height, TRANSPARENT)
+		rec_clear_rect(c, u32(origin.x), u32(origin.y), info.width, info.height, TRANSPARENT)
 		restore(c)
 	}
 }
