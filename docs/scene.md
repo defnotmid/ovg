@@ -531,7 +531,7 @@ Callers that build Scenes themselves (odpdf, whose display list is already
 this shape) skip the canvas. The svg and lottie packages can move to the
 Scene directly, which removes their use of `Layer_Stack`'s targets.
 
-### Step 2 in detail (for review)
+### Step 2 in detail (built)
 
 **Two parts inside the canvas.** Today's `Canvas` is the recorder: commands,
 paint rows, shape words, clips, layer machinery. It becomes a private
@@ -591,6 +591,35 @@ onimite's suite, odpdf's corpus through its canvas), with the gate that
 every render is byte-identical to before except where the scissor's
 one-pixel ramp along a rotated axis becomes exact coverage. Step 3 then
 compiles the Scene without the recorder's second copy.
+
+### Step 3: compile the Scene, no replay
+
+Step 2 records each Scene by replaying it through the Recorder's drawing
+calls: paths go back to `Path`, paints back to `Paint`, and every draw makes
+its own paint row (the slots that shared rows on the canvas can't, as each
+draw sets its transform). Profiled on the bench's SVG scene (recording
+doubles, 0.92 to 1.84 ms): a paint row per draw 14%, the round trips' copies
+about 11%, the builder's glyph and transform rows 11%.
+
+Step 3 compiles the Scene straight into the backend's tables (today's
+`Frame`: commands, paint rows, instances, words), with the layer, mask,
+clip and target planning `scene_record` does now, but without calling the
+Recorder's public drawing procs:
+
+- one paint row per Scene paint and state it is drawn under (look opacity,
+  operation, scissor, clip), made when a draw first needs it;
+- instances straight from Scene draws: a kept shape as it is, a path's
+  words built once per path row (a path drawn twice is built once), glyphs
+  as the frame glyph words they are today;
+- the builder keeps a per-font glyph table for the frame (glyph to path
+  row, indexed, not searched) and one transform row per run with each
+  glyph's offset and scale, as glyph runs are, rather than a row per glyph;
+- `Frame` stays the backends' input for now; the Recorder's drawing calls
+  go once nothing calls them.
+
+The gate is v0.1.16, not step 2: renders as step 2's (SVG byte-identical,
+Lottie's rotated precomp edges exact), recording at or under v0.1.16's on
+the bench, odpdf's pages, onimite's suite and a UI frame, memory included.
 
 ## Backends
 
