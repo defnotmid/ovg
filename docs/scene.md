@@ -696,6 +696,32 @@ level differently (an 8-bit ramp no longer holds the opacity). Memory and
 recording time are measured on the bench, odpdf, onimite and a UI frame
 against step 3.
 
+**Built.** Parity 86/86 on RADV and on Metal (M4). Against step 3 the
+svg and Lottie suites and the clip-heavy SVGs render identically; 522 of
+odpdf's 534 hayro pages are identical and 12 image pages differ by one
+level, each nearer v0.1.16 than step 3 was (two now match it): an image
+paint's row is made in drawing coordinates directly, not through each
+draw's transform and back. A group's members are now drawn whole (paint
+under state) and its tint is a row of its own under no state, so
+translucent text is cut by a clip path, which v0.1.16 and step 3 drew
+outside it (test_translucent_text_clipped).
+
+Cost against step 3, median of three alternating runs: onimite v0.1.12's
+renders within noise (svg_demo 3.75 to 3.85 s, lottie_demo 2.28 to 2.06,
+media_demo 0.87 to 0.88, suite on the GPU 6.88 to 6.90; peaks equal);
+odpdf's hayro corpus 4.28 to 4.25 s and Rainier 730 to 711 ms, peaks 158
+to 156 and 419 to 417 MB; a UI frame's totals equal (GPU 2.37 to 2.38
+ms, software 34.15 to 34.06). The bench's recording (tracked): canvas 9.26
+to 9.29 ms, svg scene 1.60 to 1.67, svg text 0.27 to 0.29, lottie 3.01 to
+3.04.
+
+Memory barely moves because a canvas caller's paints are still one per
+draw: the builder makes a Scene paint per call unless the caller shares a
+`Paint_Slot`, and odpdf's adapter doesn't. Rows are shared where Scene
+paints are, so the 25 MB of Rainier's per-draw rows goes when odpdf builds
+Scenes naming one paint per colour or gradient (step 5), and their size
+when the paint row shrinks to the paint's 10 vectors.
+
 ## Backends
 
 **GPU (SDL_GPU).** Compiling a Scene builds:
