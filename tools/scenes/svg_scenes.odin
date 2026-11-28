@@ -51,7 +51,5 @@ scene_svg :: proc(c: ^vg.Canvas, r: ^Resources) {
 		svg.renderer_bind(&r.svg_r, c, &r.svg_doc)
 		r.svg_ready = true
 	}
-	vg.layer_stack_begin(&r.layers, c, W, H)
-	svg.draw(c, &r.layers, &r.svg_r, &r.svg_doc, &r.svg_text, vg.TRANSFORM_IDENTITY, svg_overrides[:])
-	vg.layer_stack_end(&r.layers, c)
+	svg.draw(c, &r.svg_r, &r.svg_doc, &r.svg_text, vg.TRANSFORM_IDENTITY, svg_overrides[:])
 }

@@ -182,8 +182,6 @@ test_scene_clear_keeps_room :: proc(t: ^testing.T) {
 Scene_Target :: struct {
 	backend: Software_Backend,
 	canvas:  Canvas,
-	layers:  Layer_Stack,
-	render:  Scene_Renderer,
 }
 
 @(private = "file")
@@ -191,13 +189,10 @@ target_open :: proc(t: ^Scene_Target, w, h: u32) {
 	software_backend_init(&t.backend)
 	canvas_init(&t.canvas, software_backend(&t.backend))
 	set_size(&t.canvas, w, h)
-	scene_renderer_init(&t.render)
 }
 
 @(private = "file")
 target_close :: proc(t: ^Scene_Target) {
-	scene_renderer_destroy(&t.render, &t.canvas)
-	layer_stack_destroy(&t.layers, &t.canvas)
 	canvas_destroy(&t.canvas)
 	software_backend_destroy(&t.backend)
 }
@@ -205,9 +200,8 @@ target_close :: proc(t: ^Scene_Target) {
 // Records and flushes `s`; the pixels as floats (premultiplied, 0..1).
 @(private = "file")
 target_draw :: proc(t: ^Scene_Target, s: ^Scene) -> Scene_Problem {
-	p := scene_record(&t.render, &t.canvas, &t.layers, s)
+	p := draw_scene(&t.canvas, s)
 	flush(&t.canvas)
-	scene_renderer_release(&t.render, &t.canvas)
 	return p
 }
 
@@ -389,12 +383,13 @@ test_scene_truth_mask_backdrop :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, 4}, {0, 4}}), transform = id, look = look})
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 4}, {W, 4}, {W, H}, {0, H}}), transform = id, look = look})
-	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+	testing.expect(t, image_id_valid(tg.canvas.build.render.mask_images[0]), "the mask was rendered")
+	flush(&tg.canvas)
 	for y in ([2]int{1, 6}) {
 		red, back := target_px(&tg, 1, y)[0], target_px(&tg, 6, y)[0]
 		testing.expectf(t, abs(red - 0.2125) * 255 <= 1 && abs(back - 0.5) * 255 <= 1, "row %d: %v under the group, %v under the backdrop", y, red, back)
 	}
-	testing.expect(t, image_id_valid(tg.render.mask_images[0]), "the mask was rendered")
 }
 
 // A mask's first reader drawing nothing (its layer clipped off the canvas)

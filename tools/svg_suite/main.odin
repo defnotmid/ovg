@@ -121,8 +121,6 @@ main :: proc() {
 	c: vg.Canvas
 	vg.canvas_init(&c, vg.software_backend(&sw))
 	defer vg.canvas_destroy(&c)
-	ls: vg.Layer_Stack
-	defer vg.layer_stack_destroy(&ls, &c)
 	r: svg.Renderer
 	defer svg.renderer_destroy(&r, &c)
 
@@ -135,7 +133,7 @@ main :: proc() {
 		opts.root = root
 	}
 	for f in files {
-		res := run_one(f, &c, &sw, &ls, &r, &fonts, opts)
+		res := run_one(f, &c, &sw, &r, &fonts, opts)
 		rel := f
 		if root != "" {
 			rel, _ = filepath.rel(root, f)
@@ -216,7 +214,7 @@ collect :: proc(path: string, files: ^[dynamic]string) {
 	}
 }
 
-run_one :: proc(svg_path: string, c: ^vg.Canvas, sw: ^vg.Software_Backend, ls: ^vg.Layer_Stack, r: ^svg.Renderer, fonts: ^vg.Font_Collection, opts: Options) -> (res: Result) {
+run_one :: proc(svg_path: string, c: ^vg.Canvas, sw: ^vg.Software_Backend, r: ^svg.Renderer, fonts: ^vg.Font_Collection, opts: Options) -> (res: Result) {
 	png_path := strings.concatenate({svg_path[:len(svg_path) - 4], ".png"}, context.temp_allocator)
 	png, perr := os.read_entire_file(png_path, context.temp_allocator)
 	if perr != nil {
@@ -247,9 +245,7 @@ run_one :: proc(svg_path: string, c: ^vg.Canvas, sw: ^vg.Software_Backend, ls: ^
 	vg.reset(c)
 	vg.clear_rect(c, 0, 0, w, h, vg.TRANSPARENT)
 	if perr2 == .None && doc.width > 0 && doc.height > 0 {
-		vg.layer_stack_begin(ls, c, w, h, nil, doc.uses_blend)
-		svg.draw(c, ls, r, &doc, &text, vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height))
-		vg.layer_stack_end(ls, c)
+		svg.draw(c, r, &doc, &text, vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height))
 	}
 	vg.flush(c)
 	svg.renderer_unbind(r, c)
@@ -320,8 +316,6 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	rc: vg.Canvas
 	vg.canvas_init_recording(&rc)
 	defer vg.canvas_destroy(&rc)
-	rls: vg.Layer_Stack
-	defer vg.layer_stack_destroy(&rls, &rc)
 	rr: svg.Renderer
 	defer svg.renderer_destroy(&rr, &rc)
 	svg.renderer_bind(&rr, &rc, &doc)
@@ -334,9 +328,7 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	for _ in 0 ..< n {
 		t0 := time.tick_now()
 		vg.set_size(&rc, w, h)
-		vg.layer_stack_begin(&rls, &rc, w, h, nil, doc.uses_blend)
-		svg.draw(&rc, &rls, &rr, &doc, &text, xf)
-		vg.layer_stack_end(&rls, &rc)
+		svg.draw(&rc, &rr, &doc, &text, xf)
 		vg.canvas_take(&rc, &frame)
 		record_best = min(record_best, time.duration_milliseconds(time.tick_since(t0)))
 	}
@@ -347,8 +339,6 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	c: vg.Canvas
 	vg.canvas_init(&c, vg.software_backend(&sw))
 	defer vg.canvas_destroy(&c)
-	ls: vg.Layer_Stack
-	defer vg.layer_stack_destroy(&ls, &c)
 	r: svg.Renderer
 	defer svg.renderer_destroy(&r, &c)
 	svg.renderer_bind(&r, &c, &doc)
@@ -357,9 +347,7 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 		t0 := time.tick_now()
 		vg.set_size(&c, w, h)
 		vg.clear_rect(&c, 0, 0, w, h, vg.WHITE)
-		vg.layer_stack_begin(&ls, &c, w, h, nil, doc.uses_blend)
-		svg.draw(&c, &ls, &r, &doc, &text, xf)
-		vg.layer_stack_end(&ls, &c)
+		svg.draw(&c, &r, &doc, &text, xf)
 		vg.flush(&c)
 		sw_best = min(sw_best, time.duration_milliseconds(time.tick_since(t0)))
 	}

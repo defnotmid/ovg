@@ -57,9 +57,7 @@ scene_lottie :: proc(c: ^vg.Canvas, r: ^Resources) {
 		lottie.renderer_bind(&r.lottie_r, c, &r.lottie_doc)
 		r.lottie_ready = true
 	}
-	vg.layer_stack_begin(&r.layers, c, W, H, nil, r.lottie_doc.uses_blend)
-	lottie.draw(c, &r.layers, &r.lottie_r, &r.lottie_doc, 17.5)
-	vg.layer_stack_end(&r.layers, c)
+	lottie.draw(c, &r.lottie_r, &r.lottie_doc, 17.5)
 }
 
 // Lottie text layers and effects: point text with a stroke, box text,
@@ -98,7 +96,5 @@ scene_lottie_text_fx :: proc(c: ^vg.Canvas, r: ^Resources) {
 		r.lottie_fx_ready = true
 	}
 	r.lottie_fx.fonts = &r.emoji_fonts
-	vg.layer_stack_begin(&r.layers, c, W, H, nil, r.lottie_fx_doc.uses_blend)
-	lottie.draw(c, &r.layers, &r.lottie_fx, &r.lottie_fx_doc, 10)
-	vg.layer_stack_end(&r.layers, c)
+	lottie.draw(c, &r.lottie_fx, &r.lottie_fx_doc, 10)
 }

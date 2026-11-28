@@ -8,7 +8,6 @@ import "core:testing"
 
 @(private = "file")
 Player_Scene :: struct {
-	layers: Layer_Stack,
 	path:   Path,
 	image:  Image_Id,
 	pixels: [16 * 16 * 4]u8,
@@ -25,7 +24,6 @@ player_scene_draw :: proc(s: ^Player_Scene, c: ^Canvas, frame: int) {
 		}
 		s.image, _ = create_image_shared(c, image_source_rgba(s.pixels[:], 16, 16), 1, stable = true, flags = {.Premultiplied})
 	}
-	layer_stack_begin(&s.layers, c, 64, 48)
 	// A gradient whose stops change every other frame (new ramps, old
 	// ones released).
 	stops := [3]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgba(0, 255, 0, 128)}, {1, rgb(0, u8(frame / 2 * 60), 255)}}
@@ -33,12 +31,11 @@ player_scene_draw :: proc(s: ^Player_Scene, c: ^Canvas, frame: int) {
 	path_rect(&s.path, 4, 4, 40, 30)
 	fill_path(c, &s.path, paint_linear_gradient_stops(4, 4, 44, 34, stops[:]))
 	// A blurred layer with the image in it.
-	layer_push(&s.layers, c, {blur = 2, opacity = 0.8})
+	layer_push(c, {blur = 2, opacity = 0.8})
 	path_reset(&s.path)
 	path_rect(&s.path, f32(20 + frame), 10, 24, 24)
 	fill_path(c, &s.path, paint_image(s.image, f32(20 + frame), 10, 24, 24, 0))
-	layer_pop(&s.layers, c)
-	layer_stack_end(&s.layers, c)
+	layer_pop(c)
 }
 
 @(test)
@@ -80,13 +77,11 @@ test_recording_matches_canvas :: proc(t: ^testing.T) {
 		testing.expectf(t, same, "frame %d differs", frame)
 	}
 
-	layer_stack_destroy(&rs.layers, &rc)
 	path_destroy(&rs.path)
 	canvas_destroy(&rc)
 	recorded_frame_destroy(&rec)
 	player_destroy(&p)
 	shared_images_destroy(&shared)
-	layer_stack_destroy(&ds.layers, &dc)
 	path_destroy(&ds.path)
 	canvas_destroy(&dc)
 }

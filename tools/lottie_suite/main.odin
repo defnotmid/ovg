@@ -44,7 +44,6 @@ load_file :: proc(user: rawptr, path: string, allocator: mem.Allocator) -> (data
 Renderer :: struct {
 	sw: vg.Software_Backend,
 	c:  vg.Canvas,
-	ls: vg.Layer_Stack,
 	r:  lottie.Renderer,
 }
 
@@ -55,7 +54,6 @@ renderer_init :: proc(rd: ^Renderer) {
 
 renderer_destroy :: proc(rd: ^Renderer) {
 	lottie.renderer_destroy(&rd.r, &rd.c)
-	vg.layer_stack_destroy(&rd.ls, &rd.c)
 	vg.canvas_destroy(&rd.c)
 	vg.software_backend_destroy(&rd.sw)
 }
@@ -66,9 +64,7 @@ draw :: proc(rd: ^Renderer, doc: ^lottie.Document, frame: f32) {
 	c := &rd.c
 	vg.set_size(c, w, h)
 	vg.clear_rect(c, 0, 0, w, h, vg.WHITE)
-	vg.layer_stack_begin(&rd.ls, c, w, h, nil, doc.uses_blend)
-	lottie.draw(c, &rd.ls, &rd.r, doc, frame)
-	vg.layer_stack_end(&rd.ls, c)
+	lottie.draw(c, &rd.r, doc, frame)
 }
 
 render :: proc(rd: ^Renderer, doc: ^lottie.Document, frame: f32) -> []u8 {
@@ -278,8 +274,6 @@ run_bench :: proc(rd: ^Renderer, path: string, n: int) {
 	rec: vg.Canvas
 	vg.canvas_init_recording(&rec)
 	defer vg.canvas_destroy(&rec)
-	rls: vg.Layer_Stack
-	defer vg.layer_stack_destroy(&rls, &rec)
 	rr: lottie.Renderer
 	defer lottie.renderer_destroy(&rr, &rec)
 	lottie.renderer_bind(&rr, &rec, &doc)
@@ -290,9 +284,7 @@ run_bench :: proc(rd: ^Renderer, path: string, n: int) {
 	t1 := time.tick_now()
 	for i in 0 ..< n {
 		vg.set_size(&rec, w, h)
-		vg.layer_stack_begin(&rls, &rec, w, h, nil, doc.uses_blend)
-		lottie.draw(&rec, &rls, &rr, &doc, frame_at(&doc, i, n, span))
-		vg.layer_stack_end(&rls, &rec)
+		lottie.draw(&rec, &rr, &doc, frame_at(&doc, i, n, span))
 		recorded: vg.Recorded_Frame
 		vg.canvas_take(&rec, &recorded)
 		vg.recorded_frame_destroy(&recorded)

@@ -7,7 +7,6 @@ import "core:testing"
 Mo :: struct {
 	backend: Software_Backend,
 	canvas:  Canvas,
-	layers:  Layer_Stack,
 	path:    Path,
 }
 
@@ -22,7 +21,6 @@ mo_open :: proc(s: ^Mo, w, h: u32) {
 @(private = "file")
 mo_close :: proc(s: ^Mo) {
 	path_destroy(&s.path)
-	layer_stack_destroy(&s.layers, &s.canvas)
 	canvas_destroy(&s.canvas)
 	software_backend_destroy(&s.backend)
 }
@@ -152,19 +150,17 @@ test_motion_faded_group_slides :: proc(t: ^testing.T) {
 		mo_open(&s, 128, 48)
 		defer mo_close(&s)
 		c := &s.canvas
-		layer_stack_begin(&s.layers, c, 128, 48)
 		set_motion(c, TRANSFORM_IDENTITY)
 		mo_rect(&s, 0, 0, 128, 48, BLACK)
 		save(c)
 		if clipped {
 			clip_path(c, &clip)
 		}
-		layer_push(&s.layers, c, {opacity = 0.5})
+		layer_push(c, {opacity = 0.5})
 		set_motion(c, transform_translation(-4, 0))
 		fill_glyph_outlines(c, &font, glyphs, scale, paint_color(WHITE), &s.path)
-		layer_pop(&s.layers, c)
+		layer_pop(c)
 		restore(c)
-		layer_stack_end(&s.layers, c)
 		flush(c)
 		// White text at half opacity over black: red is the group's
 		// coverage, which the motion (4, 0) composites at.
@@ -203,19 +199,17 @@ test_motion_layer_coverage :: proc(t: ^testing.T) {
 	clip: Path
 	defer path_destroy(&clip)
 	path_rect(&clip, 0, 0, 24, 48)
-	layer_stack_begin(&s.layers, c, 96, 48)
 	save(c)
 	clip_path(c, &clip)
-	layer_push(&s.layers, c, {})
+	layer_push(c, {})
 	set_motion(c, transform_translation(-6, 0))
 	mo_rect(&s, 8, 8, 32, 32, WHITE)
-	layer_pop(&s.layers, c)
+	layer_pop(c)
 	restore(c)
-	layer_push(&s.layers, c, {blur = 3})
+	layer_push(c, {blur = 3})
 	set_motion(c, transform_translation(0, -6))
 	mo_rect(&s, 56, 12, 24, 24, WHITE)
-	layer_pop(&s.layers, c)
-	layer_stack_end(&s.layers, c)
+	layer_pop(c)
 	flush(c)
 	v, _ := mo_at(&s, 16, 24)
 	testing.expectf(t, abs(v.x - 6) < 0.05 && v.y == 0, "inside the clip: %v", v)
@@ -235,14 +229,12 @@ test_motion_layer_coverage :: proc(t: ^testing.T) {
 test_motion_recorded :: proc(t: ^testing.T) {
 	draw :: proc(s: ^Mo) {
 		c := &s.canvas
-		layer_stack_begin(&s.layers, c, 64, 48)
 		set_motion(c, TRANSFORM_IDENTITY)
 		mo_rect(s, 0, 0, 64, 48, BLACK)
-		layer_push(&s.layers, c, {opacity = 0.5, blur = 1})
+		layer_push(c, {opacity = 0.5, blur = 1})
 		set_motion(c, transform_translation(-3, 2))
 		mo_rect(s, 10, 10, 30, 20, WHITE)
-		layer_pop(&s.layers, c)
-		layer_stack_end(&s.layers, c)
+		layer_pop(c)
 	}
 	direct: Mo
 	mo_open(&direct, 64, 48)
@@ -259,7 +251,6 @@ test_motion_recorded :: proc(t: ^testing.T) {
 	defer recorded_frame_destroy(&rec)
 	canvas_take(&recording.canvas, &rec)
 	defer path_destroy(&recording.path)
-	defer layer_stack_destroy(&recording.layers, &recording.canvas)
 	defer canvas_destroy(&recording.canvas)
 	played: Software_Backend
 	software_backend_init(&played)

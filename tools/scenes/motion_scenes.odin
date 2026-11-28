@@ -21,9 +21,7 @@ turning :: proc(x, y, a: f32) -> vg.Transform2D {
 }
 
 scene_motion :: proc(c: ^vg.Canvas, r: ^Resources) {
-	ls := &r.layers
 	p := &r.path
-	vg.layer_stack_begin(ls, c, W, H, nil, true)
 	vg.set_motion(c, vg.TRANSFORM_IDENTITY)
 	vg.path_reset(p)
 	vg.path_rect(p, 0, 0, W, H)
@@ -54,47 +52,47 @@ scene_motion :: proc(c: ^vg.Canvas, r: ^Resources) {
 
 	// Text sliding in a fading group (drawn as one group of shapes), and
 	// growing in a clipped layer (drawn through images).
-	vg.layer_push(ls, c, {opacity = 0.6})
+	vg.layer_push(c, {opacity = 0.6})
 	vg.set_motion(c, vg.transform_translation(-10, 0))
 	f, g, em := lay(r, "Sliding", 150, 34, 26)
 	vg.fill_glyph_outlines(c, f, g, em, vg.paint_color(vg.rgb(255, 255, 255)), &r.scratch)
-	vg.layer_pop(ls, c)
+	vg.layer_pop(c)
 	vg.path_reset(&r.scratch)
 	vg.path_rect(&r.scratch, 150, 44, 90, 22)
 	vg.save(c)
 	vg.clip_path(c, &r.scratch)
-	vg.layer_push(ls, c, {opacity = 0.9})
+	vg.layer_push(c, {opacity = 0.9})
 	vg.set_motion(c, vg.transform_multiply(vg.transform_multiply(vg.transform_translation(-195, -60), vg.transform_scaling(0.8, 0.8)), vg.transform_translation(195, 60)))
 	f, g, em = lay(r, "Growing", 150, 64, 24)
 	vg.fill_glyph_outlines(c, f, g, em, vg.paint_color(vg.rgb(40, 220, 160)), &r.scratch)
-	vg.layer_pop(ls, c)
+	vg.layer_pop(c)
 	vg.restore(c)
 
 	// A blurred circle rising, a masked bar sliding left, a blended disc
 	// turning.
-	vg.layer_push(ls, c, {blur = 3})
+	vg.layer_push(c, {blur = 3})
 	vg.set_motion(c, vg.transform_translation(0, 9))
 	vg.path_reset(p)
 	vg.path_circle(p, 40, 100, 18)
 	fill(c, r, vg.rgb(90, 240, 200))
-	vg.layer_pop(ls, c)
-	vg.layer_push(ls, c, {})
+	vg.layer_pop(c)
+	vg.layer_push(c, {})
 	vg.set_motion(c, vg.transform_translation(12, 0))
 	vg.path_reset(p)
 	vg.path_rect(p, 80, 86, 80, 26)
 	fill(c, r, vg.rgb(120, 60, 255))
-	vg.layer_mask_begin(ls, c)
+	vg.layer_mask_begin(c)
 	vg.path_reset(p)
 	vg.path_circle(p, 120, 99, 22)
 	fill(c, r, vg.rgb(255, 255, 255))
-	vg.layer_mask_end(ls, c)
-	vg.layer_pop(ls, c)
-	vg.layer_push(ls, c, {blend = .Screen, opacity = 0.8})
+	vg.layer_mask_end(c)
+	vg.layer_pop(c)
+	vg.layer_push(c, {blend = .Screen, opacity = 0.8})
 	vg.set_motion(c, turning(205, 100, 0.2))
 	vg.path_reset(p)
 	vg.path_ellipse(p, 205, 100, 30, 18)
 	fill(c, r, vg.rgb(255, 120, 40))
-	vg.layer_pop(ls, c)
+	vg.layer_pop(c)
 
 	// Markers drifting, a hairline turning, translucent text sliding up.
 	vg.set_motion(c, vg.transform_translation(-4, 5))
@@ -115,5 +113,4 @@ scene_motion :: proc(c: ^vg.Canvas, r: ^Resources) {
 	vg.set_motion(c, vg.transform_translation(0, 6))
 	f, g, em = lay(r, "up", 205, 180, 30)
 	vg.fill_glyph_outlines(c, f, g, em, vg.paint_color(vg.rgba(255, 255, 255, 160)), &r.scratch)
-	vg.layer_stack_end(ls, c)
 }

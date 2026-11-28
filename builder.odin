@@ -951,11 +951,20 @@ stroke_glyph_outlines :: proc(c: ^Canvas, f: ^Font, glyphs: []Positioned_Glyph, 
 
 // ---- layers --------------------------------------------------------------------------
 
-layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, width, height: u32, target: Render_Target = nil, root_layer := false) {}
+// The size in pixels of what the canvas draws into now: the image the
+// innermost layer_image_begin, layer_pattern_begin or set_render_target
+// opened, else the canvas.
+target_size :: proc(c: ^Canvas) -> (w, h: u32) {
+	b := &c.build
+	#reverse for o in b.opens {
+		if o.kind == .Bracket || o.kind == .Render_Target {
+			return o.size.x, o.size.y
+		}
+	}
+	return c.width, c.height
+}
 
-layer_stack_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {}
-
-layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params) {
+layer_push :: proc(c: ^Canvas, params: Layer_Params) {
 	b := &c.build
 	// The composite is cut to the scissor's whole pixels, as the canvas's
 	// layers are; the drawing inside, to the scissor itself.
@@ -981,7 +990,7 @@ layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params) {
 	b_context_push(c, b.cur)
 }
 
-layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Canvas) {
+layer_mask_begin :: proc(c: ^Canvas) {
 	b := &c.build
 	n := len(b.opens)
 	if n == 0 || b.opens[n - 1].kind != .Layer {
@@ -1008,7 +1017,7 @@ layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	b_context_push(c, seg)
 }
 
-layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
+layer_mask_end :: proc(c: ^Canvas) {
 	b := &c.build
 	n := len(b.opens)
 	if n == 0 || b.opens[n - 1].kind != .Mask {
@@ -1020,9 +1029,9 @@ layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	b.cur = o.back
 }
 
-layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
+layer_pop :: proc(c: ^Canvas) {
 	b := &c.build
-	layer_mask_end(ls, c)
+	layer_mask_end(c)
 	n := len(b.opens)
 	if n == 0 || b.opens[n - 1].kind != .Layer {
 		return
@@ -1055,29 +1064,29 @@ b_format :: proc(c: ^Canvas) -> Pixel_Format {
 	return .RGBA8
 }
 
-layer_image_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
+layer_image_begin :: proc(c: ^Canvas, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
 	assert(format == .RGBA8 || format == .RGBA16F, "an offscreen image is RGBA8 or RGBA16F")
 	id, row := b_frame_image(c, w, h, format, {.Premultiplied, .Transient})
 	b_bracket_begin(c, row, .Bracket, format, {w, h})
 	return id
 }
 
-layer_image_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
+layer_image_end :: proc(c: ^Canvas) {
 	b_bracket_end(c, .Bracket)
 }
 
-layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32) -> Image_Id {
+layer_pattern_begin :: proc(c: ^Canvas, w, h: u32) -> Image_Id {
 	format := b_format(c)
 	id, row := b_frame_image(c, w, h, format, {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient})
 	b_bracket_begin(c, row, .Bracket, format, {w, h})
 	return id
 }
 
-layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
+layer_pattern_end :: proc(c: ^Canvas) {
 	b_bracket_end(c, .Bracket)
 }
 
-layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Canvas, p: ^Path, sigma: f32) {
+layer_backdrop_blur :: proc(c: ^Canvas, p: ^Path, sigma: f32) {
 	if path_is_empty(p) {
 		return
 	}
@@ -1113,9 +1122,9 @@ b_assemble :: proc(c: ^Canvas) {
 		o := b.opens[len(b.opens) - 1]
 		switch o.kind {
 		case .Layer:
-			layer_pop(nil, c)
+			layer_pop(c)
 		case .Mask:
-			layer_mask_end(nil, c)
+			layer_mask_end(c)
 		case .Bracket, .Render_Target:
 			b_bracket_end(c, o.kind)
 		}

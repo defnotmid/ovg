@@ -156,6 +156,7 @@ Lattice_Image :: struct {
 	last_used: u32,
 }
 
+@(private)
 Layer_Stack :: struct {
 	pool:      [dynamic]Pooled_Layer,
 	frames:    [dynamic]Layer_Frame,
@@ -227,6 +228,7 @@ LAYER_MAX_EXACT_SIGMA :: 6
 @(private)
 LAYER_GROUP_MAX_WORDS :: 1 << 19
 
+@(private)
 layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	for l in ls.pool {
 		delete_image(c, l.id)

@@ -830,14 +830,7 @@ step named, with no compatibility layer; downstream adapts on upgrade.
 Keep this list current: an entry is added when a shim is made and struck
 when it goes.
 
-**Shims (go before the next tag):**
-
-- `layer_stack_begin` and `layer_stack_end`, empty since step 2, and the
-  `ls: ^Layer_Stack` parameter every canvas layer call takes and ignores
-  (`layer_push`, `layer_pop`, `layer_mask_begin`/`_end`,
-  `layer_image_begin`/`_end`, `layer_pattern_begin`/`_end`,
-  `layer_backdrop_blur`): the canvas's builder owns its layers. Callers
-  drop the stack.
+**Shims (go before the next tag):** none open.
 
 **Intermediate forms (go when the backends read the Scene, "Backends"):**
 
@@ -873,7 +866,10 @@ when it goes.
 **Gone:** `Layer_Params.clip_path` and `clip_rule` (v0.1.16),
 `set_composite_blend_func`/`_separate`, box gradients, `rec_*` slots
 (`Paint_Slot` on the Recorder), `scene_record` and `Scene_Renderer` as
-public API (`draw_scene` is the one way).
+public API (`draw_scene` is the one way); `layer_stack_begin` and
+`layer_stack_end` and the ignored `ls: ^Layer_Stack` of the canvas's layer
+calls and of svg and Lottie's `draw` (`Layer_Stack` is the canvas's own;
+`target_size` gives the size of what the canvas draws into).
 
 ## Staging
 

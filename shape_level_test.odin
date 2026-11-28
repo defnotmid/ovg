@@ -281,18 +281,14 @@ test_shape_levels_layer :: proc(t: ^testing.T) {
 	c: Canvas
 	canvas_init(&c, software_backend(&sw))
 	defer canvas_destroy(&c)
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, &c)
 	large := 1.05 * SHAPE_LEVEL_PIXELS / (s.levels[0].err * s.extent)
 	for scale in ([2]f32{large, 2}) {
 		set_size(&c, 64, 64)
-		layer_stack_begin(&ls, &c, 64, 64)
-		layer_push(&ls, &c, {opacity = 0.5})
+		layer_push(&c, {opacity = 0.5})
 		for _ in 0 ..< copies {
 			fill_shape(&c, &s, paint_color(BLACK), {scale, 0, 0, scale, 32, 32})
 		}
-		layer_pop(&ls, &c)
-		layer_stack_end(&ls, &c)
+		layer_pop(&c)
 		canvas_prepare(&c)
 		words := 0
 		for inst in c.shapes {

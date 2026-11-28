@@ -536,21 +536,17 @@ test_sw_mask_luminance :: proc(t: ^testing.T) {
 	sw_open(&s, 16, 16)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 16, 16)
 	for want, weights in ([Mask_Luminance]u8{.Rec709 = 182, .Pdf = 150}) {
 		clear_rect(c, 0, 0, 16, 16, TRANSPARENT)
-		layer_stack_begin(&ls, c, 16, 16)
-		layer_push(&ls, c, {mask_luminance = weights})
-		layer_mask_begin(&ls, c)
+		layer_push(c, {mask_luminance = weights})
+		layer_mask_begin(c)
 		fill_path(c, &p, paint_color(rgb(0, 255, 0)))
-		layer_mask_end(&ls, c)
+		layer_mask_end(c)
 		fill_path(c, &p, paint_color(WHITE))
-		layer_pop(&ls, c)
-		layer_stack_end(&ls, c)
+		layer_pop(c)
 		flush(c)
 		a := px(&s, 8, 8).a
 		testing.expectf(t, abs(int(a) - int(want)) <= 1, "%v: alpha %d want %d", weights, a, want)
@@ -566,8 +562,6 @@ test_sw_mask_luminance_translucent :: proc(t: ^testing.T) {
 	sw_open(&s, 16, 16)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 16, 16)
@@ -576,14 +570,12 @@ test_sw_mask_luminance_translucent :: proc(t: ^testing.T) {
 	for weights in Mask_Luminance {
 		for m in masks {
 			clear_rect(c, 0, 0, 16, 16, TRANSPARENT)
-			layer_stack_begin(&ls, c, 16, 16)
-			layer_push(&ls, c, {mask_luminance = weights})
-			layer_mask_begin(&ls, c)
+			layer_push(c, {mask_luminance = weights})
+			layer_mask_begin(c)
 			fill_path(c, &p, paint_color(rgba(m.r, m.g, m.b, m.a)))
-			layer_mask_end(&ls, c)
+			layer_mask_end(c)
 			fill_path(c, &p, paint_color(WHITE))
-			layer_pop(&ls, c)
-			layer_stack_end(&ls, c)
+			layer_pop(c)
 			flush(c)
 			w := weights_of[weights]
 			lum := (w[0] * f64(m.r) + w[1] * f64(m.g) + w[2] * f64(m.b)) / 255
@@ -606,29 +598,25 @@ test_sw_blend_layer_window :: proc(t: ^testing.T) {
 	sw_open(&s, W, H)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	back := [2][3]u8{{200, 100, 50}, {40, 160, 220}}
 	src := [3]u8{128, 255, 64}
 	opacity :: 0.5
 	for nested in ([2]bool{false, true}) {
-		layer_stack_begin(&ls, c, W, H, nil, true)
 		if nested {
-			layer_push(&ls, c, {})
+			layer_push(c, {})
 		}
 		clear_rect(c, 0, 0, W / 2, H, rgb(back[0].r, back[0].g, back[0].b))
 		clear_rect(c, W / 2, 0, W / 2, H, rgb(back[1].r, back[1].g, back[1].b))
-		layer_push(&ls, c, {blend = .Multiply, opacity = opacity})
+		layer_push(c, {blend = .Multiply, opacity = opacity})
 		path_reset(&p)
 		path_rect(&p, 20, 12, 24, 16)
 		fill_path(c, &p, paint_color(rgb(src.r, src.g, src.b)))
-		layer_pop(&ls, c)
+		layer_pop(c)
 		if nested {
-			layer_pop(&ls, c)
+			layer_pop(c)
 		}
-		layer_stack_end(&ls, c)
 		flush(c)
 		for y in 0 ..< H {
 			for x in 0 ..< W {
@@ -978,36 +966,30 @@ test_sw_layer_global_alpha :: proc(t: ^testing.T) {
 	sw_open(&s, 32, 32)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 16, 32)
 
 	// Masked: alpha set after the mask is drawn, as lottie.draw does.
 	clear_rect(c, 0, 0, 32, 32, TRANSPARENT)
-	layer_stack_begin(&ls, c, 32, 32)
-	layer_push(&ls, c, {})
-	layer_mask_begin(&ls, c)
+	layer_push(c, {})
+	layer_mask_begin(c)
 	fill_path(c, &p, paint_color(WHITE))
-	layer_mask_end(&ls, c)
+	layer_mask_end(c)
 	set_global_alpha(c, 0.5)
 	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
-	layer_pop(&ls, c)
+	layer_pop(c)
 	set_global_alpha(c, 1)
-	layer_stack_end(&ls, c)
 	flush(c)
 	near(t, px(&s, 8, 8), {127, 0, 0, 127})
 
 	// Blended: the rest of the backdrop is untouched.
-	layer_stack_begin(&ls, c, 32, 32, nil, true)
 	clear_rect(c, 0, 0, 32, 32, rgb(0, 0, 255))
-	layer_push(&ls, c, {blend = .Multiply})
+	layer_push(c, {blend = .Multiply})
 	set_global_alpha(c, 0.5)
 	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
-	layer_pop(&ls, c)
+	layer_pop(c)
 	set_global_alpha(c, 1)
-	layer_stack_end(&ls, c)
 	flush(c)
 	near(t, px(&s, 8, 8), {0, 0, 128, 255})
 	near(t, px(&s, 24, 8), {0, 0, 255, 255})
@@ -1024,8 +1006,6 @@ test_layer_backdrop_blur :: proc(t: ^testing.T) {
 	sw_open(&s, 64, 40)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	stripes :: proc(c: ^Canvas, p: ^Path) {
@@ -1036,19 +1016,17 @@ test_layer_backdrop_blur :: proc(t: ^testing.T) {
 		}
 		fill_path(c, p, paint_color(BLACK))
 	}
-	frame :: proc(c: ^Canvas, ls: ^Layer_Stack, p: ^Path, root: bool) {
-		layer_stack_begin(ls, c, 64, 40, nil, root)
+	frame :: proc(c: ^Canvas, p: ^Path, root: bool) {
 		stripes(c, p)
 		path_reset(p)
 		path_rounded_rect(p, 16, 8, 32, 24, 6)
-		layer_backdrop_blur(ls, c, p, 2)
+		layer_backdrop_blur(c, p, 2)
 		path_reset(p)
 		path_rect(p, 0, 30, 10, 10)
-		layer_backdrop_blur(ls, c, p, 2)
-		layer_stack_end(ls, c)
+		layer_backdrop_blur(c, p, 2)
 		flush(c)
 	}
-	frame(c, &ls, &p, true)
+	frame(c, &p, true)
 	mid := px(&s, 32, 20)
 	testing.expect(t, mid.r > 100 && mid.r < 156 && mid.a == 255)
 	testing.expect_value(t, px(&s, 8, 20), [4]u8{0, 0, 0, 255})
@@ -1059,7 +1037,7 @@ test_layer_backdrop_blur :: proc(t: ^testing.T) {
 
 	// Without root_layer too: the frame's Scene draws in a root layer
 	// wherever a backdrop is read.
-	frame(c, &ls, &p, false)
+	frame(c, &p, false)
 	testing.expect_value(t, px(&s, 32, 20), mid)
 }
 
@@ -1072,20 +1050,16 @@ test_layer_opacity_group :: proc(t: ^testing.T) {
 	sw_open(&s, 32, 32)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	clear_rect(c, 0, 0, 32, 32, WHITE)
-	layer_stack_begin(&ls, c, 32, 32)
-	layer_push(&ls, c, {opacity = 0.5})
+	layer_push(c, {opacity = 0.5})
 	path_rect(&p, 0, 0, 20, 32)
 	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
 	path_reset(&p)
 	path_rect(&p, 12, 0, 20, 32)
 	fill_path(c, &p, paint_color(rgb(0, 0, 255)))
-	layer_pop(&ls, c)
-	layer_stack_end(&ls, c)
+	layer_pop(c)
 	canvas_prepare(c)
 	d, ok := c.commands[len(c.commands) - 1].type.(Cmd_Draw_Shapes)
 	testing.expect(t, ok && d.group != 0 && d.instances.count == 2)
@@ -1128,18 +1102,16 @@ test_layer_opacity_group :: proc(t: ^testing.T) {
 	words := len(instance_words({shape = &red, transform = shape_local(&red)}, nil))
 	copies := LAYER_GROUP_MAX_WORDS / words + 1
 	testing.expectf(t, copies <= 64, "%d copies of %d words", copies, words)
-	draw :: proc(c: ^Canvas, ls: ^Layer_Stack, red: ^Shape, copies: int) {
+	draw :: proc(c: ^Canvas, red: ^Shape, copies: int) {
 		clear_rect(c, 0, 0, 32, 32, WHITE)
-		layer_stack_begin(ls, c, 32, 32)
-		layer_push(ls, c, {opacity = 0.5})
+		layer_push(c, {opacity = 0.5})
 		for _ in 0 ..< copies {
 			fill_shape(c, red, paint_color(rgb(255, 0, 0)))
 		}
-		layer_pop(ls, c)
-		layer_stack_end(ls, c)
+		layer_pop(c)
 	}
 	for n in ([2]int{copies - 1, copies}) {
-		draw(c, &ls, &red, n)
+		draw(c, &red, n)
 		canvas_prepare(c)
 		grouped := false
 		for cmd in c.commands {
@@ -1168,8 +1140,6 @@ test_layer_scissor :: proc(t: ^testing.T) {
 	sw_open(&s, 100, 100)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p, all: Path
 	defer path_destroy(&p)
 	defer path_destroy(&all)
@@ -1190,14 +1160,12 @@ test_layer_scissor :: proc(t: ^testing.T) {
 	}
 	for k in cases {
 		clear_rect(c, 0, 0, 100, 100, TRANSPARENT)
-		layer_stack_begin(&ls, c, 100, 100)
 		save(c)
 		intersect_scissor(c, 0, 0, 50, 100)
-		layer_push(&ls, c, k.params)
+		layer_push(c, k.params)
 		fill_path(c, &p, paint_color(WHITE))
-		layer_pop(&ls, c)
+		layer_pop(c)
 		restore(c)
-		layer_stack_end(&ls, c)
 		flush(c)
 		got := px(&s, 25, 50)
 		for i in 0 ..< 4 {
@@ -1212,19 +1180,17 @@ test_layer_scissor :: proc(t: ^testing.T) {
 	edge: [2][4]u8
 	for layered, i in ([2]bool{true, false}) {
 		clear_rect(c, 0, 0, 100, 100, TRANSPARENT)
-		layer_stack_begin(&ls, c, 100, 100)
 		save(c)
 		intersect_scissor(c, 0, 0, 50.5, 100)
 		if layered {
 			clip_path(c, &all)
-			layer_push(&ls, c, {})
+			layer_push(c, {})
 		}
 		fill_path(c, &p, paint_color(WHITE))
 		if layered {
-			layer_pop(&ls, c)
+			layer_pop(c)
 		}
 		restore(c)
-		layer_stack_end(&ls, c)
 		flush(c)
 		edge[i] = px(&s, 50, 50)
 	}
@@ -1243,8 +1209,6 @@ test_layer_image_rgba16f :: proc(t: ^testing.T) {
 	sw_open(&s, 16, 16)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p, q: Path
 	defer path_destroy(&p)
 	defer path_destroy(&q)
@@ -1252,32 +1216,30 @@ test_layer_image_rgba16f :: proc(t: ^testing.T) {
 	for format in ([2]Pixel_Format{.RGBA8, .RGBA16F}) {
 		deep := format == .RGBA16F
 		clear_rect(c, 0, 0, 16, 16, TRANSPARENT)
-		layer_stack_begin(&ls, c, 16, 16)
-		faint := layer_image_begin(&ls, c, 16, 16, format)
+		faint := layer_image_begin(c, 16, 16, format)
 		save(c)
 		clip_path(c, &p)
-		layer_push(&ls, c, {opacity = 0.5})
+		layer_push(c, {opacity = 0.5})
 		path_reset(&q)
 		path_rect(&q, 0, 0, 8, 16)
 		fill_path(c, &q, paint_color({1, 1, 1, 0.4 / 255}))
-		layer_pop(&ls, c)
+		layer_pop(c)
 		restore(c)
-		tile := layer_pattern_begin(&ls, c, 4, 4)
+		tile := layer_pattern_begin(c, 4, 4)
 		path_reset(&q)
 		path_rect(&q, 0, 0, 4, 4)
 		fill_path(c, &q, paint_color({1, 1, 1, 0.4 / 255}))
-		layer_pattern_end(&ls, c)
+		layer_pattern_end(c)
 		path_reset(&q)
 		path_rect(&q, 8, 0, 8, 16)
 		fill_path(c, &q, paint_image(tile, 0, 0, 4, 4, 0))
-		layer_image_end(&ls, c)
-		scaled := layer_image_begin(&ls, c, 16, 16)
-		layer_image_end(&ls, c)
+		layer_image_end(c)
+		scaled := layer_image_begin(c, 16, 16)
+		layer_image_end(c)
 		m := COLOR_MATRIX_IDENTITY
 		m.m[18] = 64
 		filter_image(c, scaled, m, faint)
 		fill_path(c, &p, paint_image(scaled, 0, 0, 16, 16, 0))
-		layer_stack_end(&ls, c)
 		flush(c)
 		want: u8 = 13 if deep else 0
 		got := px(&s, 4, 8)
@@ -1287,15 +1249,13 @@ test_layer_image_rgba16f :: proc(t: ^testing.T) {
 		testing.expectf(t, got == {want, want, want, want}, "%v tile: got %v, want %d", format, got, want)
 
 		clear_rect(c, 0, 0, 16, 16, TRANSPARENT)
-		layer_stack_begin(&ls, c, 16, 16)
-		sum := layer_image_begin(&ls, c, 16, 16, format)
+		sum := layer_image_begin(c, 16, 16, format)
 		set_composite_operation(c, .Lighter)
 		fill_path(c, &p, paint_color({1, 1, 1, 0.75}))
 		fill_path(c, &p, paint_color({1, 1, 1, 0.75}))
 		set_composite_operation(c, .Source_Over)
-		layer_image_end(&ls, c)
+		layer_image_end(c)
 		fill_path(c, &p, paint_image(sum, 0, 0, 16, 16, 0, 0.5))
-		layer_stack_end(&ls, c)
 		flush(c)
 		want = 191 if deep else 128
 		got = px(&s, 8, 8)
@@ -1340,12 +1300,10 @@ test_rgba16f_target_levels :: proc(t: ^testing.T) {
 	edge := f32(texels[2 * 64 + 10][3])
 	testing.expectf(t, abs(edge - 0.3 * 0.12) < 0.0005, "edge alpha %v, want %v", edge, 0.3 * 0.12)
 
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	noise, nerr := create_image_empty(c, 64, 4, .RGBA16F, {.Premultiplied})
 	testing.expect_value(t, nerr, nil)
 	turbulence := Turbulence{{{0.05, 0.05}, 2, true, false}, {}, {1, 1}, {0, 0, 64, 4}}
-	filter_image(c, noise, turbulence, layer_turbulence_lattice(&ls, c, 3))
+	filter_image(c, noise, turbulence, layer_turbulence_lattice(&c.build.layers, c, 3))
 	flush(c)
 	nbytes, nrerr := read_image(c, noise)
 	defer delete(nbytes)
@@ -1523,8 +1481,6 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 	sw_open(&s, 64, 64)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	fonts: Font_Collection
@@ -1532,12 +1488,11 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 	defer font_collection_destroy(&fonts)
 	l: Text_Layout
 	defer text_layout_destroy(&l)
-	frame :: proc(c: ^Canvas, ls: ^Layer_Stack, p: ^Path, fonts: ^Font_Collection, l: ^Text_Layout, i: int) {
+	frame :: proc(c: ^Canvas, p: ^Path, fonts: ^Font_Collection, l: ^Text_Layout, i: int) {
 		clear_rect(c, 0, 0, 64, 64, WHITE)
-		layer_stack_begin(ls, c, 64, 64)
 		stops := [?]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgba(0, 255, 0, 128)}, {1, rgb(0, 0, 255)}}
-		layer_push(ls, c, {opacity = 0.8})
-		layer_push(ls, c, {blur = 1})
+		layer_push(c, {opacity = 0.8})
+		layer_push(c, {blur = 1})
 		path_reset(p)
 		path_rounded_rect(p, 4 + f32(i % 4), 4, 40, 30, 6)
 		fill_path(c, p, paint_linear_gradient_stops(0, 0, 64, 0, stops[:]))
@@ -1546,17 +1501,16 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 		dash := [?]f32{3, 2}
 		st.stroke.dash = dash[:]
 		stroke_path(c, p, st)
-		layer_pop(ls, c)
-		layer_pop(ls, c)
+		layer_pop(c)
+		layer_pop(c)
 		text_layout(fonts, {{text = "warm frame", style = {size = 12}}}, {x = 4, y = 56}, l)
 		for run in l.runs {
 			fill_glyph_outlines(c, text_layout_font(l, run), l.glyphs[run.first:][:run.count], run.em, paint_color(BLACK), p)
 		}
-		layer_stack_end(ls, c)
 		flush(c)
 	}
 	for i in 0 ..< 30 {
-		frame(c, &ls, &p, &fonts, &l, i)
+		frame(c, &p, &fonts, &l, i)
 	}
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -1564,7 +1518,7 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 	{
 		context.allocator = mem.tracking_allocator(&track)
 		for i in 0 ..< 30 {
-			frame(c, &ls, &p, &fonts, &l, i)
+			frame(c, &p, &fonts, &l, i)
 		}
 	}
 	testing.expect_value(t, track.total_allocation_count, 0)
@@ -1938,8 +1892,6 @@ test_layer_group_hairlines :: proc(t: ^testing.T) {
 	sw_open(&s, 64, 64)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 10, 10, 40, 40)
@@ -1954,19 +1906,17 @@ test_layer_group_hairlines :: proc(t: ^testing.T) {
 		}
 		return
 	}
-	layer_stack_begin(&ls, c, 64, 64)
-	layer_push(&ls, c, {opacity = 0.5})
+	layer_push(c, {opacity = 0.5})
 	hairline_shape(c, &shape, paint_color(WHITE), 1)
-	layer_pop(&ls, c)
+	layer_pop(c)
 	canvas_prepare(c)
 	testing.expect_value(t, groups(c), 0)
-	layer_push(&ls, c, {opacity = 0.5})
+	layer_push(c, {opacity = 0.5})
 	fill_shape(c, &shape, paint_color(WHITE))
 	fill_shape(c, &shape, paint_color(WHITE), transform_translation(4, 4))
-	layer_pop(&ls, c)
+	layer_pop(c)
 	canvas_prepare(c)
 	testing.expect_value(t, groups(c), 1)
-	layer_stack_end(&ls, c)
 	flush(c)
 }
 
@@ -2195,20 +2145,17 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 		path_rect(&p, 4.5, 4, 16, 16)
 		fill_path(c, &p, ir)
 
-		ls: Layer_Stack
-		defer layer_stack_destroy(&ls, c)
-		layer_stack_begin(&ls, c, W, H)
 		clip: Path
 		path_init(&clip)
 		defer path_destroy(&clip)
 		path_circle(&clip, 48, 48, 12)
 		save(c)
 		clip_path(c, &clip)
-		layer_push(&ls, c, {opacity = 0.65})
+		layer_push(c, {opacity = 0.65})
 		path_reset(&p)
 		path_rect(&p, 38, 38, 20, 20)
 		fill_path(c, &p, paint_color(rgb(255, 220, 40)))
-		layer_pop(&ls, c)
+		layer_pop(c)
 		restore(c)
 		// Luminance masks (read by Fill_Image_Luminance): alone (the mask
 		// blit Source_Over), in a clip (Source_In) and inverted
@@ -2221,11 +2168,11 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 			if k == 1 {
 				clip_path(c, &clip)
 			}
-			layer_push(&ls, c, params)
+			layer_push(c, params)
 			path_reset(&p)
 			path_rect(&p, ox, 36, 18, 22)
 			fill_path(c, &p, paint_color(rgb(250, 250, 250)))
-			layer_mask_begin(&ls, c)
+			layer_mask_begin(c)
 			lp := paint_image(img_pre, ox, 38, 16, 16, 0)
 			lp.anti_alias = false
 			path_reset(&p)
@@ -2234,11 +2181,10 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 			path_reset(&p)
 			path_rect(&p, ox + 2, 50, 14, 7)
 			fill_path(c, &p, paint_color(rgba(90, 200, 30, 120)))
-			layer_mask_end(&ls, c)
-			layer_pop(&ls, c)
+			layer_mask_end(c)
+			layer_pop(c)
 			restore(c)
 		}
-		layer_stack_end(&ls, c)
 
 		flush(c)
 		copy(pixels[:], s.backend.pixels)
@@ -2416,28 +2362,24 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 	sw_open(&s, W, H)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	path_init(&p)
 	defer path_destroy(&p)
-	frame :: proc(ls: ^Layer_Stack, c: ^Canvas, p: ^Path, x, y, w, h: f32) {
-		layer_stack_begin(ls, c, W, H)
+	frame :: proc(c: ^Canvas, p: ^Path, x, y, w, h: f32) {
 		if w > 0 {
-			layer_push(ls, c, {opacity = 0.5, blur = 1.5})
+			layer_push(c, {opacity = 0.5, blur = 1.5})
 			path_reset(p)
 			path_rect(p, x, y, w, h)
 			fill_path(c, p, paint_color(rgb(200, 90, 30)))
-			layer_pop(ls, c)
+			layer_pop(c)
 		}
-		layer_stack_end(ls, c)
 		flush(c)
 	}
 	// Bytes pooled after each frame against what each frame used (the
 	// pools of the layer stack the canvas records with).
 	most_held, most_used := 0, 0
 	for f in 0 ..< 40 {
-		frame(&ls, c, &p, f32(f) * 2, f32(f), 20 + f32(f) * 4, 16 + f32(f) * 3)
+		frame(c, &p, f32(f) * 2, f32(f), 20 + f32(f) * 4, 16 + f32(f) * 3)
 		held, used := 0, 0
 		for l in c.build.layers.pool {
 			n := int(l.w * l.h * 4)
@@ -2450,8 +2392,8 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, most_held <= 3 * most_used, "a moving layer left %d bytes pooled; a frame uses at most %d", most_held, most_used)
 
-	frame(&ls, c, &p, 10, 10, 60, 40)
-	frame(&ls, c, &p, 10, 10, 60, 40)
+	frame(c, &p, 10, 10, 60, 40)
+	frame(c, &p, 10, 10, 60, 40)
 	// An image the layer used (not one the moving layer left).
 	id: Image_Id
 	for l in c.build.layers.pool {
@@ -2459,16 +2401,16 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 			id = l.id
 		}
 	}
-	frame(&ls, c, &p, 0, 0, 0, 0)
-	frame(&ls, c, &p, 10, 10, 60, 40)
+	frame(c, &p, 0, 0, 0, 0)
+	frame(c, &p, 10, 10, 60, 40)
 	found := false
 	for l in c.build.layers.pool {
 		found ||= l.id == id
 	}
 	testing.expect(t, found, "a layer missing for one frame lost its image")
-	frame(&ls, c, &p, 0, 0, 0, 0)
-	frame(&ls, c, &p, 0, 0, 0, 0)
-	frame(&ls, c, &p, 0, 0, 0, 0)
+	frame(c, &p, 0, 0, 0, 0)
+	frame(c, &p, 0, 0, 0, 0)
+	frame(c, &p, 0, 0, 0, 0)
 	testing.expectf(t, len(c.build.layers.pool) == 0, "%d images kept after three frames with no layer", len(c.build.layers.pool))
 }
 
@@ -2549,21 +2491,17 @@ test_sw_transient_by_lifetime :: proc(t: ^testing.T) {
 	sw_open(&s, W, H)
 	defer sw_close(&s)
 	c := &s.canvas
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	p: Path
 	path_init(&p)
 	defer path_destroy(&p)
-	layer_stack_begin(&ls, c, W, H)
 	clear_rect(c, 0, 0, W, H, rgb(255, 255, 255))
 	for k in 0 ..< 24 {
-		layer_push(&ls, c, {opacity = 0.5, blur = 1.5})
+		layer_push(c, {opacity = 0.5, blur = 1.5})
 		path_reset(&p)
 		path_rect(&p, f32(k * 9), f32(k * 7), 20 + f32(k) * 7, 16 + f32(k) * 5)
 		fill_path(c, &p, paint_color(rgb(200, 90, 30)))
-		layer_pop(&ls, c)
+		layer_pop(c)
 	}
-	layer_stack_end(&ls, c)
 	flush(c)
 	apart, largest := 0, 0
 	for &slot in c.images.entries.slots {

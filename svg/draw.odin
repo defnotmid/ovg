@@ -299,7 +299,7 @@ path_rule :: proc(w: ^Path_Walk, rule: vg.Fill_Rule) {
 // `transform` before the canvas's current transform. Effects need the
 // layer stack begun for the frame (`layer_stack_begin`, with a root layer
 // when `doc.uses_blend` and the target is the screen).
-draw :: proc(c: ^vg.Canvas, ls: ^vg.Layer_Stack, r: ^Renderer, doc: ^Document, text: ^Layout, transform := vg.TRANSFORM_IDENTITY, overrides: []Override = nil) {
+draw :: proc(c: ^vg.Canvas, r: ^Renderer, doc: ^Document, text: ^Layout, transform := vg.TRANSFORM_IDENTITY, overrides: []Override = nil) {
 	// What this puts on the temp allocator goes when it returns.
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	if len(doc.nodes) == 0 {
@@ -318,7 +318,6 @@ draw :: proc(c: ^vg.Canvas, ls: ^vg.Layer_Stack, r: ^Renderer, doc: ^Document, t
 	}
 	d := Draw {
 		c         = c,
-		ls        = ls,
 		r         = r,
 		doc       = doc,
 		text      = text,
@@ -335,7 +334,6 @@ draw :: proc(c: ^vg.Canvas, ls: ^vg.Layer_Stack, r: ^Renderer, doc: ^Document, t
 @(private)
 Draw :: struct {
 	c:         ^vg.Canvas,
-	ls:        ^vg.Layer_Stack,
 	r:         ^Renderer,
 	doc:       ^Document,
 	// The document's text laid out (layout); nil draws no text.
@@ -464,7 +462,7 @@ draw_node :: proc(d: ^Draw, i: i32, inh: Inherit, clip_mode: bool) {
 		draw_node(d, n.data, child_inh, clip_mode)
 	}
 	for _ in 0 ..< layers {
-		vg.layer_pop(d.ls, c)
+		vg.layer_pop(c)
 	}
 }
 
@@ -496,7 +494,7 @@ make_filter :: proc(doc: ^Document, n: ^Node) -> (vg.Filter, bool) {
 // layers are popped.
 @(private)
 push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode: bool, fill_ov, stroke_ov: Maybe(vg.Color)) -> int {
-	doc, c, ls := d.doc, d.c, d.ls
+	doc, c := d.doc, d.c
 	if clip_mode {
 		if n.clip < 0 {
 			return 0
@@ -537,11 +535,11 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 		if n.mask >= 0 {
 			params.mask_alpha = doc.masks[n.mask].alpha
 		}
-		vg.layer_push(ls, c, params)
+		vg.layer_push(c, params)
 		if n.mask >= 0 {
-			vg.layer_mask_begin(ls, c)
+			vg.layer_mask_begin(c)
 			draw_mask(d, n.mask, n.bbox)
-			vg.layer_mask_end(ls, c)
+			vg.layer_mask_end(c)
 		}
 		return 1
 	}
@@ -550,19 +548,19 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 		// Mask, opacity and blend outside; filter and clip inside (SVG
 		// order: filter, clip, mask, opacity).
 		params.mask_alpha = doc.masks[n.mask].alpha
-		vg.layer_push(ls, c, params)
-		vg.layer_mask_begin(ls, c)
+		vg.layer_push(c, params)
+		vg.layer_mask_begin(c)
 		draw_mask(d, n.mask, n.bbox)
-		vg.layer_mask_end(ls, c)
+		vg.layer_mask_end(c)
 		params = {}
 		count = 1
 	}
 	params.filter = fl
 	params.mask_alpha = true
-	vg.layer_push(ls, c, params)
-	vg.layer_mask_begin(ls, c)
+	vg.layer_push(c, params)
+	vg.layer_mask_begin(c)
 	draw_clip_content(d, n.clip, n.bbox)
-	vg.layer_mask_end(ls, c)
+	vg.layer_mask_end(c)
 	return count + 1
 }
 
@@ -616,13 +614,13 @@ push_clip :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) -> int {
 	cl := &d.doc.clips[idx]
 	if cl.simple >= 0 {
 		vg.clip_path(d.c, &d.r.clip, clip_path(d, idx, bbox))
-		vg.layer_push(d.ls, d.c, {})
+		vg.layer_push(d.c, {})
 		return 1
 	}
-	vg.layer_push(d.ls, d.c, {mask_alpha = true})
-	vg.layer_mask_begin(d.ls, d.c)
+	vg.layer_push(d.c, {mask_alpha = true})
+	vg.layer_mask_begin(d.c)
 	draw_clip_content(d, idx, bbox)
-	vg.layer_mask_end(d.ls, d.c)
+	vg.layer_mask_end(d.c)
 	return 1
 }
 
@@ -672,7 +670,7 @@ draw_clip_content :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) {
 	}
 	vg.restore(c)
 	for _ in 0 ..< nested {
-		vg.layer_pop(d.ls, c)
+		vg.layer_pop(c)
 	}
 }
 
@@ -682,7 +680,7 @@ draw_mask :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) {
 	if !vg.budget_take(&d.budget, .Svg_Effect_Passes) {
 		return
 	}
-	doc, c, ls := d.doc, d.c, d.ls
+	doc, c := d.doc, d.c
 	m := &doc.masks[idx]
 	rect := m.rect
 	if m.bbox_units {
@@ -696,10 +694,10 @@ draw_mask :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) {
 	}
 	nested := false
 	if m.mask >= 0 {
-		vg.layer_push(ls, c, {mask_alpha = doc.masks[m.mask].alpha})
-		vg.layer_mask_begin(ls, c)
+		vg.layer_push(c, {mask_alpha = doc.masks[m.mask].alpha})
+		vg.layer_mask_begin(c)
 		draw_mask(d, m.mask, bbox)
-		vg.layer_mask_end(ls, c)
+		vg.layer_mask_end(c)
 		nested = true
 	}
 	vg.save(c)
@@ -714,7 +712,7 @@ draw_mask :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) {
 	}
 	vg.restore(c)
 	if nested {
-		vg.layer_pop(ls, c)
+		vg.layer_pop(c)
 	}
 }
 
@@ -818,7 +816,7 @@ pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect) -> (vg.Paint, bool) {
 	if !vg.budget_take(&d.budget, .Svg_Effect_Passes) {
 		return {}, false
 	}
-	doc, c, ls := d.doc, d.c, d.ls
+	doc, c := d.doc, d.c
 	rect := s.rect
 	if s.bbox_units {
 		rect = {bbox.x + rect.x * bbox.w, bbox.y + rect.y * bbox.h, rect.w * bbox.w, rect.h * bbox.h}
@@ -831,7 +829,7 @@ pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect) -> (vg.Paint, bool) {
 	sy := math.hypot(t[2], t[3])
 	pw := u32(clamp(math.ceil(rect.w * sx), 1, 4096))
 	ph := u32(clamp(math.ceil(rect.h * sy), 1, 4096))
-	tile := vg.layer_pattern_begin(ls, c, pw, ph)
+	tile := vg.layer_pattern_begin(c, pw, ph)
 	vg.save(c)
 	vg.reset_transform(c)
 	vg.reset_scissor(c)
@@ -848,7 +846,7 @@ pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect) -> (vg.Paint, bool) {
 		draw_node(d, ch, {}, false)
 	}
 	vg.restore(c)
-	vg.layer_pattern_end(ls, c)
+	vg.layer_pattern_end(c)
 	p := vg.paint_image(tile, rect.x, rect.y, rect.w, rect.h, 0)
 	if s.transform != vg.TRANSFORM_IDENTITY {
 		p.transform = s.transform

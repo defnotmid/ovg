@@ -18,7 +18,6 @@ import cv "deps:ocurves"
 Fx :: struct {
 	backend: vg.Software_Backend,
 	canvas:  vg.Canvas,
-	layers:  vg.Layer_Stack,
 	r:       Renderer,
 	fonts:   vg.Font_Collection,
 	doc:     Document,
@@ -42,7 +41,6 @@ fx_close :: proc(s: ^Fx) {
 	renderer_destroy(&s.r, &s.canvas)
 	layout_destroy(&s.text)
 	destroy(&s.doc)
-	vg.layer_stack_destroy(&s.layers, &s.canvas)
 	vg.canvas_destroy(&s.canvas)
 	vg.software_backend_destroy(&s.backend)
 	vg.font_collection_destroy(&s.fonts)
@@ -54,9 +52,7 @@ fx_draw :: proc(s: ^Fx, overrides: []Override = nil) {
 	w, h := u32(s.doc.width), u32(s.doc.height)
 	vg.set_size(&s.canvas, w, h)
 	vg.clear_rect(&s.canvas, 0, 0, w, h, vg.WHITE)
-	vg.layer_stack_begin(&s.layers, &s.canvas, w, h, nil, s.doc.uses_blend)
-	draw(&s.canvas, &s.layers, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY, overrides)
-	vg.layer_stack_end(&s.layers, &s.canvas)
+	draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY, overrides)
 	vg.flush(&s.canvas)
 }
 
@@ -1019,7 +1015,6 @@ test_svg_css_comments :: proc(t: ^testing.T) {
 Limits_Fx :: struct {
 	backend: vg.Software_Backend,
 	canvas:  vg.Canvas,
-	layers:  vg.Layer_Stack,
 }
 
 @(private = "file")
@@ -1031,7 +1026,6 @@ limits_fx_open :: proc(s: ^Limits_Fx) {
 
 @(private = "file")
 limits_fx_close :: proc(s: ^Limits_Fx) {
-	vg.layer_stack_destroy(&s.layers, &s.canvas)
 	vg.canvas_destroy(&s.canvas)
 	vg.software_backend_destroy(&s.backend)
 }
@@ -1062,9 +1056,7 @@ hostile :: proc(t: ^testing.T, s: ^Limits_Fx, markup: string, limited: ^bit_set[
 	defer layout_destroy(&text)
 	renderer_bind(&r, &s.canvas, &doc)
 	vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.WHITE)
-	vg.layer_stack_begin(&s.layers, &s.canvas, 64, 64, nil, doc.uses_blend)
-	draw(&s.canvas, &s.layers, &r, &doc, &text)
-	vg.layer_stack_end(&s.layers, &s.canvas)
+	draw(&s.canvas, &r, &doc, &text)
 	vg.flush(&s.canvas)
 	if limited != nil {
 		limited^ = r.limited

@@ -16,7 +16,6 @@ import vg ".."
 Fx :: struct {
 	backend: vg.Software_Backend,
 	canvas:  vg.Canvas,
-	layers:  vg.Layer_Stack,
 	r:       Renderer,
 	doc:     Document,
 }
@@ -35,7 +34,6 @@ fx_open :: proc(s: ^Fx, json: string) -> Error {
 fx_close :: proc(s: ^Fx) {
 	renderer_destroy(&s.r, &s.canvas)
 	destroy(&s.doc)
-	vg.layer_stack_destroy(&s.layers, &s.canvas)
 	vg.canvas_destroy(&s.canvas)
 	vg.software_backend_destroy(&s.backend)
 }
@@ -46,9 +44,7 @@ fx_draw :: proc(s: ^Fx, frame: f32, overrides: []Override = nil) {
 	w, h := u32(s.doc.width), u32(s.doc.height)
 	vg.set_size(&s.canvas, w, h)
 	vg.clear_rect(&s.canvas, 0, 0, w, h, vg.WHITE)
-	vg.layer_stack_begin(&s.layers, &s.canvas, w, h, nil, s.doc.uses_blend)
-	draw(&s.canvas, &s.layers, &s.r, &s.doc, frame, vg.TRANSFORM_IDENTITY, overrides)
-	vg.layer_stack_end(&s.layers, &s.canvas)
+	draw(&s.canvas, &s.r, &s.doc, frame, vg.TRANSFORM_IDENTITY, overrides)
 	vg.flush(&s.canvas)
 }
 
@@ -287,6 +283,22 @@ test_lottie_mattes_and_masks :: proc(t: ^testing.T) {
 		testing.expect(t, near(px(&s, 5, 5), PAPER))
 		testing.expect(t, near(px(&s, 35, 15), PAPER))
 	}
+}
+
+// A first mask that subtracts takes its complement within the target: the
+// layer shows where the mask isn't.
+@(test)
+test_lottie_mask_subtract_first :: proc(t: ^testing.T) {
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `{"v": "5.7.0", "fr": 30, "ip": 0, "op": 60, "w": 40, "h": 20, "layers": [
+		{"ty": 1, "ind": 1, "ip": 0, "op": 60, "sc": "#ff0000", "sw": 40, "sh": 20, "ks": {}, "masksProperties": [
+			{"mode": "s", "inv": false, "o": {"a": 0, "k": 100}, "pt": {"a": 0, "k": {"c": true,
+				"v": [[0, 0], [20, 0], [20, 20], [0, 20]], "i": [[0,0],[0,0],[0,0],[0,0]], "o": [[0,0],[0,0],[0,0],[0,0]]}}}]}]}`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s, 0)
+	testing.expect(t, near(px(&s, 5, 10), PAPER))
+	testing.expect(t, near(px(&s, 35, 10), RED))
 }
 
 @(private = "file")
@@ -931,7 +943,6 @@ test_lottie_repeater_many_contours :: proc(t: ^testing.T) {
 Limits_Fx :: struct {
 	backend: vg.Software_Backend,
 	canvas:  vg.Canvas,
-	layers:  vg.Layer_Stack,
 }
 
 @(private = "file")
@@ -943,7 +954,6 @@ limits_fx_open :: proc(s: ^Limits_Fx) {
 
 @(private = "file")
 limits_fx_close :: proc(s: ^Limits_Fx) {
-	vg.layer_stack_destroy(&s.layers, &s.canvas)
 	vg.canvas_destroy(&s.canvas)
 	vg.software_backend_destroy(&s.backend)
 }
@@ -968,9 +978,7 @@ hostile :: proc(t: ^testing.T, s: ^Limits_Fx, json: string, loc := #caller_locat
 	renderer_bind(&r, &s.canvas, &doc)
 	for frame in ([]f32{0, 5}) {
 		vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.WHITE)
-		vg.layer_stack_begin(&s.layers, &s.canvas, 64, 64, nil, doc.uses_blend)
-		draw(&s.canvas, &s.layers, &r, &doc, frame)
-		vg.layer_stack_end(&s.layers, &s.canvas)
+		draw(&s.canvas, &r, &doc, frame)
 		vg.flush(&s.canvas)
 		limited += r.limited
 	}

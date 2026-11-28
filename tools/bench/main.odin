@@ -42,7 +42,8 @@ Result :: struct {
 Bench :: struct {
 	frames:  int,
 	canvas:  vg.Canvas,
-	layers:  vg.Layer_Stack,
+	// The glyph outlines' scratch path.
+	scratch: vg.Path,
 	frame:   vg.Recorded_Frame,
 	fonts:   vg.Font_Collection,
 	results: [dynamic]Result,
@@ -72,6 +73,7 @@ main :: proc() {
 		}
 	}
 	vg.canvas_init_recording(&b.canvas)
+	vg.path_init(&b.scratch)
 	vg.font_collection_init(&b.fonts)
 
 	svg := svg_scene_open(&b, svg_scene_markup(8000))
@@ -154,9 +156,7 @@ run :: proc(b: ^Bench, w: ^Workload) {
 
 record :: proc(b: ^Bench, w: ^Workload, i: int) {
 	vg.set_size(&b.canvas, 1000, 1000)
-	vg.layer_stack_begin(&b.layers, &b.canvas, 1000, 1000)
 	w.draw(b, w.user, i)
-	vg.layer_stack_end(&b.layers, &b.canvas)
 	vg.canvas_take(&b.canvas, &b.frame)
 }
 
@@ -206,7 +206,7 @@ svg_draw :: proc(b: ^Bench, user: rawptr, i: int) {
 	// One part moves every frame, as a host animating by id would.
 	ovs := [?]svg.Override{{id = "g3", transform = vg.transform_rotation(f32(i) * 0.01)}}
 	xf := vg.transform_scaling(1000 / w.doc.width, 1000 / w.doc.height)
-	svg.draw(&b.canvas, &b.layers, &w.renderer, &w.doc, &w.text, xf, ovs[:])
+	svg.draw(&b.canvas, &w.renderer, &w.doc, &w.text, xf, ovs[:])
 }
 
 // `n` shapes in groups of 20 under a style sheet, gradients, a pattern of
@@ -307,7 +307,7 @@ lottie_parse :: proc(b: ^Bench, user: rawptr) -> f64 {
 lottie_draw_frame :: proc(b: ^Bench, user: rawptr, i: int) {
 	w := (^Lottie_Work)(user)
 	w.renderer.fonts = &b.fonts
-	lottie.draw(&b.canvas, &b.layers, &w.renderer, &w.doc, f32(i % 120), vg.transform_scaling(2, 2))
+	lottie.draw(&b.canvas, &w.renderer, &w.doc, f32(i % 120), vg.transform_scaling(2, 2))
 }
 
 // `n` shape layers (keyframed groups with fills, dashed strokes and trims),
@@ -365,7 +365,7 @@ text_draw :: proc(b: ^Bench, user: rawptr, i: int) {
 		pieces := [?]vg.Text_Piece{{text = line, style = {size = 16 + f32(k)}}}
 		vg.text_layout(&b.fonts, pieces[:], {x = 10, y = 30 + f32(k) * 24}, &w.layout)
 		for run in w.layout.runs {
-			vg.fill_glyph_outlines(&b.canvas, vg.text_layout_font(&w.layout, run), w.layout.glyphs[run.first:][:run.count], run.em, vg.paint_color(vg.BLACK), &b.layers.scratch)
+			vg.fill_glyph_outlines(&b.canvas, vg.text_layout_font(&w.layout, run), w.layout.glyphs[run.first:][:run.count], run.em, vg.paint_color(vg.BLACK), &b.scratch)
 		}
 	}
 }
@@ -382,7 +382,7 @@ canvas_draw :: proc(b: ^Bench, user: rawptr, i: int) {
 	fade := 0.5 + 0.5 * f32(i % 60) / 60
 	stops := [?]vg.Gradient_Stop{{0, vg.rgb(255, 80, 0)}, {0.5, vg.rgba(0, 200, 120, 200)}, {1, vg.rgb(30, 60, 255)}}
 	for depth in 0 ..< 3 {
-		vg.layer_push(&b.layers, c, {opacity = 0.9})
+		vg.layer_push(c, {opacity = 0.9})
 		for k in 0 ..< 600 {
 			x, y := f32(k % 30) * 32 + f32(depth) * 4, f32(k / 30) * 32 + f32(depth) * 4
 			vg.path_reset(&w.path)
@@ -399,6 +399,6 @@ canvas_draw :: proc(b: ^Bench, user: rawptr, i: int) {
 		}
 	}
 	for _ in 0 ..< 3 {
-		vg.layer_pop(&b.layers, c)
+		vg.layer_pop(c)
 	}
 }

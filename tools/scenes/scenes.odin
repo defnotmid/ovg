@@ -48,7 +48,6 @@ Resources :: struct {
 	prog_out: vg.Image_Id,
 	prog_opaque: vg.Image_Id,
 	// The layer scenes (layer_scenes.odin).
-	layers:   vg.Layer_Stack,
 	// The SVG scene (svg_scenes.odin), parsed on first use.
 	svg_doc:   svg.Document,
 	svg_r:     svg.Renderer,
@@ -140,7 +139,6 @@ resources_destroy :: proc(c: ^vg.Canvas, r: ^Resources) {
 	vg.font_collection_destroy(&r.svg_fonts)
 	vg.font_collection_destroy(&r.emoji_fonts)
 	vg.text_layout_destroy(&r.emoji_layout)
-	vg.layer_stack_destroy(&r.layers, c)
 	vg.font_collection_destroy(&r.fonts)
 	vg.text_layout_destroy(&r.layout)
 	for shape in r.frame_shapes {
@@ -944,8 +942,6 @@ scene_program :: proc(c: ^vg.Canvas, r: ^Resources) {
 
 // Hairlines in a layer with opacity: as hairlines, not filled.
 scene_hairline_group :: proc(c: ^vg.Canvas, r: ^Resources) {
-	ls := &r.layers
-	vg.layer_stack_begin(ls, c, W, H)
 	p: vg.Path
 	defer vg.path_destroy(&p)
 	vg.path_rect(&p, 60, 40, 120, 90)
@@ -955,8 +951,7 @@ scene_hairline_group :: proc(c: ^vg.Canvas, r: ^Resources) {
 	shape^, ok = vg.shape_from_path(&p, outline = true)
 	assert(ok)
 	append(&r.frame_shapes, shape)
-	vg.layer_push(ls, c, {opacity = 0.5})
+	vg.layer_push(c, {opacity = 0.5})
 	vg.hairline_shape(c, shape, vg.paint_color(vg.WHITE), 2)
-	vg.layer_pop(ls, c)
-	vg.layer_stack_end(ls, c)
+	vg.layer_pop(c)
 }

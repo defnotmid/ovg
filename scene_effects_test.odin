@@ -14,8 +14,6 @@ import cv "deps:ocurves"
 Effects_Target :: struct {
 	backend: Software_Backend,
 	canvas:  Canvas,
-	layers:  Layer_Stack,
-	render:  Scene_Renderer,
 }
 
 @(private = "file")
@@ -24,22 +22,18 @@ effects_open :: proc(t: ^Effects_Target, w, h: u32, motion := false) {
 	canvas_init(&t.canvas, software_backend(&t.backend))
 	set_size(&t.canvas, w, h)
 	canvas_motion_blur(&t.canvas, motion)
-	scene_renderer_init(&t.render)
 }
 
 @(private = "file")
 effects_close :: proc(t: ^Effects_Target) {
-	scene_renderer_destroy(&t.render, &t.canvas)
-	layer_stack_destroy(&t.layers, &t.canvas)
 	canvas_destroy(&t.canvas)
 	software_backend_destroy(&t.backend)
 }
 
 @(private = "file")
 effects_record :: proc(t: ^Effects_Target, s: ^Scene) -> Scene_Problem {
-	p := scene_record(&t.render, &t.canvas, &t.layers, s)
+	p := draw_scene(&t.canvas, s)
 	flush(&t.canvas)
-	scene_renderer_release(&t.render, &t.canvas)
 	return p
 }
 
@@ -128,20 +122,18 @@ test_scene_filters_match_canvas :: proc(t: ^testing.T) {
 	defer path_destroy(&q)
 	effects_path(&q, tri[:])
 	paint := paint_color({0.9, 0.5, 0.1, 1})
-	layer_stack_begin(&canvas_t.layers, c, W, H, nil, true)
 	save(c)
 	set_transform(c, xf)
-	layer_push(&canvas_t.layers, c, {opacity = 0.8, blur = 1.25})
+	layer_push(c, {opacity = 0.8, blur = 1.25})
 	fill_path(c, &q, paint)
-	layer_pop(&canvas_t.layers, c)
-	layer_push(&canvas_t.layers, c, {filter = &fa})
+	layer_pop(c)
+	layer_push(c, {filter = &fa})
 	fill_path(c, &q, paint)
-	layer_pop(&canvas_t.layers, c)
-	layer_push(&canvas_t.layers, c, {blend = .Multiply, filter = &fb})
+	layer_pop(c)
+	layer_push(c, {blend = .Multiply, filter = &fb})
 	fill_path(c, &q, paint)
-	layer_pop(&canvas_t.layers, c)
+	layer_pop(c)
 	restore(c)
-	layer_stack_end(&canvas_t.layers, c)
 	flush(c)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "filtered layers differ from the canvas's")
 	lit := 0
@@ -451,9 +443,7 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 	testing.expectf(t, p.error == .None, "scene: %v", p)
 
 	c := &canvas_t.canvas
-	ls := &canvas_t.layers
 	filter_image(c, c_dst, Gaussian_Blur{1.5}, c_src)
-	layer_stack_begin(ls, c, W, H, nil, true)
 	save(c)
 	path_rect(&q, 0, 0, W, H)
 	path_reset(&q)
@@ -473,10 +463,9 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 	effects_path(&q, {{18, 2}, {38, 2}, {38, 30}, {18, 30}})
 	save(c)
 	set_global_alpha(c, 0.9)
-	layer_backdrop_blur(ls, c, &q, 2)
+	layer_backdrop_blur(c, &q, 2)
 	restore(c)
 	restore(c)
-	layer_stack_end(ls, c)
 	flush(c)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "differs from the canvas's")
 }
@@ -536,7 +525,6 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 	testing.expectf(t, p.error == .None, "scene: %v", p)
 
 	c := &canvas_t.canvas
-	ls := &canvas_t.layers
 	q: Path
 	path_init(&q)
 	defer path_destroy(&q)
@@ -545,10 +533,9 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 		fill_path(c, q, p)
 	}
 	redp, greenp := paint_color({1, 0.1 / 0.9, 0.1 / 0.9, 0.9}), paint_color({0, 1, 0, 0.6})
-	layer_stack_begin(ls, c, W, H)
-	img := layer_pattern_begin(ls, c, 8, 8)
+	img := layer_pattern_begin(c, 8, 8)
 	fill(c, &q, tri[:], redp)
-	layer_pattern_end(ls, c)
+	layer_pattern_end(c)
 	set_render_target(c, c_store)
 	fill(c, &q, disc[:], redp)
 	set_render_target(c, nil)
@@ -569,7 +556,6 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 	fill(c, &q, {{0, 0}, {20, 0}, {20, 16}, {0, 16}}, tp)
 	fill(c, &q, {{20, 0}, {40, 0}, {40, 16}, {20, 16}}, sp)
 	restore(c)
-	layer_stack_end(ls, c)
 	flush(c)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "differs from the canvas's")
 	// The tile repeats: its first row's red at x 2 and again at x 10.
@@ -662,11 +648,11 @@ test_canvas_root_frame_replaces :: proc(t: ^testing.T) {
 		path_reset(&p)
 		path_rect(&p, 2, 2, 12, 10)
 		fill_path(c, &p, paint_color({1, 0.5, 0, 0.5}))
-		layer_push(&tg.layers, c, {blend = .Multiply})
+		layer_push(c, {blend = .Multiply})
 		path_reset(&p)
 		path_rect(&p, 8, 4, 12, 10)
 		fill_path(c, &p, paint_color({0, 0.5, 1, 0.75}))
-		layer_pop(&tg.layers, c)
+		layer_pop(c)
 		flush(c)
 		copy(f[:], tg.backend.pixels)
 	}

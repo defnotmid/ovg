@@ -320,8 +320,6 @@ test_filter_linear_keeps_darks :: proc(t: ^testing.T) {
 	c := &s.canvas
 	W :: 256
 	set_size(c, W, 2)
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, c)
 	ramp := paint_linear_gradient(0, 0, W, 0, BLACK, rgb(0x30, 0x30, 0x30))
 	p: Path
 	defer path_destroy(&p)
@@ -343,16 +341,14 @@ test_filter_linear_keeps_darks :: proc(t: ^testing.T) {
 	plain: [W * 4]u8
 	for filtered in ([2]bool{false, true}) {
 		clear_rect(c, 0, 0, W, 2, BLACK)
-		layer_stack_begin(&ls, c, W, 2)
 		f := Filter{primitives = bloom[:]}
 		if filtered {
-			layer_push(&ls, c, {filter = &f})
+			layer_push(c, {filter = &f})
 		}
 		fill_path(c, &p, ramp)
 		if filtered {
-			layer_pop(&ls, c)
+			layer_pop(c)
 		}
-		layer_stack_end(&ls, c)
 		flush(c)
 		px := s.backend.pixels[:W * 4]
 		if !filtered {
@@ -373,11 +369,8 @@ test_filter_region_layer :: proc(t: ^testing.T) {
 	c: Canvas
 	canvas_init(&c, software_backend(&sw))
 	defer canvas_destroy(&c)
-	ls: Layer_Stack
-	defer layer_stack_destroy(&ls, &c)
 	set_size(&c, 64, 64)
 	clear_rect(&c, 0, 0, 64, 64, TRANSPARENT)
-	layer_stack_begin(&ls, &c, 64, 64)
 	scale(&c, 2, 2)
 	prims := [?]Filter_Primitive{{op = .Flood, color = WHITE}}
 	f := Filter {
@@ -385,13 +378,12 @@ test_filter_region_layer :: proc(t: ^testing.T) {
 		srgb       = true,
 		region     = {units = .User_Space_On_Use, x = 4, y = 4, w = 8, h = 8},
 	}
-	layer_push(&ls, &c, {filter = &f})
+	layer_push(&c, {filter = &f})
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 1, 1)
 	fill_path(&c, &p, paint_color(BLACK))
-	layer_pop(&ls, &c)
-	layer_stack_end(&ls, &c)
+	layer_pop(&c)
 	flush(&c)
 	at :: proc(sw: ^Software_Backend, x, y: int) -> u8 {
 		return sw.pixels[(y * 64 + x) * 4 + 3]
@@ -416,15 +408,12 @@ test_filter_bloom :: proc(t: ^testing.T) {
 		c: Canvas
 		canvas_init(&c, software_backend(&sw))
 		defer canvas_destroy(&c)
-		ls: Layer_Stack
-		defer layer_stack_destroy(&ls, &c)
 		set_size(&c, SIZE, SIZE)
 		clear_rect(&c, 0, 0, SIZE, SIZE, BLACK)
-		layer_stack_begin(&ls, &c, SIZE, SIZE)
 		f := Filter {
 			primitives = prims,
 		}
-		layer_push(&ls, &c, {filter = &f})
+		layer_push(&c, {filter = &f})
 		p: Path
 		defer path_destroy(&p)
 		if line {
@@ -433,8 +422,7 @@ test_filter_bloom :: proc(t: ^testing.T) {
 			path_rect(&p, 48, 48, 32, 32)
 		}
 		fill_path(&c, &p, paint_color(WHITE))
-		layer_pop(&ls, &c)
-		layer_stack_end(&ls, &c)
+		layer_pop(&c)
 		flush(&c)
 		copy(out, sw.pixels)
 	}

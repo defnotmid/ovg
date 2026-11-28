@@ -136,7 +136,7 @@ renderer_unbind :: proc(r: ^Renderer, c: ^vg.Canvas) {
 // layer when `doc.uses_blend` and the target is the screen). Nothing is
 // clipped to the composition's bounds. `overrides` change layers by name
 // (the last one for a name wins).
-draw :: proc(c: ^vg.Canvas, ls: ^vg.Layer_Stack, r: ^Renderer, doc: ^Document, frame: f32, transform := vg.TRANSFORM_IDENTITY, overrides: []Override = nil) {
+draw :: proc(c: ^vg.Canvas, r: ^Renderer, doc: ^Document, frame: f32, transform := vg.TRANSFORM_IDENTITY, overrides: []Override = nil) {
 	if len(doc.comps) == 0 {
 		return
 	}
@@ -160,7 +160,7 @@ draw :: proc(c: ^vg.Canvas, ls: ^vg.Layer_Stack, r: ^Renderer, doc: ^Document, f
 	}
 	clear(&r.missing)
 	r.merge_fallbacks = 0
-	d := Draw{c = c, ls = ls, r = r, doc = doc, overrides = overrides}
+	d := Draw{c = c, r = r, doc = doc, overrides = overrides}
 	vg.budget_init(&d.budget, &doc.limits)
 	vg.save(c)
 	vg.apply_transform(c, transform)
@@ -172,7 +172,6 @@ draw :: proc(c: ^vg.Canvas, ls: ^vg.Layer_Stack, r: ^Renderer, doc: ^Document, f
 @(private)
 Draw :: struct {
 	c:            ^vg.Canvas,
-	ls:           ^vg.Layer_Stack,
 	r:            ^Renderer,
 	doc:          ^Document,
 	overrides:    []Override,
@@ -480,15 +479,15 @@ draw_matted :: proc(d: ^Draw, li: i32, frame: f32, depth: int) {
 		return
 	}
 	invert := l.matte == .Alpha_Inverted || l.matte == .Luma_Inverted
-	vg.layer_push(d.ls, d.c, {mask_alpha = l.matte == .Alpha || l.matte == .Alpha_Inverted, mask_invert = invert, blend = l.blend})
+	vg.layer_push(d.c, {mask_alpha = l.matte == .Alpha || l.matte == .Alpha_Inverted, mask_invert = invert, blend = l.blend})
 	draw_layer(d, li, frame, depth, true)
-	vg.layer_mask_begin(d.ls, d.c)
+	vg.layer_mask_begin(d.c)
 	vg.save(d.c)
 	vg.set_global_alpha(d.c, 1)
 	draw_matted(d, l.matte_layer, frame, depth + 1)
 	vg.restore(d.c)
-	vg.layer_mask_end(d.ls, d.c)
-	vg.layer_pop(d.ls, d.c)
+	vg.layer_mask_end(d.c)
+	vg.layer_pop(d.c)
 }
 
 @(private)
@@ -541,7 +540,7 @@ draw_layer :: proc(d: ^Draw, li: i32, frame: f32, depth: int, blended: bool) {
 	// shape layer's overlapping paints.
 	group_opacity := opacity < 1 && (l.kind == .Precomp || l.kind == .Text || n_fx > 0 || (l.kind == .Shape && l.paints > 1))
 	if (l.blend != .Normal && !blended) || group_opacity {
-		vg.layer_push(d.ls, c, {opacity = opacity if group_opacity else 1, blend = l.blend if !blended else .Normal})
+		vg.layer_push(c, {opacity = opacity if group_opacity else 1, blend = l.blend if !blended else .Normal})
 		pushes += 1
 	}
 	if !group_opacity {
@@ -550,7 +549,7 @@ draw_layer :: proc(d: ^Draw, li: i32, frame: f32, depth: int, blended: bool) {
 	if masks_apply(doc, l) {
 		if !push_masks(d, l, lt) {
 			for _ in 0 ..< pushes {
-				vg.layer_pop(d.ls, c)
+				vg.layer_pop(c)
 			}
 			return
 		}
@@ -558,7 +557,7 @@ draw_layer :: proc(d: ^Draw, li: i32, frame: f32, depth: int, blended: bool) {
 	}
 	// Filters apply before masks (SVG order, as lottie-web).
 	for k := n_fx - 1; k >= 0; k -= 1 {
-		vg.layer_push(d.ls, c, {filter = &fx[k].filter})
+		vg.layer_push(c, {filter = &fx[k].filter})
 		pushes += 1
 	}
 	switch l.kind {
@@ -591,7 +590,7 @@ draw_layer :: proc(d: ^Draw, li: i32, frame: f32, depth: int, blended: bool) {
 	case .Null, .Other:
 	}
 	for _ in 0 ..< pushes {
-		vg.layer_pop(d.ls, c)
+		vg.layer_pop(c)
 	}
 }
 
@@ -632,18 +631,19 @@ masks_apply :: proc(doc: ^Document, l: ^Layer) -> bool {
 // Pushes a layer masked by the layer's masks; false when nothing would show.
 @(private)
 push_masks :: proc(d: ^Draw, l: ^Layer, lt: f32) -> bool {
-	doc, c, ls, r := d.doc, d.c, d.ls, d.r
+	doc, c, r := d.doc, d.c, d.r
 	inv, ok := inverse(vg.current_transform(c))
 	if !ok {
 		return false
 	}
-	vg.layer_push(ls, c, {mask_alpha = true})
-	vg.layer_mask_begin(ls, c)
+	vg.layer_push(c, {mask_alpha = true})
+	vg.layer_mask_begin(c)
 	vg.save(c)
 	vg.set_global_alpha(c, 1)
 	// The canvas in layer coordinates: the complement of a mask is this
 	// quad minus its path.
-	w, h := f32(ls.width), f32(ls.height)
+	tw, th := vg.target_size(c)
+	w, h := f32(tw), f32(th)
 	quad := [4]vg.Vec2{vg.transform_point(inv, 0, 0), vg.transform_point(inv, w, 0), vg.transform_point(inv, w, h), vg.transform_point(inv, 0, h)}
 	first := true
 	p := &r.path
@@ -710,7 +710,7 @@ push_masks :: proc(d: ^Draw, l: ^Layer, lt: f32) -> bool {
 		}
 	}
 	vg.restore(c)
-	vg.layer_mask_end(ls, c)
+	vg.layer_mask_end(c)
 	return true
 }
 
@@ -1328,13 +1328,13 @@ draw_items :: proc(d: ^Draw, items: vg.Range, lo, hi: u32, t: f32) {
 			// Overlapping paints fade as one (a group's opacity).
 			group := opacity < 1 && sh.paints > 1
 			if group {
-				vg.layer_push(d.ls, c, {opacity = opacity})
+				vg.layer_push(c, {opacity = opacity})
 			} else {
 				vg.set_global_alpha(c, vg.state(c).alpha * opacity)
 			}
 			draw_items(d, sh.children, 0, sh.children.count, t)
 			if group {
-				vg.layer_pop(d.ls, c)
+				vg.layer_pop(c)
 			}
 			vg.restore(c)
 		case .Fill, .Stroke, .Gradient_Fill, .Gradient_Stroke:
@@ -1447,13 +1447,13 @@ repeat :: proc(d: ^Draw, sh: ^Shape, items: vg.Range, lo, k: u32, t: f32) {
 		vg.save(c)
 		vg.apply_transform(c, m)
 		if group && alpha < 1 {
-			vg.layer_push(d.ls, c, {opacity = alpha})
+			vg.layer_push(c, {opacity = alpha})
 		} else {
 			vg.set_global_alpha(c, vg.state(c).alpha * alpha)
 		}
 		draw_items(d, items, lo, k, t)
 		if group && alpha < 1 {
-			vg.layer_pop(d.ls, c)
+			vg.layer_pop(c)
 		}
 		vg.restore(c)
 	}
