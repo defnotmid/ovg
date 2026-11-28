@@ -12,6 +12,8 @@ import cv "deps:ocurves"
 // passes wherever a ^Recorder is taken.
 Canvas :: struct {
 	using rec: Recorder,
+	// The frame's Scene as it is built (builder.odin).
+	build:     Builder,
 }
 
 // What a canvas records for a frame: commands, paint rows, shape words,
@@ -81,8 +83,9 @@ Recorder :: struct {
 	paint_gen:             u64,
 }
 
-canvas_init :: proc(c: ^Recorder, backend: Backend, allocator := context.allocator) {
-	c^ = {
+canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator) {
+	c.build = {}
+	c.rec = {
 		allocator       = allocator,
 		backend         = backend,
 		states          = make([dynamic]State, allocator),
@@ -110,6 +113,7 @@ canvas_init :: proc(c: ^Recorder, backend: Backend, allocator := context.allocat
 	gradient_store_init(&c.gradients, allocator)
 	slot_map_init(&c.programs, allocator)
 	append(&c.states, default_state())
+	builder_init(&c.build, allocator)
 }
 
 // A canvas that records frames for another thread to play (`canvas_take`,
@@ -117,13 +121,14 @@ canvas_init :: proc(c: ^Recorder, backend: Backend, allocator := context.allocat
 // so it can run on any thread. Images and programs get their ids here and
 // are made by the player. Drawing is identical to a canvas on the player's
 // backend.
-canvas_init_recording :: proc(c: ^Recorder, allocator := context.allocator) {
+canvas_init_recording :: proc(c: ^Canvas, allocator := context.allocator) {
 	canvas_init(c, {set_size = proc(data: rawptr, width, height: u32, dpi: f32) {}}, allocator)
 	c.images.recording = true
 	c.program_ops = make([dynamic]Program_Op, allocator)
 }
 
-canvas_destroy :: proc(c: ^Recorder) {
+canvas_destroy :: proc(c: ^Canvas) {
+	builder_destroy(&c.build, c)
 	delete(c.states)
 	delete(c.commands)
 	delete(c.paints)
@@ -979,7 +984,7 @@ attach_paint_image :: proc(c: ^Recorder, cmd: ^Command, flavor: ^Paint_Flavor) {
 
 // The lengths of the frame being recorded: what was recorded after a mark
 // can be found (layers size themselves from it) or dropped.
-Canvas_Mark :: struct {
+Recorder_Mark :: struct {
 	commands: int,
 	paints:   int,
 	bytes:    int,
@@ -990,13 +995,13 @@ Canvas_Mark :: struct {
 	clips:    int,
 }
 
-canvas_mark :: proc "contextless" (c: ^Recorder) -> Canvas_Mark {
+rec_mark :: proc "contextless" (c: ^Recorder) -> Recorder_Mark {
 	return {len(c.commands), len(c.paints), len(c.bytes), len(c.filters), len(c.runs), len(c.shapes), len(c.shape_words), len(c.clips)}
 }
 
 // Drops everything recorded since `m`. The render target must be the one
 // that was current at the mark.
-canvas_truncate :: proc(c: ^Recorder, m: Canvas_Mark) {
+rec_truncate :: proc(c: ^Recorder, m: Recorder_Mark) {
 	// Shrinking keeps the capacity.
 	resize(&c.commands, m.commands)
 	if m.commands > 0 {

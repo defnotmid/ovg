@@ -263,102 +263,7 @@ Positioned_Glyph :: struct {
 
 // ---- drawing ------------------------------------------------------------------------
 
-// Fills the glyph outlines: exact under any transform and any paint.
-// `scale` converts font units to pixels. Each glyph is the font's shape
-// (font_glyph_shape) drawn by coverage, all sharing one paint row, so a
-// run costs no outline work; a font that keeps no shapes (a layout's
-// instance) builds each glyph it draws into the frame, once for the call.
-// A feathered or aliased paint fills the outlines as one path instead
-// (`scratch`, reset here). Colour glyphs (COLR) draw their own colours,
-// `paint` standing for the text colour.
-fill_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, scratch: ^Path) {
-	clear(&c.frame_glyphs)
-	if paint.feather == 0 && paint.anti_alias {
-		nz := paint
-		nz.fill_rule = .Non_Zero
-		cmd, row := shape_paint(c, nz)
-		// Translucent text fills as one, as one outline path did: glyphs
-		// in white, tinted by the paint.
-		group: u32
-		if !paint_opaque(c, paint) {
-			group = row + 1
-			row = solid_paint(c, {1, 1, 1, 1})
-		}
-		if f.colr != nil {
-			sync.mutex_lock(&f.colr.lock)
-		}
-		if f.frame_shapes {
-			for g in glyphs {
-				if f.colr != nil && colr_draw_glyph(c, f, g, scale, paint) {
-					continue
-				}
-				if fg, ok := frame_glyph(c, f, g.glyph, false); ok {
-					push_words_at(c, cmd, fg, {scale, 0, 0, scale, g.x, g.y}, row, .Non_Zero, group)
-				}
-			}
-		} else {
-			for g in glyphs {
-				if f.colr != nil && colr_draw_glyph(c, f, g, scale, paint) {
-					continue
-				}
-				if s := kept_glyph_shape(f, g.glyph); s != nil {
-					push_shape_at(c, cmd, s, {scale, 0, 0, scale, g.x, g.y}, row, .Non_Zero, group)
-				}
-			}
-		}
-		if f.colr != nil {
-			sync.mutex_unlock(&f.colr.lock)
-		}
-		return
-	}
-	path_reset(scratch)
-	if f.colr != nil {
-		sync.mutex_lock(&f.colr.lock)
-		for g in glyphs {
-			if !colr_draw_glyph(c, f, g, scale, paint) {
-				font_glyph_path(f, g.glyph, g.x, g.y, scale, scratch)
-			}
-		}
-		sync.mutex_unlock(&f.colr.lock)
-	} else {
-		for g in glyphs {
-			font_glyph_path(f, g.glyph, g.x, g.y, scale, scratch)
-		}
-	}
-	if path_is_empty(scratch) {
-		return
-	}
-	paint := paint
-	paint.fill_rule = .Non_Zero
-	rec_fill_path(c, scratch, paint)
-}
 
-// Draws the glyphs' contours as hairlines `width` pixels wide whatever the
-// transform scales or turns (hairline_shape on each glyph's shape), all
-// sharing one paint row: text in an editor's outline view, without a
-// stroke to build. `scale` converts font units to pixels. A colour glyph
-// (COLR) draws its own outline, the one fonts give it for where colour
-// isn't drawn (none when it has none).
-hairline_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, width: f32) {
-	if !(width > 0) {
-		return
-	}
-	slot: Paint_Slot
-	if f.frame_shapes {
-		clear(&c.frame_glyphs)
-		for g in glyphs {
-			if fg, ok := frame_glyph(c, f, g.glyph, true); ok {
-				push_words_instance(c, fg, paint, width, {scale, 0, 0, scale, g.x, g.y}, &slot)
-			}
-		}
-		return
-	}
-	for g in glyphs {
-		if s := kept_glyph_shape(f, g.glyph); s != nil {
-			push_shape_instance(c, s, paint, width, {scale, 0, 0, scale, g.x, g.y}, &slot)
-		}
-	}
-}
 
 // A glyph of a font that keeps no shapes (Font.frame_shapes), built into
 // the frame's shape words for the draw call that met it first: its words
@@ -416,17 +321,6 @@ frame_glyph :: proc(c: ^Recorder, f: ^Font, g: Glyph_Index, outline: bool) -> (F
 	return fg, fg.words.count > 0
 }
 
-// Strokes the glyph outlines.
-stroke_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, scratch: ^Path) {
-	path_reset(scratch)
-	for g in glyphs {
-		font_glyph_path(f, g.glyph, g.x, g.y, scale, scratch)
-	}
-	if path_is_empty(scratch) {
-		return
-	}
-	rec_stroke_path(c, scratch, paint)
-}
 
 // The glyph's bounding box in font units (y up) at the font's instance.
 // False for empty glyphs.

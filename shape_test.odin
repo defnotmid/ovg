@@ -153,6 +153,7 @@ test_sw_fill_shape :: proc(t: ^testing.T) {
 	fill_shape(&c, &s, paint_color(rgb(255, 0, 0)), transform_translation(2, 5))
 	fill_shape(&c, &s, paint_color(rgb(0, 0, 255)), transform_translation(22.5, 5))
 	// Both instances share one command, each with its own paint row.
+	canvas_prepare(&c)
 	if d, ok := c.commands[len(c.commands) - 1].type.(Cmd_Draw_Shapes); testing.expect(t, ok) {
 		testing.expect_value(t, d.instances.count, 2)
 	}
@@ -287,7 +288,11 @@ test_sw_fill_shapes :: proc(t: ^testing.T) {
 				fill_shape(&c, &s, paint, l)
 			}
 		}
-		paints, instances = len(c.paints), len(c.shapes)
+		// Paint rows are the Scene's; instances, what recording it made
+		// (one off the target left out).
+		paints = len(c.build.scene.paints)
+		canvas_prepare(&c)
+		instances = len(c.shapes)
 		flush(&c)
 		return slice.clone(b.pixels), paints, instances
 	}
@@ -360,7 +365,11 @@ test_sw_paint_slots :: proc(t: ^testing.T) {
 				fill_shape(&c, r.shape, paint_list[r.paint], r.local, slot)
 			}
 		}
-		paints, instances = len(c.paints), len(c.shapes)
+		// Paint rows are the Scene's; instances, what recording it made
+		// (one off the target left out).
+		paints = len(c.build.scene.paints)
+		canvas_prepare(&c)
+		instances = len(c.shapes)
 		flush(&c)
 		return slice.clone(b.pixels), paints, instances
 	}
@@ -377,6 +386,21 @@ test_sw_paint_slots :: proc(t: ^testing.T) {
 		testing.expect_value(t, paints, 3 if how == 1 else 4)
 		testing.expect(t, slice.equal(each, pixels))
 	}
+}
+
+// The paint of the main draws' `k`th fill (the Scene a canvas builds).
+@(private = "file")
+slot_fill_paint :: proc(c: ^Canvas, k: int) -> Paint_Id {
+	n := 0
+	for d in c.build.segs[0] {
+		if f, ok := d.(Scene_Fill); ok {
+			if n == k {
+				return f.paint
+			}
+			n += 1
+		}
+	}
+	return 0
 }
 
 @(test)
@@ -416,11 +440,11 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 		slot: Paint_Slot
 		fill_shape(&c, &box, paint, slot = &slot)
 		fill_shape(&c, &box, paint, slot = &slot)
-		testing.expectf(t, len(c.paints) == 1, "change %d: %d rows before it", k, len(c.paints))
+		testing.expectf(t, len(c.build.scene.paints) == 1, "change %d: %d rows before it", k, len(c.build.scene.paints))
 		change(&c)
 		fill_shape(&c, &box, paint, slot = &slot)
-		testing.expectf(t, len(c.paints) == 2, "change %d: %d rows after it", k, len(c.paints))
-		testing.expect_value(t, c.shapes[2].paint, 1)
+		testing.expectf(t, len(c.build.scene.paints) == 2, "change %d: %d rows after it", k, len(c.build.scene.paints))
+		testing.expect_value(t, slot_fill_paint(&c, 2), 2)
 		flush(&c)
 	}
 	// Another target, and back.
@@ -432,18 +456,19 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	fill_shape(&c, &box, paint, slot = &slot)
 	set_render_target(&c, nil)
 	fill_shape(&c, &box, paint, slot = &slot)
-	testing.expect_value(t, len(c.paints), 3)
+	// A Scene paint row is the same whatever the target: one.
+	testing.expect_value(t, len(c.build.scene.paints), 1)
 	flush(&c)
 	// The next frame, and another canvas.
 	slot = {}
 	fill_shape(&c, &box, paint, slot = &slot)
 	flush(&c)
 	fill_shape(&c, &box, paint, slot = &slot)
-	testing.expect_value(t, len(c.paints), 1)
+	testing.expect_value(t, len(c.build.scene.paints), 1)
 	fill_shape(&d, &box, paint, slot = &slot)
-	testing.expect_value(t, len(d.paints), 1)
+	testing.expect_value(t, len(d.build.scene.paints), 1)
 	fill_shape(&c, &box, paint, slot = &slot)
-	testing.expect_value(t, len(c.paints), 2)
+	testing.expect_value(t, len(c.build.scene.paints), 2)
 	// An image's info changing: an image paint's row bakes in its flags
 	// and format.
 	{
@@ -452,7 +477,7 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 		islot: Paint_Slot
 		for k in 0 ..< 3 {
 			fill_shape(&c, &box, ip, slot = &islot)
-			before := len(c.paints)
+			before := len(c.build.scene.paints)
 			switch k {
 			case 0:
 				realloc_image(&c, img2, 4, 4, .RGBA16F)
@@ -463,7 +488,7 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 				delete_image(&c, gone)
 			}
 			fill_shape(&c, &box, ip, slot = &islot)
-			testing.expectf(t, len(c.paints) == before + 1, "image change %d: %d rows, %d before", k, len(c.paints), before)
+			testing.expectf(t, len(c.build.scene.paints) == before + 1, "image change %d: %d rows, %d before", k, len(c.build.scene.paints), before)
 		}
 		delete_image(&c, img2)
 		flush(&c)
@@ -480,7 +505,7 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 		canvas_init(&g, software_backend(&b))
 		set_size(&g, 20, 20)
 		fill_shape(&g, &box, paint, slot = &gs)
-		testing.expect_value(t, len(g.paints), 1)
+		testing.expect_value(t, len(g.build.scene.paints), 1)
 		flush(&g)
 		canvas_destroy(&g)
 	}
@@ -495,7 +520,7 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	slot = {}
 	fill_shape(&e, &box, paint, slot = &slot)
 	fill_shape(&f, &box, paint, slot = &slot)
-	testing.expect_value(t, len(f.paints), 1)
+	testing.expect_value(t, len(f.build.scene.paints), 1)
 	flush(&e)
 	flush(&f)
 	// Truncating drops the rows after the mark.
@@ -504,8 +529,8 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	fill_shape(&c, &box, paint, slot = &slot)
 	canvas_truncate(&c, m)
 	fill_shape(&c, &box, paint, slot = &slot)
-	testing.expect_value(t, len(c.paints), 1)
-	testing.expect_value(t, c.shapes[0].paint, 0)
+	testing.expect_value(t, len(c.build.scene.paints), 1)
+	testing.expect_value(t, slot_fill_paint(&c, 0), 1)
 	flush(&c)
 	flush(&d)
 }
@@ -570,9 +595,10 @@ test_sw_fill_markers :: proc(t: ^testing.T) {
 	// square; the marker off the target is left out.
 	scale(&c, 2, 2)
 	points := [?]Vec2{{6.25, 7.5}, {8.75, 7.5}, {100, 100}}
-	paints := len(c.paints)
+	paints := len(c.build.scene.paints)
 	fill_markers(&c, .Circle, 5, 0, paint_color(rgb(0, 0, 255)), points[:])
-	testing.expect_value(t, len(c.paints) - paints, 1)
+	testing.expect_value(t, len(c.build.scene.paints) - paints, 1)
+	canvas_prepare(&c)
 	if d, ok := c.commands[len(c.commands) - 1].type.(Cmd_Draw_Shapes); testing.expect(t, ok) {
 		testing.expect_value(t, d.instances.count, 2)
 		testing.expect(t, d.group != 0)
@@ -608,9 +634,10 @@ test_sw_draw_markers :: proc(t: ^testing.T) {
 	// Squares filled white and outlined blue 2 px in one call (one group,
 	// two paint rows): every outline over every fill, the second square's
 	// outline over the first's fill where they overlap.
-	paints := len(c.paints)
+	paints := len(c.build.scene.paints)
 	draw_markers(&c, .Square, 6, 2, paint_color(rgb(255, 255, 255)), paint_color(rgb(0, 0, 255)), []Vec2{{12, 15}, {20, 15}})
-	testing.expect_value(t, len(c.paints) - paints, 2)
+	testing.expect_value(t, len(c.build.scene.paints) - paints, 2)
+	canvas_prepare(&c)
 	if d, ok := c.commands[len(c.commands) - 1].type.(Cmd_Draw_Shapes); testing.expect(t, ok) {
 		testing.expect_value(t, d.instances.count, 2)
 	}

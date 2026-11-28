@@ -11,7 +11,8 @@ import cv "deps:ocurves"
 // What this path can't yet draw exactly is rejected whole, before anything
 // is recorded, rather than drawn approximately: a Porter-Duff operation
 // with a mask, clips directly inside a knockout group, motion and filters
-// inside a non-isolated, knockout or Porter-Duff group, programs and
+// inside a non-isolated, knockout or Porter-Duff group (and motion on a
+// glyph run under a Porter-Duff operation), programs and
 // external calls inside a layer, and the pattern cases listed at
 // scene_record_supported. Non-isolated and knockout groups are
 // drawn as scene_group and scene_knockout say. A layer or a run
@@ -36,7 +37,7 @@ import cv "deps:ocurves"
 // the draws; programs and external calls are recorded at their place.
 
 // What recording a scene works in, kept by the caller across scenes, and
-// the per-render images and shapes it made, released by
+// the per-render images it made, released by
 // `scene_renderer_release` once the canvas has flushed.
 Scene_Renderer :: struct {
 	path:      Path,
@@ -46,8 +47,9 @@ Scene_Renderer :: struct {
 	operands:  [dynamic]Bool_Operand,
 	booleans:  Bool_Scratch,
 	images:    [dynamic]Image_Id,
+	// Each image's size in pixels, which its paints' transforms map from.
+	sizes:     [dynamic][2]u32,
 	made:      [dynamic]Image_Id,
-	shapes:    [dynamic]Shape,
 	rgba:      [dynamic]u8,
 	// Per open Layer_Push, the mask its pop draws (0: none).
 	layer_masks: [dynamic]Mask_Id,
@@ -89,8 +91,9 @@ Scene_Renderer :: struct {
 
 @(private)
 Scene_Glyph_Words :: struct {
-	glyph: Frame_Glyph,
-	built: bool,
+	// A fill's words, and a hairline's.
+	glyph: [2]Frame_Glyph,
+	built: [2]bool,
 }
 
 // A pattern cell's tile: its image and size in pixels, and the map from
@@ -108,8 +111,8 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 	r.paths = make([dynamic]Path, allocator)
 	r.operands = make([dynamic]Bool_Operand, allocator)
 	r.images = make([dynamic]Image_Id, allocator)
+	r.sizes = make([dynamic][2]u32, allocator)
 	r.made = make([dynamic]Image_Id, allocator)
-	r.shapes = make([dynamic]Shape, allocator)
 	r.rgba = make([dynamic]u8, allocator)
 	r.layer_masks = make([dynamic]Mask_Id, allocator)
 	r.pushed_layer = make([dynamic]bool, allocator)
@@ -132,8 +135,8 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 	delete(r.operands)
 	bool_scratch_destroy(&r.booleans)
 	delete(r.images)
+	delete(r.sizes)
 	delete(r.made)
-	delete(r.shapes)
 	delete(r.rgba)
 	delete(r.layer_masks)
 	delete(r.pushed_layer)
@@ -144,16 +147,12 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 }
 
 // Frees what recording a scene made for one render (images for borrowed
-// views, hairline outlines): call it after the canvas has flushed.
+// views): call it after the canvas has flushed.
 scene_renderer_release :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 	for id in r.made {
 		delete_image(c, id)
 	}
 	clear(&r.made)
-	for &s in r.shapes {
-		shape_destroy(&s)
-	}
-	clear(&r.shapes)
 }
 
 // Checks `s`, then records it onto `c` through `ls` (begun and ended here,
@@ -181,14 +180,19 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 		}
 	}
 	clear(&r.images)
+	clear(&r.sizes)
 	for img, i in s.images {
 		switch v in img {
 		case Image_Id:
 			append(&r.images, v)
+			info, _ := image_info(c, v)
+			append(&r.sizes, [2]u32{info.width, info.height})
 		case Pixel_View:
 			append(&r.images, scene_upload(r, c, v, reads[i]))
+			append(&r.sizes, [2]u32{v.width, v.height})
 		case Frame_Image:
 			append(&r.images, Image_Id{})
+			append(&r.sizes, [2]u32{v.width, v.height})
 		}
 	}
 	r.reads = reads
@@ -214,6 +218,14 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 		}
 	}
 	rec_layer_stack_begin(ls, c, c.width, c.height, nil, root)
+	// A frame that starts by clearing all of its target says every pixel:
+	// its root replaces the screen, rather than composite over the last
+	// frame's pixels there (a clear lands in the root, not on the screen).
+	if root && s.main.count > 0 {
+		if cl, ok := s.draws[s.main.start].(Scene_Clear); ok && cl.rect[0] <= 0 && cl.rect[1] <= 0 && cl.rect[2] >= i32(c.width) && cl.rect[3] >= i32(c.height) {
+			ls.root_replaces = true
+		}
+	}
 	save(c)
 	clear(&r.layer_masks)
 	clear(&r.pushed_layer)
@@ -286,7 +298,9 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 		if inside > 0 && l.blend.op != .Source_Over {
 			return {.Unsupported, .Draws, k}
 		}
-		if l.motion != 0 && (passes > 0 || l.blend.op != .Source_Over) {
+		// A run under a Porter-Duff operation is drawn into an image first.
+		_, run := d.(Scene_Glyphs)
+		if l.motion != 0 && (passes > 0 || run && l.blend.op != .Source_Over) {
 			return {.Unsupported, .Draws, k}
 		}
 		#partial switch v in d {
@@ -570,7 +584,8 @@ scene_canvas_paint :: proc(r: ^Scene_Renderer, s: ^Scene, id: Paint_Id, draw: Tr
 		// Inside an uncoloured cell: coverage only, in white; a stencil
 		// image (Alpha8) keeps its alpha.
 		if ip, is_image := s.paints[id - 1].(Scene_Image_Paint); is_image {
-			p = paint_image_tint(r.images[ip.image - 1], 0, 0, 1, 1, 0, {1, 1, 1, 1})
+			size := r.sizes[ip.image - 1]
+			p = paint_image_tint(r.images[ip.image - 1], 0, 0, f32(size.x), f32(size.y), 0, {1, 1, 1, 1})
 			p.transform = into(r, s, ip.transform, draw)
 			return p
 		}
@@ -595,7 +610,8 @@ scene_canvas_paint :: proc(r: ^Scene_Renderer, s: ^Scene, id: Paint_Id, draw: Tr
 		turn := transform_multiply(transform_multiply(transform_translation(-v.center.x, -v.center.y), transform_rotation(v.angle)), transform_translation(v.center.x, v.center.y))
 		p.transform = transform_multiply(turn, into(r, s, v.transform, draw))
 	case Scene_Image_Paint:
-		p = paint_image_tint(r.images[v.image - 1], 0, 0, 1, 1, 0, scene_color(v.tint))
+		size := r.sizes[v.image - 1]
+		p = paint_image_tint(r.images[v.image - 1], 0, 0, f32(size.x), f32(size.y), 0, scene_color(v.tint))
 		p.transform = into(r, s, v.transform, draw)
 	case Scene_Pattern_Paint:
 		// The tile repeating, from its pixels to the device, then into the
@@ -671,14 +687,12 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				}
 				scene_path_into(s, st.path, &r.path)
 				if style.hairline {
-					// A hairline's width is in device pixels: its outline in
-					// device space.
-					reset_transform(c)
-					scene_path_into(s, st.path, &r.path, t)
-					p = scene_canvas_paint(r, s, st.paint, TRANSFORM_IDENTITY)
-					if sh, ok := shape_from_path(&r.path, outline = true); ok {
-						append(&r.shapes, sh)
-						rec_hairline_shape(c, &r.shapes[len(r.shapes) - 1], p, style.width)
+					// The path's outline as words of the frame, built once a
+					// record in the path's units; the width is in device
+					// pixels whatever the transform does.
+					set_transform(c, t)
+					if fg, ok := scene_path_words(r, c, s, st.path, true); ok && style.width > 0 {
+						push_words_instance(c, fg, p, style.width, TRANSFORM_IDENTITY)
 					}
 					return
 				}
@@ -812,6 +826,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				scene_bounded_end(r, c, ls, op)
 			}
 		case Scene_Program:
+			scene_frame_image(r, c, ls, s, v.target)
 			channels: [PROGRAM_MAX_CHANNELS]Image_Id
 			for ch, i in v.channels {
 				if ch != 0 {
@@ -822,6 +837,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 		case Scene_External:
 			rec_run_external(c, v.fn, v.user)
 		case Scene_Image_Filter:
+			scene_frame_image(r, c, ls, s, v.target)
 			rec_filter_image(c, r.images[v.target - 1], v.filter, r.images[v.source - 1])
 		case Target_Push:
 			scene_target_begin(r, c, ls, s, v.image)
@@ -840,6 +856,18 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			rec_layer_backdrop_blur(ls, c, &r.path, v.sigma)
 			restore(c)
 		}
+	}
+}
+
+// Frame image `id`, made now if no bracket drew it yet (a program or an
+// image filter writes it first): transparent, as a bracket's first is.
+@(private = "file")
+scene_frame_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
+	k := int(id) - 1
+	if _, made := s.images[k].(Frame_Image); made && !image_id_valid(r.images[k]) {
+		scene_target_begin(r, c, ls, s, id)
+		restore(c)
+		layer_offscreen_end(ls, c)
 	}
 }
 
@@ -867,29 +895,41 @@ scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 	reset_scissor(c)
 }
 
-// Glyph path `id` (a path, not a kept shape) as words of the frame, built
-// once a record as a font that keeps no shapes builds its glyphs
-// (frame_glyph): in the glyph's units, at the glyphs' default tolerance.
+// Path `id` (not a kept shape) as words of the frame, built once a record
+// as a font that keeps no shapes builds its glyphs (frame_glyph): in the
+// path's units, at the default tolerance (1/4096 of each curve's size);
+// its fill's pieces, or with `outline` a hairline's contours (a grid,
+// without search).
 @(private = "file")
-scene_glyph_words :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Path_Id) -> (Frame_Glyph, bool) {
+scene_path_words :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Path_Id, outline: bool) -> (Frame_Glyph, bool) {
 	if len(r.glyph_words) != len(s.paths) {
 		r.glyph_words = make([]Scene_Glyph_Words, len(s.paths), context.temp_allocator)
 	}
 	gw := &r.glyph_words[id - 1]
-	if !gw.built {
-		gw.built = true
+	k := 1 if outline else 0
+	if !gw.built[k] {
+		gw.built[k] = true
 		scene_path_into(s, id, &r.glyph)
 		b := &c.scratch.builder
 		shape_builder_reset(b)
 		b.tol = 0
+		b.outline = outline
 		shape_add_path(b, &r.glyph)
 		start := len(c.shape_words)
-		if origin, extent, ok := cv.pieces_append(b, &c.shape_words); ok {
+		origin: [2]f32
+		extent: f32
+		ok: bool
+		if outline {
+			origin, extent, ok = cv.build_append(b, &c.shape_words, search = false)
+		} else {
+			origin, extent, ok = cv.pieces_append(b, &c.shape_words)
+		}
+		if ok {
 			words := c.shape_words[start:]
-			gw.glyph = {words = {u32(start), u32(len(words))}, local = {extent, 0, 0, extent, origin.x, origin.y}, bounds = words_bounds(words)}
+			gw.glyph[k] = {words = {u32(start), u32(len(words))}, local = {extent, 0, 0, extent, origin.x, origin.y}, bounds = words_bounds(words)}
 		}
 	}
-	return gw.glyph, gw.glyph.words.count > 0
+	return gw.glyph[k], gw.glyph[k].words.count > 0
 }
 
 // Motion blur: a draw with motion `m` starts a surface where the motion
@@ -1400,7 +1440,7 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 				local := s.transforms[gl.transform - 1]
 				if sh := s.paths[gl.path - 1].shape; sh != nil {
 					push_shape_at(c, cmd, sh, local, row, .Non_Zero, group)
-				} else if fg, ok := scene_glyph_words(r, c, s, gl.path); ok {
+				} else if fg, ok := scene_path_words(r, c, s, gl.path, false); ok {
 					push_words_at(c, cmd, fg, local, row, .Non_Zero, group)
 				}
 			}

@@ -834,6 +834,7 @@ test_layout_instance :: proc(t: ^testing.T) {
 		defer sw_close(&b)
 		draw(&a, &l, hairline)
 		draw(&b, &la, hairline)
+		canvas_prepare(&a.canvas)
 		// Each glyph with an outline draws from frame words, built once
 		// per distinct glyph.
 		inked, unique, framed, built := 0, 0, 0, 0
@@ -1056,8 +1057,10 @@ test_layer_backdrop_blur :: proc(t: ^testing.T) {
 	edge := px(&s, 0, 38)
 	testing.expect(t, edge.r > 0 && edge.r < 200 && edge.a == 255)
 
+	// Without root_layer too: the frame's Scene draws in a root layer
+	// wherever a backdrop is read.
 	frame(c, &ls, &p, false)
-	testing.expect_value(t, px(&s, 32, 20), [4]u8{0, 0, 0, 255})
+	testing.expect_value(t, px(&s, 32, 20), mid)
 }
 
 // A layer with only an opacity over shapes draws as one group: the shapes
@@ -1083,6 +1086,7 @@ test_layer_opacity_group :: proc(t: ^testing.T) {
 	fill_path(c, &p, paint_color(rgb(0, 0, 255)))
 	layer_pop(&ls, c)
 	layer_stack_end(&ls, c)
+	canvas_prepare(c)
 	d, ok := c.commands[len(c.commands) - 1].type.(Cmd_Draw_Shapes)
 	testing.expect(t, ok && d.group != 0 && d.instances.count == 2)
 	flush(c)
@@ -1136,6 +1140,7 @@ test_layer_opacity_group :: proc(t: ^testing.T) {
 	}
 	for n in ([2]int{copies - 1, copies}) {
 		draw(c, &ls, &red, n)
+		canvas_prepare(c)
 		grouped := false
 		for cmd in c.commands {
 			if shapes, is_shapes := cmd.type.(Cmd_Draw_Shapes); is_shapes && shapes.group != 0 {
@@ -1901,6 +1906,7 @@ test_sw_feather_eases :: proc(t: ^testing.T) {
 	paint := paint_color(WHITE)
 	paint.feather = 4
 	fill_shape(c, &shape, paint)
+	canvas_prepare(c)
 	inst := c.shapes[0]
 	flush(c)
 	u, v := instance_footprint(inst)
@@ -1913,6 +1919,7 @@ test_sw_feather_eases :: proc(t: ^testing.T) {
 	}
 	clear_rect(c, 0, 0, 64, 64, TRANSPARENT)
 	hairline_shape(c, &shape, paint, 1.5)
+	canvas_prepare(c)
 	hl := c.shapes[0]
 	flush(c)
 	hu, hv := instance_footprint(hl)
@@ -1951,11 +1958,13 @@ test_layer_group_hairlines :: proc(t: ^testing.T) {
 	layer_push(&ls, c, {opacity = 0.5})
 	hairline_shape(c, &shape, paint_color(WHITE), 1)
 	layer_pop(&ls, c)
+	canvas_prepare(c)
 	testing.expect_value(t, groups(c), 0)
 	layer_push(&ls, c, {opacity = 0.5})
 	fill_shape(c, &shape, paint_color(WHITE))
 	fill_shape(c, &shape, paint_color(WHITE), transform_translation(4, 4))
 	layer_pop(&ls, c)
+	canvas_prepare(c)
 	testing.expect_value(t, groups(c), 1)
 	layer_stack_end(&ls, c)
 	flush(c)
@@ -2007,6 +2016,7 @@ test_sw_coverage_edge_cases :: proc(t: ^testing.T) {
 	ep.fill_rule = .Even_Odd
 	clear_rect(c, 0, 0, 32, 32, BLACK)
 	fill_shape(c, &shape, ep)
+	canvas_prepare(c)
 	inst := c.shapes[0]
 	flush(c)
 	u, v := instance_footprint(inst)
@@ -2423,15 +2433,16 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 		layer_stack_end(ls, c)
 		flush(c)
 	}
-	// Bytes pooled after each frame against what each frame used.
+	// Bytes pooled after each frame against what each frame used (the
+	// pools of the layer stack the canvas records with).
 	most_held, most_used := 0, 0
 	for f in 0 ..< 40 {
 		frame(&ls, c, &p, f32(f) * 2, f32(f), 20 + f32(f) * 4, 16 + f32(f) * 3)
 		held, used := 0, 0
-		for l in ls.pool {
+		for l in c.build.layers.pool {
 			n := int(l.w * l.h * 4)
 			held += n
-			if l.last_used == ls.frame {
+			if l.last_used == c.build.layers.frame {
 				used += n
 			}
 		}
@@ -2443,22 +2454,22 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 	frame(&ls, c, &p, 10, 10, 60, 40)
 	// An image the layer used (not one the moving layer left).
 	id: Image_Id
-	for l in ls.pool {
-		if l.last_used == ls.frame {
+	for l in c.build.layers.pool {
+		if l.last_used == c.build.layers.frame {
 			id = l.id
 		}
 	}
 	frame(&ls, c, &p, 0, 0, 0, 0)
 	frame(&ls, c, &p, 10, 10, 60, 40)
 	found := false
-	for l in ls.pool {
+	for l in c.build.layers.pool {
 		found ||= l.id == id
 	}
 	testing.expect(t, found, "a layer missing for one frame lost its image")
 	frame(&ls, c, &p, 0, 0, 0, 0)
 	frame(&ls, c, &p, 0, 0, 0, 0)
 	frame(&ls, c, &p, 0, 0, 0, 0)
-	testing.expectf(t, len(ls.pool) == 0, "%d images kept after three frames with no layer", len(ls.pool))
+	testing.expectf(t, len(c.build.layers.pool) == 0, "%d images kept after three frames with no layer", len(c.build.layers.pool))
 }
 
 // The frame's glyph table: a kept shape's draws at one phase (to 1/1024 px)

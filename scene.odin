@@ -97,9 +97,10 @@ Scene_Conic :: struct {
 	stops:     Range,
 }
 
-// An image over the unit square of its transform's space (image to paint
-// space), sampled as `sampling` says and multiplied by `tint`
-// (premultiplied).
+// An image over its own pixels (0 to its width and height) in its
+// transform's space, the transform taking image pixels to the device (so a
+// 1:1 draw is a whole-pixel translation), sampled as `sampling` says and
+// multiplied by `tint` (premultiplied).
 Scene_Image_Paint :: struct {
 	image:     Scene_Image_Id,
 	transform: Transform_Id,
@@ -306,9 +307,9 @@ Target_Push :: struct {
 Target_Pop :: struct {}
 
 // A registered program run into `target` (a store image, RGBA8 or
-// RGBA16F) at its place in the draw list, as run_program: its uniform
-// block a range of `bytes`, its channels Scene images (0: none). Clips,
-// transforms and layers don't apply to it.
+// RGBA16F, or a frame image) at its place in the draw list, as
+// run_program: its uniform block a range of `bytes`, its channels Scene
+// images (0: none). Clips, transforms and layers don't apply to it.
 Scene_Program :: struct {
 	program:  Program_Id,
 	target:   Scene_Image_Id,
@@ -339,9 +340,10 @@ Scene_Markers :: struct {
 	using look: Scene_Look,
 }
 
-// `filter(source)` written into `target`, store images of one size and
-// format, at its place in the draw list, as filter_image. The filter's own
-// second input, if it has one, is a store image too.
+// `filter(source)` written into `target`, images of one size and format
+// (a target a store or frame image), at its place in the draw list, as
+// filter_image. The filter's own second input, if it has one, is a store
+// image.
 Scene_Image_Filter :: struct {
 	target: Scene_Image_Id,
 	source: Scene_Image_Id,
@@ -588,7 +590,9 @@ scene_add_filter :: proc(s: ^Scene, f: Filter, images: []Scene_Image_Id = nil) -
 		refs       = {u32(len(s.filter_refs)), u32(len(f.merge_refs))},
 		values     = {u32(len(s.filter_values)), u32(len(f.values))},
 		images     = {u32(len(s.filter_images)), u32(len(images))},
-		region     = f.region,
+		// By field: the compiler takes a whole copy out of a filter (which
+		// holds the caller's slices) as keeping a reference.
+		region     = {f.region.units, f.region.x, f.region.y, f.region.w, f.region.h, {f.region.bbox.x, f.region.bbox.y, f.region.bbox.w, f.region.bbox.h}},
 		srgb       = f.srgb,
 	}
 	append(&s.filter_primitives, ..f.primitives)
@@ -885,12 +889,14 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 		}
 		return .None
 	}
-	stored :: proc(s: ^Scene, id: Scene_Image_Id) -> Scene_Error {
+	// An image a program or filter writes: a store or frame image (a
+	// frame image is drawn once written).
+	writes :: proc(s: ^Scene, id: Scene_Image_Id) -> Scene_Error {
 		if e := handle(u32(id), len(s.images), true); e != .None {
 			return e
 		}
-		_, ok := s.images[id - 1].(Image_Id)
-		return .None if ok else .Misplaced
+		_, view := s.images[id - 1].(Pixel_View)
+		return .Misplaced if view else .None
 	}
 	// The pushes open, innermost last: a pop must close the last one.
 	Open :: enum u8 {Clip, Layer, Target}
@@ -947,9 +953,9 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				}
 			}
 		case Scene_Image_Filter:
-			e = .Misplaced if !is_main else stored(s, d.target)
+			e = .Misplaced if !is_main else writes(s, d.target)
 			if e == .None {
-				e = stored(s, d.source)
+				e = handle(u32(d.source), len(s.images), true)
 			}
 			if e == .None && d.source == d.target {
 				e = .Misplaced
@@ -959,6 +965,9 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			}
 			if e == .None && state[d.target - 1] == 1 {
 				e = .Dependency_Order
+			}
+			if e == .None {
+				state[d.target - 1] = 2
 			}
 		case Scene_Backdrop_Blur:
 			e = .Misplaced if !is_main else handle(u32(d.path), len(s.paths), true)
@@ -1009,9 +1018,7 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				e = handle(u32(d.target), len(s.images), true)
 			}
 			if e == .None {
-				if _, stored := s.images[d.target - 1].(Image_Id); !stored {
-					e = .Misplaced
-				}
+				e = writes(s, d.target)
 			}
 			if e == .None && int(d.uniforms.start) + int(d.uniforms.count) > len(s.bytes) {
 				e = .Range_Out_Of_Bounds
@@ -1029,6 +1036,9 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				if e == .None {
 					e = reads(s, ch, state)
 				}
+			}
+			if e == .None {
+				state[d.target - 1] = 2
 			}
 		case Scene_External:
 			e = .Misplaced if !is_main else .Missing_Handle if d.fn == nil else .None

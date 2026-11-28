@@ -243,6 +243,7 @@ test_shape_levels_frame :: proc(t: ^testing.T) {
 	translate(&c, 8, 8)
 	scale(&c, 4, 4)
 	fill_path(&c, &p, paint_color(BLACK))
+	canvas_prepare(&c)
 	testing.expect_value(t, len(c.shapes), 1)
 	// The same curves built alone: the frame holds just their words.
 	b: Shape_Builder
@@ -290,12 +291,13 @@ test_shape_levels_layer :: proc(t: ^testing.T) {
 		for _ in 0 ..< copies {
 			fill_shape(&c, &s, paint_color(BLACK), {scale, 0, 0, scale, 32, 32})
 		}
+		layer_pop(&ls, &c)
+		layer_stack_end(&ls, &c)
+		canvas_prepare(&c)
 		words := 0
 		for inst in c.shapes {
 			words += len(instance_words(inst, c.shape_words[:]))
 		}
-		layer_pop(&ls, &c)
-		layer_stack_end(&ls, &c)
 		grouped := false
 		for cmd in c.commands {
 			if d, is_shapes := cmd.type.(Cmd_Draw_Shapes); is_shapes && d.group != 0 {

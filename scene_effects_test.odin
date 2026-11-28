@@ -287,7 +287,7 @@ test_scene_program_external :: proc(t: ^testing.T) {
 	col := [4]f32{0, 1, 0, 1}
 	scene_draw(&s, Scene_Program{program = prog, target = img, uniforms = scene_add_bytes(&s, slice.to_bytes(col[:]))})
 	scene_draw(&s, Scene_External{effects_external, &probe})
-	stretch := scene_add_transform(&s, {2, 0, 0, 2, 0, 0})
+	stretch := scene_add_transform(&s, {2, 0, 0, 2, 0, 0}) // 2 x 1 pixels onto 4 x 2
 	paint := scene_add_paint(&s, Scene_Image_Paint{image = img, transform = stretch, tint = {1, 1, 1, 1}, sampling = .Nearest})
 	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {4, 0}, {4, 2}, {0, 2}}), transform = id, look = scene_look(paint)})
 	p := effects_record(&scene_t, &s)
@@ -431,7 +431,7 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 	ident := scene_add_transform(&s, TRANSFORM_IDENTITY)
 	src, dst := scene_add_image(&s, s_src), scene_add_image(&s, s_dst)
 	scene_draw(&s, Scene_Image_Filter{dst, src, Gaussian_Blur{1.5}})
-	ground := scene_add_paint(&s, Scene_Image_Paint{image = dst, transform = scene_add_transform(&s, {W, 0, 0, H, 0, 0}), tint = {1, 1, 1, 1}})
+	ground := scene_add_paint(&s, Scene_Image_Paint{image = dst, transform = scene_add_transform(&s, {W / 16.0, 0, 0, H / 16.0, 0, 0}), tint = {1, 1, 1, 1}})
 	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = ident, look = scene_look(ground)})
 	red := scene_add_paint(&s, Scene_Solid{{0.8, 0, 0, 0.8}})
 	blue := scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}})
@@ -456,8 +456,7 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 	path_rect(&q, 0, 0, W, H)
 	path_reset(&q)
 	path_rect(&q, 0, 0, W, H)
-	gp := paint_image_tint(c_dst, 0, 0, 1, 1, 0, {1, 1, 1, 1})
-	gp.transform = {W, 0, 0, H, 0, 0}
+	gp := paint_image_tint(c_dst, 0, 0, W, H, 0, {1, 1, 1, 1})
 	fill_path(c, &q, gp)
 	save(c)
 	set_global_alpha(c, 0.75)
@@ -512,8 +511,8 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 	store := scene_add_image(&s, s_store)
 	red := scene_look(scene_add_paint(&s, Scene_Solid{{0.9, 0.1, 0.1, 0.9}}))
 	green := scene_look(scene_add_paint(&s, Scene_Solid{{0, 0.6, 0, 0.6}}))
-	tile_paint := scene_look(scene_add_paint(&s, Scene_Image_Paint{image = tile, transform = scene_add_transform(&s, {8, 0, 0, 8, 0, 0}), sampling = .Nearest, repeat = {.X, .Y}, tint = {1, 1, 1, 1}}))
-	store_paint := scene_look(scene_add_paint(&s, Scene_Image_Paint{image = store, transform = scene_add_transform(&s, {24, 0, 0, 24, 20, 4}), tint = {1, 1, 1, 1}}))
+	tile_paint := scene_look(scene_add_paint(&s, Scene_Image_Paint{image = tile, transform = id, sampling = .Nearest, repeat = {.X, .Y}, tint = {1, 1, 1, 1}}))
+	store_paint := scene_look(scene_add_paint(&s, Scene_Image_Paint{image = store, transform = scene_add_transform(&s, {2, 0, 0, 2, 20, 4}), tint = {1, 1, 1, 1}}))
 	scene_draw(&s, Target_Push{tile})
 	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, tri[:]), transform = id, look = red})
 	scene_draw(&s, Target_Pop{})
@@ -551,10 +550,8 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 	set_render_target(c, c_store)
 	fill(c, &q, disc[:], redp)
 	set_render_target(c, nil)
-	tp := paint_image_tint(img, 0, 0, 1, 1, 0, {1, 1, 1, 1})
-	tp.transform = {8, 0, 0, 8, 0, 0}
-	sp := paint_image_tint(c_store, 0, 0, 1, 1, 0, {1, 1, 1, 1})
-	sp.transform = {24, 0, 0, 24, 20, 4}
+	tp := paint_image_tint(img, 0, 0, 8, 8, 0, {1, 1, 1, 1})
+	sp := paint_image_tint(c_store, 20, 4, 24, 24, 0, {1, 1, 1, 1})
 	fill(c, &q, left[:], tp)
 	fill(c, &q, right[:], sp)
 	set_render_target(c, img)
@@ -565,8 +562,8 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 	set_render_target(c, nil)
 	save(c)
 	translate(c, 0, 16)
-	tp.transform = {8, 0, 0, 8, 0, -16}
-	sp.transform = {24, 0, 0, 24, 20, -12}
+	tp.transform = transform_translation(0, -16)
+	sp.transform = transform_translation(0, -16)
 	fill(c, &q, {{0, 0}, {20, 0}, {20, 16}, {0, 16}}, tp)
 	fill(c, &q, {{20, 0}, {40, 0}, {40, 16}, {20, 16}}, sp)
 	restore(c)
@@ -642,4 +639,34 @@ test_scene_targets_rejected :: proc(t: ^testing.T) {
 	id, square, frame, reader = begin(&s)
 	s.paints[reader.paint - 1] = Scene_Image_Paint{image = frame, transform = id, sampling = .Area, tint = {1, 1, 1, 1}}
 	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Images, 0})
+}
+
+// A frame drawn in a root layer (a blend mode reads its backdrop) that
+// starts by clearing all of its target replaces the screen: drawn twice, it
+// shows the same pixels, not the second over the first.
+@(test)
+test_canvas_root_frame_replaces :: proc(t: ^testing.T) {
+	W, H :: 24, 16
+	tg: Effects_Target
+	effects_open(&tg, W, H)
+	defer effects_close(&tg)
+	c := &tg.canvas
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	frames: [2][W * H * 4]u8
+	for &f in frames {
+		clear_rect(c, 0, 0, W, H, TRANSPARENT)
+		path_reset(&p)
+		path_rect(&p, 2, 2, 12, 10)
+		fill_path(c, &p, paint_color({1, 0.5, 0, 0.5}))
+		layer_push(&tg.layers, c, {blend = .Multiply})
+		path_reset(&p)
+		path_rect(&p, 8, 4, 12, 10)
+		fill_path(c, &p, paint_color({0, 0.5, 1, 0.75}))
+		layer_pop(&tg.layers, c)
+		flush(c)
+		copy(f[:], tg.backend.pixels)
+	}
+	testing.expect(t, frames[0] == frames[1], "the second frame drew over the first")
 }

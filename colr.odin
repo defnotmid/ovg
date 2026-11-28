@@ -168,7 +168,7 @@ font_glyph_is_colour :: proc(f: ^Font, g: Glyph_Index) -> bool {
 // units to pixels; `fg` is the text's paint (palette index 0xFFFF). The
 // caller holds `cl.lock`.
 @(private)
-colr_draw_glyph :: proc(c: ^Recorder, f: ^Font, g: Positioned_Glyph, em: f32, fg: Paint) -> bool {
+colr_draw_glyph :: proc(c: ^Canvas, f: ^Font, g: Positioned_Glyph, em: f32, fg: Paint) -> bool {
 	cl := f.colr
 	info := colr_glyph(cl, g.glyph)
 	if !info.colour {
@@ -208,12 +208,13 @@ colr_draw_glyph :: proc(c: ^Recorder, f: ^Font, g: Positioned_Glyph, em: f32, fg
 		if fill.glyph >= 0 {
 			// Shape units are font units with y down; the layer's
 			// transform is in font units with y up.
-			if f.frame_shapes {
-				if fg, ok := frame_glyph(c, f, Glyph_Index(fill.glyph), false); ok {
-					push_words_instance(c, fg, paint, 0, {1, 0, 0, -1, 0, 0})
-				}
-			} else if s := kept_glyph_shape(f, Glyph_Index(fill.glyph)); s != nil {
-				rec_fill_shape(c, s, paint, {1, 0, 0, -1, 0, 0})
+			// A run of the one glyph (a font that keeps no shapes builds it as
+			// its text does).
+			if id := b_glyph_path(c, f, Glyph_Index(fill.glyph)); id != 0 {
+				b_sync(c)
+				start := len(c.build.scene.glyphs)
+				append(&c.build.scene.glyphs, Scene_Glyph{id, b_transform(c, {1, 0, 0, -1, 0, 0})})
+				b_glyph_run(c, start, b_look(c, b_paint(c, paint)))
 			}
 			continue
 		}
@@ -222,7 +223,7 @@ colr_draw_glyph :: proc(c: ^Recorder, f: ^Font, g: Positioned_Glyph, em: f32, fg
 		path_reset(p)
 		b := info.clip
 		path_rect(p, b[0], b[1], b[2] - b[0], b[3] - b[1])
-		rec_fill_path(c, p, paint)
+		fill_path(c, p, paint)
 	}
 	if info.has_clip {
 		restore(c)

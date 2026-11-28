@@ -114,7 +114,7 @@ Layer_Stand_In :: struct {
 @(private)
 Layer_Frame :: struct {
 	// The canvas before the push: what was recorded since is the layer's.
-	mark:       Canvas_Mark,
+	mark:       Recorder_Mark,
 	// The first command drawn into the layer (after its target switch).
 	content:    int,
 	// `Layer_Stack.releases` at the push. Images released since were drawn
@@ -177,6 +177,9 @@ Layer_Stack :: struct {
 	// kept across frames.
 	lattices:  [dynamic]Lattice_Image,
 	root:      Image_Id,
+	// The root composites onto the target with Copy, not source-over: what
+	// was drawn into it began with a clear of all of it (scene_record).
+	root_replaces: bool,
 	targets:   [dynamic]Layer_Target,
 	width:     u32,
 	height:    u32,
@@ -305,8 +308,12 @@ rec_layer_stack_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	layer_target_end(ls, c)
 	save(c)
 	set_global_alpha(c, 1)
+	if ls.root_replaces {
+		set_composite_operation(c, .Copy)
+	}
 	layer_blit(ls, c, ls.root, 0, 0, ls.width, ls.height, 1)
 	restore(c)
+	ls.root_replaces = false
 	layer_composite_velocity(c, ls.root, ls.root, 0, 0, ls.width, ls.height, 1)
 	layer_release(ls, ls.root)
 	ls.root = {}
@@ -431,7 +438,7 @@ layer_depth :: proc(ls: ^Layer_Stack) -> int {
 rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Recorder, params: Layer_Params) {
 	depth := len(ls.frames)
 	f: Layer_Frame
-	f.mark = canvas_mark(c)
+	f.mark = rec_mark(c)
 	f.releases = ls.releases
 	f.opacity = params.opacity if params.opacity > 0 else 1
 	t := current_transform(c)
@@ -502,7 +509,7 @@ rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 	si := ls.stand_ins[depth]
 	win, bounds, visible := layer_window(ls, c, &f, si, depth)
 	if !visible {
-		canvas_truncate(c, f.mark)
+		rec_truncate(c, f.mark)
 		return
 	}
 	if layer_group(c, &f, c.commands[f.content:drawn], bounds) {
@@ -600,7 +607,7 @@ rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 
 // The whole pixels a scissor covers, in drawing coordinates (a rotated
 // one's bounding box); nil for no scissor.
-@(private = "file")
+@(private)
 scissor_pixels :: proc "contextless" (s: Scissor) -> Maybe(Rect) {
 	if !s.has_extent {
 		return nil
