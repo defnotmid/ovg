@@ -600,7 +600,10 @@ scene_canvas_paint :: proc(r: ^Scene_Renderer, s: ^Scene, id: Paint_Id, draw: Tr
 		p.gradient_clip = v.clip
 		p.transform = into(r, s, v.transform, draw)
 	case Scene_Radial:
-		p = paint_radial_gradient_focal_stops(v.center.x, v.center.y, v.radius, v.focal.x, v.focal.y, v.focal_r, s.stops[v.stops.start:][:v.stops.count])
+		// The circles as the Scene has them: a focal circle outside the
+		// outer one makes a cone (PDF); SVG's move of the focal point onto
+		// the edge is its importer's, made before the Scene.
+		p = paint_from_flavor(Paint_Radial_Gradient{center = {v.center.x, v.center.y}, in_radius = v.focal_r, out_radius = v.radius, colors = gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count]), focal = {v.focal.x - v.center.x, v.focal.y - v.center.y}})
 		p.spread = v.spread
 		p.gradient_clip = v.clip
 		p.transform = into(r, s, v.transform, draw)

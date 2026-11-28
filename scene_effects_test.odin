@@ -711,3 +711,26 @@ test_scene_path_words_match_path :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(c.shape_words[:], want[:]), "the Scene's words differ from the Path's")
 	flush(c)
 }
+
+// A radial paint's focal circle outside its outer one (a PDF cone) is drawn
+// through the Scene as the recorder draws the paint itself, not with the
+// focal point moved onto the outer circle (SVG's rule, its importer's).
+@(test)
+test_scene_radial_focal_outside :: proc(t: ^testing.T) {
+	stops := [2]Gradient_Stop{{0, {0, 1, 1, 1}}, {1, {1, 0, 0, 1}}}
+	paint := paint_from_flavor(Paint_Radial_Gradient{center = {100, 100}, in_radius = 10, out_radius = 40, colors = gradient_colors_from_stops(stops[:]), focal = {-80, -80}})
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	path_rect(&p, 0, 0, 128, 128)
+	scene_t, rec_t: Effects_Target
+	effects_open(&scene_t, 128, 128)
+	defer effects_close(&scene_t)
+	effects_open(&rec_t, 128, 128)
+	defer effects_close(&rec_t)
+	fill_path(&scene_t.canvas, &p, paint)
+	flush(&scene_t.canvas)
+	rec_fill_path(&rec_t.canvas, &p, paint)
+	flush(&rec_t.canvas)
+	testing.expect(t, slice.equal(scene_t.backend.pixels[:], rec_t.backend.pixels[:]), "differs from the recorder's")
+}
