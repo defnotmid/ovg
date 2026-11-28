@@ -120,7 +120,7 @@ Program_Op :: struct {
 // recording canvas the player registers it with its backend (where errors
 // leave the program's runs out), so the desc's blobs must outlive the
 // frames recorded with it.
-create_program :: proc(c: ^Canvas, desc: Program_Desc) -> (Program_Id, Error) {
+create_program :: proc(c: ^Recorder, desc: Program_Desc) -> (Program_Id, Error) {
 	if desc.num_samplers < 0 || desc.num_samplers > PROGRAM_MAX_CHANNELS || desc.uniform_size < 0 {
 		return {}, .General
 	}
@@ -143,7 +143,7 @@ create_program :: proc(c: ^Canvas, desc: Program_Desc) -> (Program_Id, Error) {
 
 // Frees a program. Commands already recorded with it must be flushed (on a
 // recording canvas: taken) first.
-delete_program :: proc(c: ^Canvas, id: Program_Id) {
+delete_program :: proc(c: ^Recorder, id: Program_Id) {
 	p, ok := slot_map_remove(&c.programs, id.key)
 	if !ok {
 		return
@@ -159,7 +159,7 @@ delete_program :: proc(c: ^Canvas, id: Program_Id) {
 // frame is flushed. `uniforms` is copied; `channels[n]` is the image bound
 // to channel n (zero ids read transparent black) and must not be the
 // target. Transforms, scissor and the current render target do not apply.
-run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
+run_program :: proc(c: ^Recorder, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
 	p := slot_map_get(&c.programs, id.key)
 	if p == nil {
 		return .General
@@ -222,7 +222,7 @@ Cmd_Run_External :: struct {
 // would submit; render targets and passes resume after it. On a
 // recording canvas `user` must stay valid until the frame is played, and
 // every `player_render` of the frame calls `fn` again.
-run_external :: proc(c: ^Canvas, fn: External_Proc, user: rawptr) {
+run_external :: proc(c: ^Recorder, fn: External_Proc, user: rawptr) {
 	if fn != nil {
 		append(&c.commands, Command{type = Cmd_Run_External{fn, user}})
 	}
@@ -233,7 +233,7 @@ frame_bytes :: #force_inline proc "contextless" (f: Frame, r: Range) -> []u8 {
 }
 
 @(private)
-programs_destroy :: proc(c: ^Canvas) {
+programs_destroy :: proc(c: ^Recorder) {
 	if !c.images.recording && c.backend.delete_program != nil {
 		for &s in c.programs.slots {
 			if s.occupied {

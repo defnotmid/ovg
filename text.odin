@@ -271,7 +271,7 @@ Positioned_Glyph :: struct {
 // A feathered or aliased paint fills the outlines as one path instead
 // (`scratch`, reset here). Colour glyphs (COLR) draw their own colours,
 // `paint` standing for the text colour.
-fill_glyph_outlines :: proc(c: ^Canvas, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, scratch: ^Path) {
+fill_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, scratch: ^Path) {
 	clear(&c.frame_glyphs)
 	if paint.feather == 0 && paint.anti_alias {
 		nz := paint
@@ -339,7 +339,7 @@ fill_glyph_outlines :: proc(c: ^Canvas, f: ^Font, glyphs: []Positioned_Glyph, sc
 // stroke to build. `scale` converts font units to pixels. A colour glyph
 // (COLR) draws its own outline, the one fonts give it for where colour
 // isn't drawn (none when it has none).
-hairline_glyph_outlines :: proc(c: ^Canvas, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, width: f32) {
+hairline_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, width: f32) {
 	if !(width > 0) {
 		return
 	}
@@ -377,7 +377,7 @@ Frame_Glyph :: struct {
 // the call), else built now, without grid search, with the glyph's
 // contours when `outline` (hairlines). False when it has no outline.
 @(private)
-frame_glyph :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index, outline: bool) -> (Frame_Glyph, bool) {
+frame_glyph :: proc(c: ^Recorder, f: ^Font, g: Glyph_Index, outline: bool) -> (Frame_Glyph, bool) {
 	for fg in c.frame_glyphs {
 		if fg.glyph == g {
 			return fg, fg.words.count > 0
@@ -417,7 +417,7 @@ frame_glyph :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index, outline: bool) -> (Fra
 }
 
 // Strokes the glyph outlines.
-stroke_glyph_outlines :: proc(c: ^Canvas, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, scratch: ^Path) {
+stroke_glyph_outlines :: proc(c: ^Recorder, f: ^Font, glyphs: []Positioned_Glyph, scale: f32, paint: Paint, scratch: ^Path) {
 	path_reset(scratch)
 	for g in glyphs {
 		font_glyph_path(f, g.glyph, g.x, g.y, scale, scratch)

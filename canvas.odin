@@ -7,9 +7,17 @@ import "core:sync"
 
 import cv "deps:ocurves"
 
-// The 2D drawing context. Records draw commands for a frame; `flush` hands
-// them to the backend. Port of femtovg's `Canvas`.
+// The 2D drawing context callers draw on. It records onto its Recorder
+// (docs/scene.md, step 2: it becomes a builder of Scenes); a ^Canvas
+// passes wherever a ^Recorder is taken.
 Canvas :: struct {
+	using rec: Recorder,
+}
+
+// What a canvas records for a frame: commands, paint rows, shape words,
+// clips, and the state they are recorded under, which `flush` hands to the
+// backend. Port of femtovg's `Canvas`.
+Recorder :: struct {
 	allocator:             mem.Allocator,
 	backend:               Backend,
 	width:                 u32,
@@ -71,7 +79,7 @@ Canvas :: struct {
 	paint_gen:             u64,
 }
 
-canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator) {
+canvas_init :: proc(c: ^Recorder, backend: Backend, allocator := context.allocator) {
 	c^ = {
 		allocator       = allocator,
 		backend         = backend,
@@ -107,13 +115,13 @@ canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator
 // so it can run on any thread. Images and programs get their ids here and
 // are made by the player. Drawing is identical to a canvas on the player's
 // backend.
-canvas_init_recording :: proc(c: ^Canvas, allocator := context.allocator) {
+canvas_init_recording :: proc(c: ^Recorder, allocator := context.allocator) {
 	canvas_init(c, {set_size = proc(data: rawptr, width, height: u32, dpi: f32) {}}, allocator)
 	c.images.recording = true
 	c.program_ops = make([dynamic]Program_Op, allocator)
 }
 
-canvas_destroy :: proc(c: ^Canvas) {
+canvas_destroy :: proc(c: ^Recorder) {
 	delete(c.states)
 	delete(c.commands)
 	delete(c.paints)
@@ -138,15 +146,15 @@ canvas_destroy :: proc(c: ^Canvas) {
 
 // ---- state ------------------------------------------------------------------
 
-state :: #force_inline proc "contextless" (c: ^Canvas) -> ^State {
+state :: #force_inline proc "contextless" (c: ^Recorder) -> ^State {
 	return &c.states[len(c.states) - 1]
 }
 
-save :: proc(c: ^Canvas) {
+save :: proc(c: ^Recorder) {
 	append(&c.states, state(c)^)
 }
 
-restore :: proc(c: ^Canvas) {
+restore :: proc(c: ^Recorder) {
 	paint_rows_stale(c)
 	was := state(c).motion.nearness
 	if len(c.states) > 1 {
@@ -163,7 +171,7 @@ restore :: proc(c: ^Canvas) {
 }
 
 // Resets the current state to defaults.
-reset :: proc "contextless" (c: ^Canvas) {
+reset :: proc "contextless" (c: ^Recorder) {
 	state(c)^ = default_state()
 	paint_rows_stale(c)
 }
@@ -173,12 +181,12 @@ paint_epochs: u64
 
 // The paint rows slots hold stop serving: what they bake in changed.
 @(private)
-paint_rows_stale :: #force_inline proc "contextless" (c: ^Canvas) {
+paint_rows_stale :: #force_inline proc "contextless" (c: ^Recorder) {
 	c.paint_gen += 1
 }
 
 // Sets the screen size in device pixels and starts a frame on the screen.
-set_size :: proc(c: ^Canvas, width, height: u32, dpi: f32 = 1) {
+set_size :: proc(c: ^Recorder, width, height: u32, dpi: f32 = 1) {
 	c.width = width
 	c.height = height
 	c.fringe_width = 1.0 / dpi
@@ -191,7 +199,7 @@ set_size :: proc(c: ^Canvas, width, height: u32, dpi: f32 = 1) {
 	append(&c.commands, Command{type = Cmd_Set_Render_Target{velocity = c.motion_blur}})
 }
 
-render_target_size :: proc(c: ^Canvas) -> (w, h: u32) {
+render_target_size :: proc(c: ^Recorder) -> (w, h: u32) {
 	switch id in c.current_render_target {
 	case Image_Id:
 		if info, ok := image_store_info(&c.images, id); ok {
@@ -202,12 +210,12 @@ render_target_size :: proc(c: ^Canvas) -> (w, h: u32) {
 	return c.width, c.height
 }
 
-set_global_alpha :: proc "contextless" (c: ^Canvas, alpha: f32) {
+set_global_alpha :: proc "contextless" (c: ^Recorder, alpha: f32) {
 	state(c).alpha = alpha
 	paint_rows_stale(c)
 }
 
-set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operation) {
+set_composite_operation :: proc "contextless" (c: ^Recorder, op: Composite_Operation) {
 	state(c).composite_operation = composite_state_from_op(op)
 	paint_rows_stale(c)
 }
@@ -215,14 +223,14 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 // Directs subsequent drawing to `target` (`nil` = screen), whose top-left
 // pixel is at `origin` in drawing coordinates. With motion blur the screen
 // keeps the frame's velocity; an image keeps none.
-set_render_target :: proc(c: ^Canvas, target: Render_Target, origin := [2]i32{}) {
+set_render_target :: proc(c: ^Recorder, target: Render_Target, origin := [2]i32{}) {
 	render_target_set(c, target, origin, target == nil)
 }
 
 // set_render_target, an image keeping a velocity twin with `velocity` (a
 // layer's content, whose motion the layer stack composites).
 @(private)
-render_target_set :: proc(c: ^Canvas, target: Render_Target, origin: [2]i32, velocity: bool) {
+render_target_set :: proc(c: ^Recorder, target: Render_Target, origin: [2]i32, velocity: bool) {
 	if id, is_image := target.(Image_Id); is_image {
 		info, _ := image_store_info(&c.images, id)
 		assert(.Generate_Mipmaps not_in info.flags, "an image with mip levels is never a render target")
@@ -243,7 +251,7 @@ render_target_set :: proc(c: ^Canvas, target: Render_Target, origin: [2]i32, vel
 // blur pass (o3d's): the screen's, which a backend gives with the frame
 // (software_backend_velocity, the SDL_GPU backend's velocity textures).
 // Switch it between frames.
-canvas_motion_blur :: proc(c: ^Canvas, on: bool) {
+canvas_motion_blur :: proc(c: ^Recorder, on: bool) {
 	assert(len(c.shapes) == 0, "motion blur is switched between frames")
 	c.motion_blur = on
 	if c.current_render_target == nil {
@@ -264,7 +272,7 @@ canvas_motion_blur :: proc(c: ^Canvas, on: bool) {
 // open). Each call starts a surface nearer than everything drawn before
 // it; call it for every node, still ones too (TRANSFORM_IDENTITY), so each
 // hides the motion of what it covers.
-set_motion :: proc "contextless" (c: ^Canvas, opened: Transform2D) {
+set_motion :: proc "contextless" (c: ^Recorder, opened: Transform2D) {
 	c.nearness += 1
 	m := opened
 	state(c).motion = {{1 - m[0], -m[1], -m[2], 1 - m[3], -m[4], -m[5]}, c.nearness}
@@ -272,7 +280,7 @@ set_motion :: proc "contextless" (c: ^Canvas, opened: Transform2D) {
 
 // The current motion for the last `n` shape instances appended.
 @(private)
-push_motions :: proc(c: ^Canvas, n: int) {
+push_motions :: proc(c: ^Recorder, n: int) {
 	if !c.motion_blur {
 		return
 	}
@@ -286,51 +294,51 @@ push_motions :: proc(c: ^Canvas, n: int) {
 
 // ---- transforms ---------------------------------------------------------------
 
-reset_transform :: proc "contextless" (c: ^Canvas) {
+reset_transform :: proc "contextless" (c: ^Recorder) {
 	state(c).transform = TRANSFORM_IDENTITY
 	paint_rows_stale(c)
 }
 
 // Replaces the current transform.
-set_transform :: proc "contextless" (c: ^Canvas, t: Transform2D) {
+set_transform :: proc "contextless" (c: ^Recorder, t: Transform2D) {
 	state(c).transform = t
 	paint_rows_stale(c)
 }
 
 // Applies `t` before the current transform (femtovg's `set_transform`).
-apply_transform :: proc "contextless" (c: ^Canvas, t: Transform2D) {
+apply_transform :: proc "contextless" (c: ^Recorder, t: Transform2D) {
 	transform_premultiply(&state(c).transform, t)
 	paint_rows_stale(c)
 }
 
-translate :: proc "contextless" (c: ^Canvas, x, y: f32) {
+translate :: proc "contextless" (c: ^Recorder, x, y: f32) {
 	apply_transform(c, transform_translation(x, y))
 }
 
-rotate :: proc "contextless" (c: ^Canvas, angle: f32) {
+rotate :: proc "contextless" (c: ^Recorder, angle: f32) {
 	apply_transform(c, transform_rotation(angle))
 }
 
-scale :: proc "contextless" (c: ^Canvas, x, y: f32) {
+scale :: proc "contextless" (c: ^Recorder, x, y: f32) {
 	apply_transform(c, transform_scaling(x, y))
 }
 
-skew_x :: proc "contextless" (c: ^Canvas, angle: f32) {
+skew_x :: proc "contextless" (c: ^Recorder, angle: f32) {
 	apply_transform(c, transform_skew_x(angle))
 }
 
-skew_y :: proc "contextless" (c: ^Canvas, angle: f32) {
+skew_y :: proc "contextless" (c: ^Recorder, angle: f32) {
 	apply_transform(c, transform_skew_y(angle))
 }
 
-current_transform :: proc "contextless" (c: ^Canvas) -> Transform2D {
+current_transform :: proc "contextless" (c: ^Recorder) -> Transform2D {
 	return state(c).transform
 }
 
 // ---- scissor ------------------------------------------------------------------
 
 // Clips drawing to a rectangle in current coordinates.
-scissor :: proc "contextless" (c: ^Canvas, x, y, width, height: f32) {
+scissor :: proc "contextless" (c: ^Recorder, x, y, width, height: f32) {
 	w, h := max(width, 0), max(height, 0)
 	st := state(c)
 	st.scissor.transform = transform_multiply(transform_translation(x + w * 0.5, y + h * 0.5), st.transform)
@@ -341,7 +349,7 @@ scissor :: proc "contextless" (c: ^Canvas, x, y, width, height: f32) {
 
 // Intersects the current scissor with a rectangle. With a rotated transform
 // the result is the bounding box of the intersection, as in femtovg.
-intersect_scissor :: proc "contextless" (c: ^Canvas, x, y, w, h: f32) {
+intersect_scissor :: proc "contextless" (c: ^Recorder, x, y, w, h: f32) {
 	st := state(c)
 	if !st.scissor.has_extent {
 		scissor(c, x, y, w, h)
@@ -355,18 +363,18 @@ intersect_scissor :: proc "contextless" (c: ^Canvas, x, y, w, h: f32) {
 	scissor(c, r.x, r.y, r.w, r.h)
 }
 
-reset_scissor :: proc "contextless" (c: ^Canvas) {
+reset_scissor :: proc "contextless" (c: ^Recorder) {
 	state(c).scissor = {transform = TRANSFORM_IDENTITY}
 	paint_rows_stale(c)
 }
 
 @(private)
-current_scissor_rect :: proc(c: ^Canvas) -> Maybe(Rect) {
+current_scissor_rect :: proc(c: ^Recorder) -> Maybe(Rect) {
 	return scissor_rect_of(c, state(c).scissor)
 }
 
 @(private)
-scissor_rect_of :: proc(c: ^Canvas, s: Scissor) -> Maybe(Rect) {
+scissor_rect_of :: proc(c: ^Recorder, s: Scissor) -> Maybe(Rect) {
 	w, h := render_target_size(c)
 	if r, ok := scissor_as_rect(s, f32(w), f32(h)); ok {
 		if !s.has_extent {
@@ -380,7 +388,7 @@ scissor_rect_of :: proc(c: ^Canvas, s: Scissor) -> Maybe(Rect) {
 
 // Overwrites a rectangle of the current target with `color`, ignoring the
 // transform and composite state but honouring an axis-aligned scissor.
-clear_rect :: proc(c: ^Canvas, x, y, width, height: u32, color: Color) {
+clear_rect :: proc(c: ^Recorder, x, y, width, height: u32, color: Color) {
 	append(
 		&c.commands,
 		Command {
@@ -393,7 +401,7 @@ clear_rect :: proc(c: ^Canvas, x, y, width, height: u32, color: Color) {
 
 // ---- images -------------------------------------------------------------------
 
-create_image_empty :: proc(c: ^Canvas, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (Image_Id, Error) {
+create_image_empty :: proc(c: ^Recorder, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (Image_Id, Error) {
 	return image_store_alloc(&c.images, {flags, width, height, format})
 }
 
@@ -401,11 +409,11 @@ create_image_empty :: proc(c: ^Canvas, width, height: u32, format: Pixel_Format,
 // frames share under `key` (one texture for all of them, `Shared_Images`);
 // `create_image` on other canvases. `stable`: `src.data` outlives the
 // playing of every frame recorded with it, so it is borrowed, not copied.
-create_image_shared :: proc(c: ^Canvas, src: Image_Source, key: u64, stable := false, flags: Image_Flags = {}) -> (Image_Id, Error) {
+create_image_shared :: proc(c: ^Recorder, src: Image_Source, key: u64, stable := false, flags: Image_Flags = {}) -> (Image_Id, Error) {
 	return image_store_alloc_shared(&c.images, {flags, src.width, src.height, src.format}, src, key, stable)
 }
 
-create_image :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
+create_image :: proc(c: ^Recorder, src: Image_Source, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
 	id = create_image_empty(c, src.width, src.height, src.format, flags) or_return
 	if update_err := image_store_update(&c.images, id, src, 0, 0); update_err != nil {
 		image_store_remove(&c.images, id)
@@ -414,22 +422,22 @@ create_image :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> 
 	return id, nil
 }
 
-update_image :: proc(c: ^Canvas, id: Image_Id, src: Image_Source, x, y: u32) -> Error {
+update_image :: proc(c: ^Recorder, id: Image_Id, src: Image_Source, x, y: u32) -> Error {
 	return image_store_update(&c.images, id, src, x, y)
 }
 
-delete_image :: proc(c: ^Canvas, id: Image_Id) {
+delete_image :: proc(c: ^Recorder, id: Image_Id) {
 	image_store_remove(&c.images, id)
 	paint_rows_stale(c)
 }
 
-image_info :: proc(c: ^Canvas, id: Image_Id) -> (Image_Info, bool) {
+image_info :: proc(c: ^Recorder, id: Image_Id) -> (Image_Info, bool) {
 	return image_store_info(&c.images, id)
 }
 
 // Copies an image's texels back as stored, tightly packed (RGBA16F: four
 // f16 per pixel), as of the last flush. Not on recording canvases.
-read_image :: proc(c: ^Canvas, id: Image_Id, allocator := context.allocator) -> ([]u8, Error) {
+read_image :: proc(c: ^Recorder, id: Image_Id, allocator := context.allocator) -> ([]u8, Error) {
 	entry := image_store_get(&c.images, id)
 	if entry == nil || entry.virtual {
 		return nil, .Image_Id_Not_Found
@@ -440,7 +448,7 @@ read_image :: proc(c: ^Canvas, id: Image_Id, allocator := context.allocator) -> 
 	return c.backend.read_image(c.backend.data, entry.image, entry.info, allocator)
 }
 
-realloc_image :: proc(c: ^Canvas, id: Image_Id, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> Error {
+realloc_image :: proc(c: ^Recorder, id: Image_Id, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> Error {
 	// An image paint's row bakes in its flags and format.
 	paint_rows_stale(c)
 	return image_store_realloc(&c.images, id, {flags, width, height, format})
@@ -449,7 +457,7 @@ realloc_image :: proc(c: ^Canvas, id: Image_Id, width, height: u32, format: Pixe
 // Replaces an existing image's info, for a backend whose image follows
 // another texture (vgsdl.image_borrow_texture): paint rows made from it
 // stop serving Paint_Slots. False when there is no such image.
-image_set_info :: proc(c: ^Canvas, id: Image_Id, info: Image_Info) -> bool {
+image_set_info :: proc(c: ^Recorder, id: Image_Id, info: Image_Info) -> bool {
 	entry := image_store_get(&c.images, id)
 	if entry == nil {
 		return false
@@ -462,7 +470,7 @@ image_set_info :: proc(c: ^Canvas, id: Image_Id, info: Image_Info) -> bool {
 // Writes `filter(source)` into `target` when the frame is flushed. Both
 // images must have the same size and format. Transforms, scissor and the
 // current render target do not apply.
-filter_image :: proc(c: ^Canvas, target: Image_Id, filter: Image_Filter, source: Image_Id) {
+filter_image :: proc(c: ^Recorder, target: Image_Id, filter: Image_Filter, source: Image_Id) {
 	append(&c.filters, filter)
 	append(&c.commands, Command{type = Cmd_Filter_Image{target, u32(len(c.filters) - 1)}, image = source})
 }
@@ -472,7 +480,7 @@ filter_image :: proc(c: ^Canvas, target: Image_Id, filter: Image_Filter, source:
 // Whether drawing coordinates (x, y) are inside `p` (under the current
 // transform) by `rule`: the winding of the point about the path's exact
 // curves.
-contains_point :: proc(c: ^Canvas, p: ^Path, x, y: f32, rule: Fill_Rule) -> bool {
+contains_point :: proc(c: ^Recorder, p: ^Path, x, y: f32, rule: Fill_Rule) -> bool {
 	h := &c.scratch.hit
 	path_reset(h)
 	path_append(h, p, state(c).transform)
@@ -481,12 +489,12 @@ contains_point :: proc(c: ^Canvas, p: ^Path, x, y: f32, rule: Fill_Rule) -> bool
 }
 
 // Bounds of the path under the current transform.
-path_bounds :: proc(c: ^Canvas, p: ^Path) -> Bounds {
+path_bounds :: proc(c: ^Recorder, p: ^Path) -> Bounds {
 	return path_contours_bounds(p, 0, len(p.contours), state(c).transform)
 }
 
 @(private)
-outside_target :: proc(c: ^Canvas, b: Bounds) -> bool {
+outside_target :: proc(c: ^Recorder, b: Bounds) -> bool {
 	w, h := render_target_size(c)
 	x, y := f32(c.current_render_origin.x), f32(c.current_render_origin.y)
 	return b.maxx < x || b.minx > x + f32(w) || b.maxy < y || b.miny > y + f32(h)
@@ -497,7 +505,7 @@ outside_target :: proc(c: ^Canvas, b: Bounds) -> bool {
 // are upright boxes. A feathered paint widens the footprint and eases the
 // coverage in (Shape_Edge.Smooth); one without anti-aliasing takes each
 // pixel center's winding.
-fill_path :: proc(c: ^Canvas, p: ^Path, paint: Paint) {
+fill_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
 	t := state(c).transform
 	b := &c.scratch.builder
 	shape_builder_reset(b)
@@ -511,7 +519,7 @@ fill_path :: proc(c: ^Canvas, p: ^Path, paint: Paint) {
 // Fills the canvas's builder's curves (drawing coordinates) with `paint`,
 // as a shape for this frame; `t` is the transform they were made under.
 @(private)
-fill_built :: proc(c: ^Canvas, paint: Paint, t: Transform2D) {
+fill_built :: proc(c: ^Recorder, paint: Paint, t: Transform2D) {
 	start := len(c.shape_words)
 	// The pieces alone, on every backend: each builds what it reads from
 	// them (the GPU's and the software shader's grids, cv.grid_append).
@@ -556,13 +564,13 @@ paint_instance :: proc "contextless" (paint: Paint, t: Transform2D) -> Shape_Ins
 // The frame keeps `s`'s address: the shape must stay there, undestroyed,
 // until the frame has been rendered. With `slot` the paint's row is the
 // slot's while it holds (Paint_Slot).
-fill_shape :: proc(c: ^Canvas, s: ^Shape, paint: Paint, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
+fill_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
 	push_shape_instance(c, s, paint, 0, local, slot)
 }
 
 // `fill_shape` at each of `locals`, sharing one paint row: a shape drawn
 // many times (an editor's anchors and handles) costs an instance each.
-fill_shapes :: proc(c: ^Canvas, s: ^Shape, paint: Paint, locals: []Transform2D, slot: ^Paint_Slot = nil) {
+fill_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, locals: []Transform2D, slot: ^Paint_Slot = nil) {
 	own: Paint_Slot
 	sl := slot if slot != nil else &own
 	for local in locals {
@@ -579,7 +587,7 @@ fill_shapes :: proc(c: ^Canvas, s: ^Shape, paint: Paint, locals: []Transform2D, 
 // render target or the frame. A slot serves one paint on one canvas;
 // clear it when its paint changes.
 Paint_Slot :: struct {
-	canvas: ^Canvas,
+	canvas: ^Recorder,
 	gen:    u64,
 	row:    u32,
 	cmd:    Command,
@@ -593,14 +601,14 @@ Paint_Slot :: struct {
 // (cv.hairline); the paint's fill rule, anti-aliasing and feather do not
 // apply. As with fill_shape, the frame keeps `s`'s address, and `slot`
 // holds the paint's row (Paint_Slot), the same row its fills take.
-hairline_shape :: proc(c: ^Canvas, s: ^Shape, paint: Paint, width: f32, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
+hairline_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, local := TRANSFORM_IDENTITY, slot: ^Paint_Slot = nil) {
 	if width > 0 {
 		push_shape_instance(c, s, paint, width, local, slot)
 	}
 }
 
 // `hairline_shape` at each of `locals`, sharing one paint row.
-hairline_shapes :: proc(c: ^Canvas, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, slot: ^Paint_Slot = nil) {
+hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, slot: ^Paint_Slot = nil) {
 	if width > 0 {
 		own: Paint_Slot
 		sl := slot if slot != nil else &own
@@ -620,7 +628,7 @@ hairline_shapes :: proc(c: ^Canvas, s: ^Shape, paint: Paint, width: f32, locals:
 // costs its pixels' closed-form coverage (cv.marker) where a shape costs
 // its curves. A fill and a stroke both drawing images take two batches (a
 // draw binds one image).
-draw_markers :: proc(c: ^Canvas, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint), points: []Vec2) {
+draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint), points: []Vec2) {
 	fp, filled := fill.?
 	sp, stroked := stroke.?
 	stroked &&= outline > 0
@@ -687,7 +695,7 @@ draw_markers :: proc(c: ^Canvas, kind: Marker_Kind, radius, outline: f32, fill, 
 
 // `draw_markers` in one paint: filled, or with `outline` > 0 outlined that
 // many pixels wide.
-fill_markers :: proc(c: ^Canvas, kind: Marker_Kind, radius, outline: f32, paint: Paint, points: []Vec2) {
+fill_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, paint: Paint, points: []Vec2) {
 	if outline > 0 {
 		draw_markers(c, kind, radius, outline, nil, paint, points)
 	} else {
@@ -700,7 +708,7 @@ fill_markers :: proc(c: ^Canvas, kind: Marker_Kind, radius, outline: f32, paint:
 // the paint's row is `slot`'s while it holds, else added (and kept in
 // `slot` when there is one).
 @(private)
-push_shape_instance :: #force_inline proc(c: ^Canvas, s: ^Shape, paint: Paint, hairline: f32, local: Transform2D, slot: ^Paint_Slot) {
+push_shape_instance :: #force_inline proc(c: ^Recorder, s: ^Shape, paint: Paint, hairline: f32, local: Transform2D, slot: ^Paint_Slot) {
 	to := transform_multiply(local, state(c).transform)
 	inst := Shape_Instance{hairline = hairline} if hairline > 0 else paint_instance(paint, to)
 	inst.transform = transform_multiply(shape_local(s), to)
@@ -726,7 +734,7 @@ push_shape_instance :: #force_inline proc(c: ^Canvas, s: ^Shape, paint: Paint, h
 // without showing it: opaque colours blended source-over with no global
 // alpha. Otherwise a run fills as one (a group, `Cmd_Draw_Shapes.group`).
 @(private)
-paint_opaque :: proc(c: ^Canvas, paint: Paint) -> bool {
+paint_opaque :: proc(c: ^Recorder, paint: Paint) -> bool {
 	st := state(c)
 	if st.alpha < 1 || st.composite_operation != composite_state_from_op(.Source_Over) {
 		return false
@@ -768,7 +776,7 @@ paint_opaque :: proc(c: ^Canvas, paint: Paint) -> bool {
 // The command state and paint row for shapes filled with `paint` under the
 // current state; several shapes may share them.
 @(private)
-shape_paint :: proc(c: ^Canvas, paint: Paint) -> (cmd: Command, row: u32) {
+shape_paint :: proc(c: ^Recorder, paint: Paint) -> (cmd: Command, row: u32) {
 	st := state(c)
 	flavor := paint.flavor
 	flavor_mul_alpha(&flavor, st.alpha)
@@ -796,7 +804,7 @@ shape_paint :: proc(c: ^Canvas, paint: Paint) -> (cmd: Command, row: u32) {
 
 // `fill_shape` with a paint row from `shape_paint`.
 @(private)
-push_shape_at :: proc(c: ^Canvas, cmd: Command, s: ^Shape, local: Transform2D, row: u32, rule: Fill_Rule, group: u32 = 0) {
+push_shape_at :: proc(c: ^Recorder, cmd: Command, s: ^Shape, local: Transform2D, row: u32, rule: Fill_Rule, group: u32 = 0) {
 	t := transform_multiply(shape_local(s), transform_multiply(local, state(c).transform))
 	if outside_target(c, shape_device_bounds(s, t)) {
 		return
@@ -806,7 +814,7 @@ push_shape_at :: proc(c: ^Canvas, cmd: Command, s: ^Shape, local: Transform2D, r
 
 // `push_shape_at` for a glyph built into the frame (frame_glyph).
 @(private)
-push_words_at :: proc(c: ^Canvas, cmd: Command, fg: Frame_Glyph, local: Transform2D, row: u32, rule: Fill_Rule, group: u32 = 0) {
+push_words_at :: proc(c: ^Recorder, cmd: Command, fg: Frame_Glyph, local: Transform2D, row: u32, rule: Fill_Rule, group: u32 = 0) {
 	t := transform_multiply(fg.local, transform_multiply(local, state(c).transform))
 	if outside_target(c, device_bounds(fg.bounds, t, 1)) {
 		return
@@ -817,7 +825,7 @@ push_words_at :: proc(c: ^Canvas, cmd: Command, fg: Frame_Glyph, local: Transfor
 // `push_shape_instance` for a glyph built into the frame (frame_glyph): a
 // fill with `paint`, or a hairline `hairline` pixels wide.
 @(private)
-push_words_instance :: proc(c: ^Canvas, fg: Frame_Glyph, paint: Paint, hairline: f32, local: Transform2D, slot: ^Paint_Slot = nil) {
+push_words_instance :: proc(c: ^Recorder, fg: Frame_Glyph, paint: Paint, hairline: f32, local: Transform2D, slot: ^Paint_Slot = nil) {
 	to := transform_multiply(local, state(c).transform)
 	inst := Shape_Instance{hairline = hairline} if hairline > 0 else paint_instance(paint, to)
 	inst.transform = transform_multiply(fg.local, to)
@@ -867,7 +875,7 @@ device_bounds :: proc "contextless" (sb: Bounds, t: Transform2D, grow: f32) -> B
 // a shape draw with the same image, blend, scissor, group and clip (a
 // command's clip image is one, and its lifetime is by command).
 @(private)
-push_shape :: proc(c: ^Canvas, base: Command, inst: Shape_Instance, group: u32 = 0) {
+push_shape :: proc(c: ^Recorder, base: Command, inst: Shape_Instance, group: u32 = 0) {
 	clip_use(c, inst)
 	append(&c.shapes, inst)
 	push_motions(c, 1)
@@ -886,7 +894,7 @@ push_shape :: proc(c: ^Canvas, base: Command, inst: Shape_Instance, group: u32 =
 
 // `push_shape` for the last `n` instances appended at once.
 @(private)
-push_instances :: proc(c: ^Canvas, base: Command, n: int, group: u32 = 0) {
+push_instances :: proc(c: ^Recorder, base: Command, n: int, group: u32 = 0) {
 	for inst in c.shapes[len(c.shapes) - n:] {
 		clip_use(c, inst)
 	}
@@ -907,7 +915,7 @@ push_instances :: proc(c: ^Canvas, base: Command, n: int, group: u32 = 0) {
 // Strokes `p` with `paint`: the stroke's outline (stroke.odin) filled by
 // coverage like fill_path, each pixel once however the stroke overlaps
 // itself.
-stroke_path :: proc(c: ^Canvas, p: ^Path, paint: Paint) {
+stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
 	t := state(c).transform
 	scale := transform_average_scale(t)
 	if scale <= 0 {
@@ -930,7 +938,7 @@ stroke_path :: proc(c: ^Canvas, p: ^Path, paint: Paint) {
 
 // Adds a paint row to the frame and returns its index.
 @(private)
-add_paint :: proc(c: ^Canvas, params: Params) -> u32 {
+add_paint :: proc(c: ^Recorder, params: Params) -> u32 {
 	append(&c.paints, params)
 	return u32(len(c.paints) - 1)
 }
@@ -938,7 +946,7 @@ add_paint :: proc(c: ^Canvas, params: Params) -> u32 {
 // A paint row of one premultiplied colour, unscissored: a group's white
 // instances or its opacity.
 @(private)
-solid_paint :: proc(c: ^Canvas, color: [4]f32) -> u32 {
+solid_paint :: proc(c: ^Recorder, color: [4]f32) -> u32 {
 	params := default_params()
 	params.shader_type = .Fill_Color
 	params.inner_col = color
@@ -949,7 +957,7 @@ solid_paint :: proc(c: ^Canvas, color: [4]f32) -> u32 {
 }
 
 @(private)
-attach_paint_image :: proc(c: ^Canvas, cmd: ^Command, flavor: ^Paint_Flavor) {
+attach_paint_image :: proc(c: ^Recorder, cmd: ^Command, flavor: ^Paint_Flavor) {
 	if img, ok := flavor.(Paint_Image); ok {
 		cmd.image = img.id
 		return
@@ -978,13 +986,13 @@ Canvas_Mark :: struct {
 	clips:    int,
 }
 
-canvas_mark :: proc "contextless" (c: ^Canvas) -> Canvas_Mark {
+canvas_mark :: proc "contextless" (c: ^Recorder) -> Canvas_Mark {
 	return {len(c.commands), len(c.paints), len(c.bytes), len(c.filters), len(c.runs), len(c.shapes), len(c.shape_words), len(c.clips)}
 }
 
 // Drops everything recorded since `m`. The render target must be the one
 // that was current at the mark.
-canvas_truncate :: proc(c: ^Canvas, m: Canvas_Mark) {
+canvas_truncate :: proc(c: ^Recorder, m: Canvas_Mark) {
 	// Shrinking keeps the capacity.
 	resize(&c.commands, m.commands)
 	if m.commands > 0 {
@@ -1015,7 +1023,7 @@ canvas_truncate :: proc(c: ^Canvas, m: Canvas_Mark) {
 
 // Renders the recorded frame and clears it. `output` is backend-specific
 // (for SDL_GPU, an `Output` texture; 0 renders offscreen).
-flush :: proc(c: ^Canvas, output: Render_Output = 0) {
+flush :: proc(c: ^Recorder, output: Render_Output = 0) {
 	assert(!c.images.recording, "a recording canvas hands frames over with canvas_take")
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	clip_seal(c)
@@ -1036,12 +1044,12 @@ flush :: proc(c: ^Canvas, output: Render_Output = 0) {
 
 // The frame recorded so far, as `flush` hands it over.
 @(private)
-canvas_frame :: proc "contextless" (c: ^Canvas) -> Frame {
+canvas_frame :: proc "contextless" (c: ^Recorder) -> Frame {
 	return {paints = c.paints[:], commands = c.commands[:], bytes = c.bytes[:], filters = c.filters[:], runs = c.runs[:], shapes = c.shapes[:], shape_words = c.shape_words[:], motion = c.motion_blur, motions = c.motions[:]}
 }
 
 @(private)
-frame_end :: proc(c: ^Canvas) {
+frame_end :: proc(c: ^Recorder) {
 	gradient_store_release_old(&c.gradients, &c.images)
 	paint_rows_stale(c)
 	// The backend starts every frame on the screen; keep the canvas in sync.
@@ -1093,7 +1101,7 @@ recorded_frame_destroy :: proc(f: ^Recorded_Frame) {
 
 // Ends the frame on a recording canvas like `flush`, moving it into `out`
 // instead of rendering it. The arrays swap, so both keep their capacity.
-canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
+canvas_take :: proc(c: ^Recorder, out: ^Recorded_Frame) {
 	assert(c.images.recording)
 	out.width, out.height, out.dpi = c.width, c.height, c.device_px_ratio
 	// A frame's arrays not yet made take the canvas's allocator, so the
@@ -1127,7 +1135,7 @@ canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
 }
 
 // Copy of the screen as RGBA8, top-down. Call after `flush`.
-screenshot :: proc(c: ^Canvas, allocator := context.allocator) -> (Screenshot, Error) {
+screenshot :: proc(c: ^Recorder, allocator := context.allocator) -> (Screenshot, Error) {
 	// A recording canvas renders nothing (its player does).
 	if c.backend.screenshot == nil {
 		return {}, .Unsupported_Operation

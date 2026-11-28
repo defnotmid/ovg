@@ -168,7 +168,7 @@ font_glyph_is_colour :: proc(f: ^Font, g: Glyph_Index) -> bool {
 // units to pixels; `fg` is the text's paint (palette index 0xFFFF). The
 // caller holds `cl.lock`.
 @(private)
-colr_draw_glyph :: proc(c: ^Canvas, f: ^Font, g: Positioned_Glyph, em: f32, fg: Paint) -> bool {
+colr_draw_glyph :: proc(c: ^Recorder, f: ^Font, g: Positioned_Glyph, em: f32, fg: Paint) -> bool {
 	cl := f.colr
 	info := colr_glyph(cl, g.glyph)
 	if !info.colour {
