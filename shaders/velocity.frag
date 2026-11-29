@@ -37,12 +37,12 @@ layout(location = 1) out vec4 nearness;
 
 void main() {
     quad_inputs();
-    vec4 t = textureLod(tex, ftcoord, 0.0);
+    vec4 t = TEX_LOD(ftcoord, 0.0);
 #ifdef RESOLVE
     color = vec4(t.xy, 0.0, 0.0);
     nearness = vec4(t.z, 0.0, 0.0, 0.0);
 #else
     paint_index = fpaint;
-    color = twin_composite(t, textureLod(glyphtex, ftcoord, 0.0).a, Q(0).x);
+    color = twin_composite(t, GLYPH_LOD(ftcoord, 0.0).a, Q(0).x);
 #endif
 }

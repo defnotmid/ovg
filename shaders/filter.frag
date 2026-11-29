@@ -56,7 +56,7 @@ vec4 blur_tap(ivec2 p, ivec2 ext, bool clamp_edge) {
     } else if (p.x < 0 || p.y < 0 || p.x >= ext.x || p.y >= ext.y) {
         return vec4(0.0);
     }
-    return texelFetch(tex, p, 0);
+    return TEX_FETCH(p);
 }
 
 // One direction of a separable gaussian with incremental coefficients.
@@ -67,7 +67,7 @@ vec4 render_filtered_image(vec2 fp) {
     ivec2 dir = ivec2(blur_direction());
     int taps = blur_taps();
     vec3 coeff = blur_coeff();
-    vec4 color_sum = texelFetch(tex, p, 0) * coeff.x;
+    vec4 color_sum = TEX_FETCH(p) * coeff.x;
     float coeff_sum = coeff.x;
     coeff.xy *= coeff.yz;
     for (int i = 1; i <= BLUR_MAX_TAPS; i++) {
@@ -202,13 +202,13 @@ vec4 valid_rect() { return vec4(Q(9).zw, Q(10).xy); }
 vec4 texel(ivec2 p) {
     vec2 ext = extent();
     if (p.x < 0 || p.y < 0 || float(p.x) >= ext.x || float(p.y) >= ext.y) return vec4(0.0);
-    return apply_tex_type(texelFetch(tex, p, 0));
+    return apply_tex_type(TEX_FETCH(p));
 }
 
 vec4 backdrop_texel(ivec2 p) {
     vec2 ext = extent();
     if (p.x < 0 || p.y < 0 || float(p.x) >= ext.x || float(p.y) >= ext.y) return vec4(0.0);
-    return apply_tt(texelFetch(glyphtex, p, 0), backdrop_tex_type());
+    return apply_tt(GLYPH_FETCH(p), backdrop_tex_type());
 }
 
 float floor_round(float v) {
@@ -404,7 +404,7 @@ vec4 convolve(ivec2 p) {
 
 // Texel (x, y) of the lattice.
 vec4 lattice_texel(int x, int y) {
-    return texelFetch(tex, ivec2(x, y), 0);
+    return TEX_FETCH(ivec2(x, y));
 }
 
 int lattice_select(int i) {
@@ -501,7 +501,7 @@ vec4 space_converted(vec4 s, bool to_linear) {
 // at half the source's size four of them averaged; Q(0): the threshold,
 // whether the source is encoded, its size (`q` clamped to it).
 vec4 bloom_above(ivec2 q) {
-    vec4 c = apply_tex_type(texelFetch(tex, min(q, ivec2(Q(0).zw) - 1), 0));
+    vec4 c = apply_tex_type(TEX_FETCH(min(q, ivec2(Q(0).zw) - 1)));
     if (Q(0).y != 0.0) {
         c = space_converted(c, true);
     }
@@ -523,10 +523,10 @@ vec4 render_filter(int type, vec2 p) {
     if (type == FILTER_CONVOLVE) return convolve(ip);
     if (type == FILTER_TURBULENCE) return turbulence(ip);
     if (type == FILTER_BLOOM_BRIGHT) return bloom_bright(ip);
-    vec4 s = apply_tex_type(texelFetch(tex, ip, 0));
+    vec4 s = apply_tex_type(TEX_FETCH(ip));
     if (type == FILTER_BLOOM_ADD) {
         // Q(0): where the glow is read; Q(1): how much, whether encoded.
-        vec4 glow = apply_tt(textureLod(glyphtex, p * Q(0).xy + Q(0).zw, 0.0), backdrop_tex_type());
+        vec4 glow = apply_tt(GLYPH_LOD(p * Q(0).xy + Q(0).zw, 0.0), backdrop_tex_type());
         bool encoded = Q(1).y != 0.0;
         vec4 o = (encoded ? space_converted(s, true) : s) + glow * Q(1).x;
         float a = clamp(o.a, 0.0, 1.0);
@@ -538,7 +538,7 @@ vec4 render_filter(int type, vec2 p) {
         vec4 o;
         for (int k = 0; k < 4; k++) {
             float idx = floor(clamp(us[k], 0.0, 1.0) * 255.0 + 0.5);
-            o[k] = texelFetch(glyphtex, ivec2(int(idx), 0), 0)[k];
+            o[k] = GLYPH_FETCH(ivec2(int(idx), 0))[k];
         }
         return premultiply(o);
     }
@@ -553,7 +553,7 @@ vec4 render_filter(int type, vec2 p) {
     if (type == FILTER_COLOR_SPACE) {
         return space_converted(s, filter_op() == 1);
     }
-    vec4 b = apply_tt(texelFetch(glyphtex, ip, 0), backdrop_tex_type());
+    vec4 b = apply_tt(GLYPH_FETCH(ip), backdrop_tex_type());
     if (type == FILTER_BLEND) return blend_pixel(filter_op(), s, b);
     return composite_pixel(filter_op(), Q(4), s, b);
 }

@@ -10,7 +10,8 @@
 // after the frame's rows; on the CPU a uniform. SDL_GPU binds a fragment
 // shader's samplers, then its storage buffers, in declaration order:
 // `tex`, `glyphtex`, then `paints` and the shape units' buffers
-// (shapes.glsl).
+// (shapes.glsl). Under oplat's gpu/ layout (OPLAT) they are fields of the
+// unit's push block `ovg_push` instead (gpu.glsl): the macros below name either.
 
 const int FILL_GRADIENT = 0;
 const int FILL_IMAGE = 1;
@@ -37,8 +38,21 @@ const int FILTER_BLOOM_ADD = 22;
 
 const float TAU = 6.28318530717958647692528676655900577;
 
+#ifdef OPLAT
+#define TEX_LOD(p, l) textureLod(ovg_push.tex, ovg_push.tex_smp, p, l)
+#define TEX_FETCH(p) texelFetch(ovg_push.tex, p, 0)
+#define GLYPH_LOD(p, l) textureLod(ovg_push.glyphtex, ovg_push.glyph_smp, p, l)
+#define GLYPH_FETCH(p) texelFetch(ovg_push.glyphtex, p, 0)
+#define PAINT_ROW(i) ovg_push.paints[i]
+#else
 uniform sampler2D tex;
 uniform sampler2D glyphtex;
+#define TEX_LOD(p, l) textureLod(tex, p, l)
+#define TEX_FETCH(p) texelFetch(tex, p, 0)
+#define GLYPH_LOD(p, l) textureLod(glyphtex, p, l)
+#define GLYPH_FETCH(p) texelFetch(glyphtex, p, 0)
+#define PAINT_ROW(i) paints.rows[i]
+#endif
 
 // The fragment's paint row, or its quad block's first vec4 (set by each
 // unit's main).
@@ -56,11 +70,15 @@ vec4 apply_tt(vec4 color, int tt) {
 uniform vec4 quad_paint[14];
 vec4 Q(int i) { return quad_paint[i]; }
 #elif defined(QUAD_UNIT)
+#ifndef OPLAT
 layout(std430) readonly buffer Paints { vec4 rows[]; } paints;
-vec4 Q(int i) { return paints.rows[paint_index + uint(i)]; }
+#endif
+vec4 Q(int i) { return PAINT_ROW(paint_index + uint(i)); }
 #else
+#ifndef OPLAT
 layout(std430) readonly buffer Paints { vec4 rows[]; } paints;
-vec4 P(int i) { return paints.rows[paint_index * 5u + uint(i)]; }
+#endif
+vec4 P(int i) { return PAINT_ROW(paint_index * 5u + uint(i)); }
 
 // The paint row (ovg.pack_paint_row): the matrix's linear part (row 0),
 // its translation, flags and mip level (row 1), the inner and outer
@@ -168,21 +186,21 @@ vec4 fill_color(int type, vec2 fpos) {
     } else if (type == FILL_IMAGE_GRADIENT) {
         // The ramp is the stops; inner_col carries the paint's alpha.
         vec2 g = gradient_t(fpos);
-        return textureLod(tex, vec2(g.x, 0.0), 0.0) * (inner_col() * g.y);
+        return TEX_LOD(vec2(g.x, 0.0), 0.0) * (inner_col() * g.y);
     } else if (type == FILL_IMAGE) {
-        return apply_tex_type(textureLod(tex, image_point(fpos), image_lod())) * inner_col();
+        return apply_tex_type(TEX_LOD(image_point(fpos), image_lod())) * inner_col();
     } else if (type == FILL_GRADIENT_CONIC) {
         return mix(inner_col(), outer_col(), conic_fraction(fpos));
     } else if (type == FILL_IMAGE_GRADIENT_CONIC) {
-        return textureLod(tex, vec2(conic_fraction(fpos), 0.0), 0.0) * inner_col();
+        return TEX_LOD(vec2(conic_fraction(fpos), 0.0), 0.0) * inner_col();
     } else if (type == FILL_IMAGE_LUMINANCE) {
         // A premultiplied image's luminance (Shader_Type.Fill_Image_Luminance).
         vec3 w = tex_type() == 1 ? vec3(0.3, 0.59, 0.11) : vec3(0.2125, 0.7154, 0.0721);
-        return vec4(clamp(dot(textureLod(tex, image_point(fpos), image_lod()).xyz, w), 0.0, 1.0)) * inner_col();
+        return vec4(clamp(dot(TEX_LOD(image_point(fpos), image_lod()).xyz, w), 0.0, 1.0)) * inner_col();
     } else if (type == FILL_IMAGE_BOUNDED) {
         // An image that covers only where it isn't transparent
         // (Shader_Type.Fill_Image_Bounded).
-        vec4 c = apply_tex_type(textureLod(tex, image_point(fpos), image_lod()));
+        vec4 c = apply_tex_type(TEX_LOD(image_point(fpos), image_lod()));
         if (c.a < 1.0 / 510.0) {
             discard;
         }

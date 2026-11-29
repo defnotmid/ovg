@@ -15,6 +15,7 @@
 // width instead), and its scissor's pixels (target pixels x0, y0, x1, y1:
 // draws aren't scissored, so instances of any scissor draw together), and
 // its state row (state.x, a row of `states`; the rest is padding).
+#ifndef OPLAT
 struct Shape_Instance {
     vec4 m;
     vec4 t;
@@ -50,12 +51,23 @@ layout(std430) readonly buffer States { vec4 rows[]; } states;
 #ifdef MOTION
 layout(std430) readonly buffer Motions { Shape_Motion rows[]; } motions;
 #endif
+#define WORD(i) shapes.words[i]
+#define MEMBER(i) members.rows[i]
+#define STATE_ROW(i) states.rows[i]
+#define MOTION_ROW(i) motions.rows[i]
+#else
+// gpu.glsl declares the structs and the push block's pointers to them.
+#define WORD(i) ovg_push.shapes[i]
+#define MEMBER(i) ovg_push.instances[i]
+#define STATE_ROW(i) ovg_push.states[i]
+#define MOTION_ROW(i) ovg_push.motions[i]
+#endif
 
-uint curves_word(uint i) { return shapes.words[i]; }
+uint curves_word(uint i) { return WORD(i); }
 
 // The fragment's state row (set by each unit's main, with paint_index).
 uint state_index;
-vec4 S(int i) { return states.rows[state_index * 5u + uint(i)]; }
+vec4 S(int i) { return STATE_ROW(state_index * 5u + uint(i)); }
 
 float opacity() { return S(4).x; }
 
@@ -113,7 +125,7 @@ void shape_clip() {
     rc = fpos.x * rc_linear.xy + fpos.y * rc_linear.zw + rc_offset;
 #endif
     if ((data.w & 0x80000000u) != 0u) {
-        vec4 clip = members.rows[data.w & 0x7fffffffu].clip;
+        vec4 clip = MEMBER(data.w & 0x7fffffffu).clip;
         if (any(lessThan(gl_FragCoord.xy, clip.xy)) || any(greaterThanEqual(gl_FragCoord.xy, clip.zw))) {
             discard;
         }
@@ -135,7 +147,7 @@ float clip_coverage() {
     if (clipped < 0.0 || p.x < S(1).w || p.y < S(2).w || p.x >= S(4).y || p.y >= S(4).z) {
         return 0.0;
     }
-    return texelFetch(glyphtex, ivec2(p - vec2(S(1).w, S(2).w)), 0).a;
+    return GLYPH_FETCH(ivec2(p - vec2(S(1).w, S(2).w))).a;
 }
 
 // A fill's coverage, eased across its edge (smoothstep) when its flags
@@ -154,7 +166,7 @@ int shape_rule(uint flags) {
 #ifdef MOTION
 // Instance `index`'s motion at p over `under` (a twin pixel) by coverage a.
 vec4 motion_over(uint index, vec2 p, float a, vec4 under) {
-    Shape_Motion m = motions.rows[index];
+    Shape_Motion m = MOTION_ROW(index);
     if (m.offset.z == 0.0) {
         return under;
     }
@@ -167,7 +179,7 @@ vec4 motion_over(uint index, vec2 p, float a, vec4 under) {
 // lists: its first word `at` and the lists' start (`lists`), from the
 // grid at word `grid` (its columns and rows in its first word).
 uvec2 group_cell(uint grid) {
-    uint dims = shapes.words[grid];
+    uint dims = WORD(grid);
     uint nx = dims & 0xffffu;
     uvec2 cell = min(uvec2(max(rc, 0.0)), uvec2(nx, dims >> 16) - 1u);
     return uvec2(grid + 1u + cell.y * nx + cell.x, grid + 1u + nx * (dims >> 16) + 1u);

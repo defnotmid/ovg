@@ -10,15 +10,15 @@
 void main() {
     shape_clip();
     // One draw_markers call's members: one state, the first's.
-    state_index = members.rows[data.z].state.x;
+    state_index = MEMBER(data.z).state.x;
     uvec2 cl = group_cell(data.x);
     uint at = cl.x;
     uint lists = cl.y;
     float cf = 0.0;
     float co = 0.0;
     uint fill_row = 0u;
-    for (uint k = shapes.words[at]; k < shapes.words[at + 1u]; k++) {
-        Shape_Instance s = members.rows[data.z + shapes.words[lists + k]];
+    for (uint k = WORD(at); k < WORD(at + 1u); k++) {
+        Shape_Instance s = MEMBER(data.z + WORD(lists + k));
         vec2 r;
         if (!member_point(s, r)) {
             continue;

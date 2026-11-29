@@ -15,9 +15,9 @@ void main() {
     uint at = cl.x;
     uint lists = cl.y;
     vec4 acc = vec4(0.0);
-    for (uint k = shapes.words[at]; k < shapes.words[at + 1u]; k++) {
-        uint index = data.z + shapes.words[lists + k];
-        Shape_Instance s = members.rows[index];
+    for (uint k = WORD(at); k < WORD(at + 1u); k++) {
+        uint index = data.z + WORD(lists + k);
+        Shape_Instance s = MEMBER(index);
         vec2 r;
         if (!member_point(s, r)) {
             continue;

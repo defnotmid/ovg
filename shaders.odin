@@ -76,6 +76,14 @@ SHADER_SHAPE_VERT :: #load("shaders/shape.vert", string)
 SHADER_COMMON :: #load("shaders/common.glsl", string)
 @(private = "file")
 SHADER_SHAPES :: #load("shaders/shapes.glsl", string)
+@(private = "file")
+SHADER_GPU :: #load("shaders/gpu.glsl", string)
+
+// The vertex shader that draws unit `u`: shapes.glsl's units pull shape
+// instances, the others quads.
+shader_vertex :: proc "contextless" (u: Shader_Unit) -> string {
+	return SHADER_SHAPE_VERT if SHADER_SOURCES[u].shapes else SHADER_QUAD_VERT
+}
 
 // The samplers and storage buffers a fragment unit may read, in the order
 // a backend binds them: a unit reads a prefix of each (shader_bindings_ok).
@@ -89,6 +97,19 @@ shader_prelude :: proc(u: Shader_Unit, motion: bool, allocator := context.alloca
 	// A quad unit reads its block (common.glsl's Q), a shape unit its paint row.
 	parts := [6]string{src.defines, "#define MOTION\n" if motion else "", "" if src.shapes else "#define QUAD_UNIT\n", SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
 	return strings.concatenate(parts[:], allocator)
+}
+
+// The preludes of unit `u` (`motion` its motion variant) under oplat's gpu/
+// layout (oksl's .Oplat; oplat's GPU_LAYOUT.md), for the gpu backend: its
+// fragment shader's, and the vertex shader's that draws it (shader_vertex),
+// each declaring the unit's push block (shaders/gpu.glsl); in `allocator`.
+shader_gpu_preludes :: proc(u: Shader_Unit, motion: bool, allocator := context.allocator) -> (vertex, fragment: string) {
+	src := SHADER_SOURCES[u]
+	quad := "" if src.shapes else "#define QUAD_UNIT\n"
+	vertex = strings.concatenate({"#define OPLAT\n", quad, SHADER_GPU}, allocator)
+	parts := [8]string{src.defines, "#define MOTION\n" if motion else "", quad, "#define OPLAT\n", SHADER_GPU, SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
+	fragment = strings.concatenate(parts[:], allocator)
+	return
 }
 
 // Whether a compiled unit's samplers (by name, in channel order) and storage

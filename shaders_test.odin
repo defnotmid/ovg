@@ -11,11 +11,7 @@ import "deps:oksl"
 @(test)
 test_shaders_compile :: proc(t: ^testing.T) {
 	for src, u in SHADER_SOURCES {
-		vert := SHADER_QUAD_VERT
-		#partial switch u {
-		case .Shape, .Shape_Box, .Shape_Group, .Marker_Group:
-			vert = SHADER_SHAPE_VERT
-		}
+		vert := shader_vertex(u)
 		for k in 0 ..< (2 if src.motion else 1) {
 			prelude := shader_prelude(u, k == 1, context.temp_allocator)
 			p, errors, ok := oksl.compile_pipeline({vertex = vert, fragment = src.source, fragment_prelude = prelude}, {dxbc = true})
@@ -60,4 +56,26 @@ test_shaders_compile :: proc(t: ^testing.T) {
 	testing.expect(t, !shader_bindings_ok({"glyphtex"}, {}))
 	testing.expect(t, !shader_bindings_ok({}, {"Paints", "Members"}))
 	testing.expect(t, shader_bindings_ok({"tex"}, {"Paints", "Shapes"}))
+}
+
+// Every unit and its motion variant compiles under oplat's gpu/ layout,
+// linked with its vertex shader: both stages declare the unit's push block,
+// 48 bytes for the quad units and 72 for the shape units (the gpu backend's
+// Quad_Draw and Shape_Draw), and read no loose uniform, buffer or input.
+@(test)
+test_shaders_compile_gpu :: proc(t: ^testing.T) {
+	for src, u in SHADER_SOURCES {
+		for k in 0 ..< (2 if src.motion else 1) {
+			vp, fp := shader_gpu_preludes(u, k == 1, context.temp_allocator)
+			p, errors, ok := oksl.compile_pipeline({vertex = shader_vertex(u), fragment = src.source, vertex_prelude = vp, fragment_prelude = fp}, {layout = .Oplat})
+			if !testing.expectf(t, ok, "%v (motion %v): %s", u, k == 1, oksl.format_errors(errors, context.temp_allocator)) {
+				continue
+			}
+			want := 72 if src.shapes else 48
+			testing.expectf(t, p.fragment.push.size == want && p.vertex.push.size == want, "%v: push blocks of %v and %v bytes", u, p.vertex.push.size, p.fragment.push.size)
+			testing.expectf(t, len(p.fragment.spirv) > 0 && len(p.fragment.msl) > 0 && len(p.vertex.spirv) > 0 && len(p.vertex.msl) > 0, "%v: SPIR-V and MSL", u)
+			testing.expectf(t, len(p.fragment.storage_buffers) == 0 && len(p.fragment.uniforms) == 0 && len(p.vertex.stage_inputs) == 0, "%v: loose bindings", u)
+			oksl.destroy_pipeline(p)
+		}
+	}
 }
