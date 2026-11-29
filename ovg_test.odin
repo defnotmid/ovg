@@ -457,6 +457,37 @@ test_sw_radial_gradient :: proc(t: ^testing.T) {
 	testing.expectf(t, mid > 110 && mid < 145, "mid %d", mid)
 }
 
+// Each gradient's t against its exact value at every pixel centre, black
+// to white: a linear gradient one unit long scaled up 200 times (an SVG
+// objectBoundingBox gradient: t is the paint space's x, not a distance
+// from far away), and a one-centre radial with radii 0.2 and 0.9 alike.
+@(test)
+test_sw_gradient_t_exact :: proc(t: ^testing.T) {
+	W :: 200
+	for radial in ([2]bool{false, true}) {
+		s: Sw
+		sw_open(&s, W, W)
+		p: Path
+		path_rect(&p, 0, 0, 1, 1)
+		set_transform(&s.canvas, transform_scaling(W, W))
+		paint := paint_radial_gradient(0.5, 0.5, 0.2, 0.9, BLACK, WHITE) if radial else paint_linear_gradient(0, 0, 1, 0, BLACK, WHITE)
+		fill_path(&s.canvas, &p, paint)
+		flush(&s.canvas)
+		worst: f32
+		for y in 0 ..< W {
+			for x in 0 ..< W {
+				q := Vec2{(f32(x) + 0.5) / W, (f32(y) + 0.5) / W}
+				g := (math.hypot(q.x - 0.5, q.y - 0.5) - 0.2) / 0.7 if radial else q.x
+				want := clamp(g, 0, 1) * 255
+				worst = max(worst, abs(f32(px(&s, u32(x), u32(y)).r) - want))
+			}
+		}
+		testing.expectf(t, worst <= 1, "gradient (radial %v) is %.1f levels off its exact t", radial, worst)
+		path_destroy(&p)
+		sw_close(&s)
+	}
+}
+
 // Gradient_Clip: nothing before the start, after the end, or outside a
 // two-point radial's cone; the zero value pads, as before.
 @(test)

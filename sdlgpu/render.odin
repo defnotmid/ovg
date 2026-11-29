@@ -29,8 +29,8 @@ Pipeline_Key :: struct {
 	second: sdl.GPUTextureFormat,
 }
 
-// `vg.Params` as the shader reads it (`vg.pack_frag_uniforms`).
-Paint :: [14][4]f32
+// A filter pass's block (`vg.Filter_Pass.paint`).
+Filter_Block :: [14][4]f32
 
 // A quad's vertex as the triangle pipeline takes it: the position, a (u, v)
 // pair in 0..1 as 16-bit fractions, and the row of the frame's paints it is
@@ -125,7 +125,8 @@ sdl_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 		return
 	}
 	vert_count := len(b.verts)
-	paint_count := len(frame.paints) + len(b.paints)
+	// The frame's paint rows (5 vec4 each), then the quads' blocks.
+	paint_count := len(frame.paints) * 5 + len(b.quads)
 	// Row 0 at least: the groups' records and the planner's quads take it.
 	state_count := max(len(frame.draw_states), 1)
 	instance_count := len(frame.shapes) + len(b.groups)
@@ -133,7 +134,7 @@ sdl_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 	// A frame whose buffers the device can't provide (out of memory, a lost
 	// device) is dropped, not drawn from nil buffers.
 	if !stream_reserve(b, &b.vertex_stream, vert_count * size_of(Vertex), {.VERTEX}) ||
-	   !stream_reserve(b, &b.paint_stream, paint_count * size_of(Paint), {.GRAPHICS_STORAGE_READ}) ||
+	   !stream_reserve(b, &b.paint_stream, paint_count * size_of([4]f32), {.GRAPHICS_STORAGE_READ}) ||
 	   !stream_reserve(b, &b.state_stream, state_count * size_of([5][4]f32), {.GRAPHICS_STORAGE_READ}) ||
 	   !stream_reserve(b, &b.instance_stream, instance_count * size_of(vg.Shader_Instance), {.GRAPHICS_STORAGE_READ}) ||
 	   (motion_count > 0 && !stream_reserve(b, &b.motion_stream, motion_count * size_of(vg.Shader_Motion), {.GRAPHICS_STORAGE_READ})) {
@@ -170,12 +171,13 @@ sdl_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 		}
 	}
 	if paint_count > 0 {
-		if paints := ([^]Paint)(stream_map(b, &b.paint_stream, paint_count)); paints != nil {
+		if rows := ([^][4]f32)(stream_map(b, &b.paint_stream, paint_count)); rows != nil {
+			paints := ([^][5][4]f32)(rows)
 			for params, i in frame.paints {
-				paints[i] = vg.pack_frag_uniforms(params)
+				paints[i] = vg.pack_paint_row(params)
 			}
-			copy(paints[len(frame.paints):paint_count], b.paints[:])
-			stream_commit(b, &b.paint_stream, copy_pass, paint_count * size_of(Paint))
+			copy(rows[len(frame.paints) * 5:paint_count], b.quads[:])
+			stream_commit(b, &b.paint_stream, copy_pass, paint_count * size_of([4]f32))
 		} else {
 			uploaded = false
 		}
@@ -311,7 +313,7 @@ extra_base :: proc(p: ^Planner) -> u32 {
 @(private = "file")
 plan_frame :: proc(b: ^SDL_Backend, images: ^vg.Image_Store, frame: vg.Frame, screen: Image) -> bool {
 	clear(&b.verts)
-	clear(&b.paints)
+	clear(&b.quads)
 	clear(&b.rows)
 	clear(&b.groups)
 	clear(&b.group_words)
@@ -422,7 +424,7 @@ plan_twin :: proc(p: ^Planner, target: Image) -> Image {
 	append(&b.twin_of, Twin_Of{target.texture, at})
 	twin := b.twins[at].image
 	if target.texture == p.screen.texture {
-		plan_quad(p, twin, {}, {blend = vg.composite_state_from_op(.Copy), format = TWIN_FORMAT, frag = .Main}, {texture_binding(b, nil), texture_binding(b, nil)}, {0, 0, f32(twin.width), f32(twin.height)}, add_paint(p, solid_paint({})))
+		plan_quad(p, twin, {}, {blend = vg.composite_state_from_op(.Copy), format = TWIN_FORMAT, frag = .Main}, {texture_binding(b, nil), texture_binding(b, nil)}, {0, 0, f32(twin.width), f32(twin.height)}, add_quad(p, {{}}))
 	}
 	return twin
 }
@@ -441,7 +443,7 @@ plan_composite_velocity :: proc(p: ^Planner, c: vg.Cmd_Composite_Velocity) {
 			continue
 		}
 		// The opacity rides in the paint's first word (fs_composite_velocity).
-		paint := add_paint(p, {0 = {c.opacity, 0, 0, 0}})
+		paint := add_quad(p, {{c.opacity, 0, 0, 0}})
 		nearest := p.b.samplers[4]
 		key := Pipeline_Key{blend = vg.composite_state_from_op(.Source_Over), format = TWIN_FORMAT, frag = .Composite_Velocity}
 		plan_quad(p, p.twin, p.origin, key, {{p.b.twins[t.twin].image.texture, nearest}, {alpha.texture, nearest}}, {c.x, c.y, c.w, c.h}, paint)
@@ -494,28 +496,19 @@ plan_quad :: proc(p: ^Planner, target: Image, origin: [2]i32, key: Pipeline_Key,
 	append(&p.b.verts, vertex(x0, y0, 0, 0, paint), vertex(x1, y1, 1, 1, paint), vertex(x0, y1, 0, 1, paint))
 }
 
-// A paint filling with premultiplied `color`.
-@(private = "file")
-solid_paint :: proc(color: [4]f32) -> Paint {
-	params := vg.default_params()
-	params.shader_type = .Fill_Color
-	params.inner_col = color
-	params.outer_col = color
-	params.stroke_mult = 1
-	params.stroke_thr = -1
-	return vg.pack_frag_uniforms(params)
-}
-
 @(private = "file")
 lookup :: proc(p: ^Planner, id: vg.Image_Id) -> ^Image {
 	entry := vg.image_store_get(p.images, id)
 	return (^Image)(entry.image.user) if entry != nil else nil
 }
 
+// A quad's block (its colour, a filter's parameters) after the frame's
+// paint rows: the vec4 it starts at, which the quad shaders read from on.
 @(private = "file")
-add_paint :: proc(p: ^Planner, paint: Paint) -> u32 {
-	append(&p.b.paints, paint)
-	return u32(len(p.frame.paints) + len(p.b.paints) - 1)
+add_quad :: proc(p: ^Planner, rows: [][4]f32) -> u32 {
+	at := u32(len(p.frame.paints) * 5 + len(p.b.quads))
+	append(&p.b.quads, ..rows)
+	return at
 }
 
 // A row drawing `cmd` into the current target (and its twin); the caller
@@ -586,7 +579,7 @@ plan_clear :: proc(p: ^Planner, cmd: vg.Command, c: vg.Cmd_Clear_Rect) {
 	if area.w <= 0 || area.h <= 0 {
 		return
 	}
-	paint := add_paint(p, solid_paint(vg.color_to_array(vg.premultiplied(c.color))))
+	paint := add_quad(p, {vg.color_to_array(vg.premultiplied(c.color))})
 	row := draw_row(p, cmd)
 	row.scissor = area
 	row.verts = {extra_base(p), 6}
@@ -661,7 +654,7 @@ plan_group :: proc(p: ^Planner, base: Row, c: vg.Cmd_Draw_Shapes, clip: [4]f32) 
 // One filter quad from `src` (and `backdrop`) into `dst`, a pass of its own
 // with Copy blend.
 @(private = "file")
-plan_filter_pass :: proc(p: ^Planner, src, backdrop, dst: ^Image, paint: Paint) {
+plan_filter_pass :: proc(p: ^Planner, src, backdrop, dst: ^Image, paint: Filter_Block) {
 	if dst == nil {
 		return
 	}
@@ -674,7 +667,8 @@ plan_filter_pass :: proc(p: ^Planner, src, backdrop, dst: ^Image, paint: Paint) 
 		verts    = {extra_base(p), 6},
 		own_pass = true,
 	})
-	emit_quad(p, f32(dst.width), f32(dst.height), add_paint(p, paint))
+	paint := paint
+	emit_quad(p, f32(dst.width), f32(dst.height), add_quad(p, paint[:]))
 }
 
 @(private = "file")

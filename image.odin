@@ -426,7 +426,9 @@ filter_backdrop :: proc "contextless" (f: Image_Filter) -> Image_Id {
 // One pass of an image filter as every backend draws it with the filter
 // unit (shaders/filter.frag): a quad over the whole of its output, reading
 // `tex` (the filter's source, or the intermediate) and `glyphtex` (the
-// backdrop) through `paint`, a paint row as `pack_frag_uniforms` packs one.
+// backdrop) through `paint`, the filter's block of 14 vec4: its parameters,
+// and the source's extent (row 9 .xy), texture type (row 10 .z) and the
+// pass's shader type (row 10 .w).
 // `from_mid` reads the intermediate for the source, `to_mid` writes it for
 // the target.
 Filter_Pass :: struct {
@@ -470,16 +472,14 @@ filter_plan :: proc "contextless" (filter: Image_Filter, src, dst: Image_Info, b
 		tts := [2]f32{tex_type_for(src), 2 if gray else 0}
 		for k in 0 ..< 2 {
 			coeff, taps := blur_pass_coefficients(sigmas[k])
-			params := default_params()
-			params.shader_type = .Filter_Image
-			params.extent = extent
-			params.paint_mat = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}
-			params.image_blur_filter_coeff = coeff
-			params.image_blur_filter_taps = f32(taps)
-			params.image_blur_filter_edge = f32(edge)
-			params.image_blur_filter_direction = dirs[k]
-			params.tex_type = tts[k]
-			plan.passes[k] = {pack_frag_uniforms(params), k == 1, k == 0}
+			// The direction and taps (row 11 .yzw), the incremental
+			// coefficients and the edge (row 12).
+			frag: [14][4]f32
+			frag[9] = {extent.x, extent.y, 0, 0}
+			frag[10] = {0, 0, tts[k], f32(Shader_Type.Filter_Image)}
+			frag[11] = {0, dirs[k].x, dirs[k].y, f32(taps)}
+			frag[12] = {coeff[0], coeff[1], coeff[2], f32(edge)}
+			plan.passes[k] = {frag, k == 1, k == 0}
 		}
 		plan.count = 2
 		return plan, true

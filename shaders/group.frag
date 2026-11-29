@@ -38,7 +38,7 @@ void main() {
         if (coverage < 1.0 / 510.0) {
             continue;
         }
-        vec4 c = fill_color(shader_type(), fpos) * opacity() * (stroke_mask(vec2(0.5, shape_ease(s.data.z, coverage))) * scissor_mask(fpos));
+        vec4 c = fill_color(shader_type(), fpos) * opacity() * (min(1.0, shape_ease(s.data.z, coverage)) * scissor_mask(fpos));
         acc = c + acc * (1.0 - c.a);
 #ifdef MOTION
         mo = motion_over(index, fpos, c.a, mo);

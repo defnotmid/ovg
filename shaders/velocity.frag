@@ -5,7 +5,7 @@
 //
 // Default: a layer's motion composited onto the twin (ovg
 // Cmd_Composite_Velocity), drawn over the layer's window: its twin (`tex`)
-// at its coverage (`glyphtex`'s alpha) and opacity (the paint's P(0).x),
+// at its coverage (`glyphtex`'s alpha) and opacity (its block's Q(0).x),
 // both read at the pixel (a nearest sampler over a quad on their texels).
 // RESOLVE: the screen's twin (`tex`) as velocity (RG) and nearness (R)
 // targets.
@@ -43,6 +43,6 @@ void main() {
     nearness = vec4(t.z, 0.0, 0.0, 0.0);
 #else
     paint_index = fpaint;
-    color = twin_composite(t, textureLod(glyphtex, ftcoord, 0.0).a, P(0).x);
+    color = twin_composite(t, textureLod(glyphtex, ftcoord, 0.0).a, Q(0).x);
 #endif
 }

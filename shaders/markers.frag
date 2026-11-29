@@ -47,11 +47,11 @@ void main() {
     co *= clipped;
     if (cf >= 1.0 / 510.0) {
         paint_index = fill_row;
-        result = fill_color(shader_type(), fpos) * opacity() * (stroke_mask(vec2(0.5, cf)) * scissor_mask(fpos));
+        result = fill_color(shader_type(), fpos) * opacity() * (min(1.0, cf) * scissor_mask(fpos));
     }
     if (co >= 1.0 / 510.0) {
         paint_index = data.y;
-        vec4 o = fill_color(shader_type(), fpos) * opacity() * (stroke_mask(vec2(0.5, co)) * scissor_mask(fpos));
+        vec4 o = fill_color(shader_type(), fpos) * opacity() * (min(1.0, co) * scissor_mask(fpos));
         result = o + result * (1.0 - o.a);
     }
     if (result.a < 1.0 / 510.0) {

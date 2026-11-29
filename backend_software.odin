@@ -85,7 +85,7 @@ Software_Backend :: struct {
 	// source. Each is compiled the first time a run draws with it.
 	programs:  [Sw_Unit][2]Sw_Program_Unit,
 	// The frame's paints, draw states and motions as the shaders read them.
-	paint_rows:  [dynamic][14][4]f32,
+	paint_rows:  [dynamic][5][4]f32,
 	state_rows:  [dynamic][5][4]f32,
 	motion_rows: [dynamic]Shader_Motion,
 	// A run's groups (Cmd_Draw_Shapes.group), built before its bands: their
@@ -199,7 +199,7 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b.twin_at = make([dynamic]int, allocator)
 	b.velocity = make([dynamic][2]f32, allocator)
 	b.nearness = make([dynamic]f32, allocator)
-	b.paint_rows = make([dynamic][14][4]f32, allocator)
+	b.paint_rows = make([dynamic][5][4]f32, allocator)
 	b.state_rows = make([dynamic][5][4]f32, allocator)
 	b.motion_rows = make([dynamic]Shader_Motion, allocator)
 	b.group_words = make([dynamic]u32, allocator)
@@ -496,7 +496,7 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 	// The paints, states and motions as the shaders read them, once a frame.
 	resize(&b.paint_rows, len(frame.paints))
 	for p, i in frame.paints {
-		b.paint_rows[i] = pack_frag_uniforms(p)
+		b.paint_rows[i] = pack_paint_row(p)
 	}
 	resize(&b.state_rows, len(frame.draw_states))
 	for d, i in frame.draw_states {
@@ -2402,34 +2402,34 @@ sw_match_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Com
 // flipped), and whether texels are straight (premultiplied as the shader's
 // apply_tt does) or read as luminance (`luminance_ok`).
 @(private = "file")
-sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[14][4]f32, sr: ^[5][4]f32, luminance_ok: bool) -> (tex: Sw_Texture, ox, oy: i32, flip, straight, luminance, ok: bool) {
+sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[5][4]f32, sr: ^[5][4]f32, luminance_ok: bool) -> (tex: Sw_Texture, ox, oy: i32, flip, straight, luminance, ok: bool) {
 	// A luminance read's tex_type picks its weights; an image's is 0 for
 	// premultiplied texels and 1 for straight ones. A bounded image is an
 	// image (sw_blit_image skips its transparent texels).
-	luminance = luminance_ok && pr[10][3] == f32(Shader_Type.Fill_Image_Luminance)
-	is_image := pr[10][3] == f32(Shader_Type.Fill_Image) || pr[10][3] == f32(Shader_Type.Fill_Image_Bounded)
-	image := is_image && (pr[10][2] == 0 || pr[10][2] == 1)
-	if !image && !luminance || pr[10][0] < 1 {
+	luminance = luminance_ok && paint_row_type(pr) == .Fill_Image_Luminance
+	is_image := paint_row_type(pr) == .Fill_Image || paint_row_type(pr) == .Fill_Image_Bounded
+	image := is_image && (paint_row_tex_type(pr) == 0 || paint_row_tex_type(pr) == 1)
+	if !image && !luminance {
 		return
 	}
-	straight = image && pr[10][2] == 1
+	straight = image && paint_row_tex_type(pr) == 1
 	if sr[0][1] != 0 || sr[1][0] != 0 {
 		return
 	}
-	if pr[3][0] != 1 || pr[3][1] != 0 || pr[4][0] != 0 || (pr[4][1] != 1 && pr[4][1] != -1) {
+	if pr[0][0] != 1 || pr[0][1] != 0 || pr[0][2] != 0 || (pr[0][3] != 1 && pr[0][3] != -1) {
 		return
 	}
-	flip = pr[4][1] == -1
+	flip = pr[0][3] == -1
 	t, tex_ok := lookup_texture(images, cmd.image)
 	if !tex_ok || t.format != .RGBA8 || .Repeat_X in t.flags || .Repeat_Y in t.flags {
 		return
 	}
-	if pr[9][0] != f32(t.width) || pr[9][1] != f32(t.height) {
+	if pr[4][0] != f32(t.width) || pr[4][1] != f32(t.height) {
 		return
 	}
-	// A texel's position is the pixel's, offset by pr[5] (y negated first
+	// A texel's position is the pixel's, offset by the translation (y negated first
 	// when flipped).
-	ox_f, oy_f := -pr[5][0], pr[5][1] if flip else -pr[5][1]
+	ox_f, oy_f := -pr[1][0], pr[1][1] if flip else -pr[1][1]
 	ox, oy = i32(math.round(ox_f)), i32(math.round(oy_f))
 	if abs(f32(ox) - ox_f) > 1e-4 || abs(f32(oy) - oy_f) > 1e-4 {
 		return
@@ -2462,7 +2462,7 @@ sw_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, 
 	w := int(x1 - x0)
 	pr := &b.paint_rows[inst.paint]
 	sr := &b.state_rows[inst.state]
-	tint := pr[6] * sr[4][0]
+	tint := pr[2] * sr[4][0]
 	has_scissor, in_x0, in_x1, alive := sw_scissor_x(sr, int(x0), w, op == .Copy)
 	if !alive {
 		return true
@@ -2493,7 +2493,7 @@ sw_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, 
 	}
 	// A bounded image leaves the pixels under its transparent texels as
 	// they were, whatever the operation (Shader_Type.Fill_Image_Bounded).
-	bounded := pr[10][3] == f32(Shader_Type.Fill_Image_Bounded)
+	bounded := paint_row_type(pr) == .Fill_Image_Bounded
 	// Straight texels are premultiplied in floats as each is blended, so
 	// they take blend_px rather than the unit tint's byte loops, as do a
 	// bounded image's under an operation that writes transparent texels.
@@ -2550,10 +2550,10 @@ sw_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, 
 		}
 	}
 
-	if pr[10][3] == f32(Shader_Type.Fill_Image_Luminance) {
+	if paint_row_type(pr) == .Fill_Image_Luminance {
 		// Each texel's luminance as white of that alpha (fill_color's
 		// FILL_IMAGE_LUMINANCE), then blended as the shader's.
-		lw := #simd[4]f32{0.3, 0.59, 0.11, 0} if pr[10][2] == 1 else #simd[4]f32{0.2125, 0.7154, 0.0721, 0}
+		lw := #simd[4]f32{0.3, 0.59, 0.11, 0} if paint_row_tex_type(pr) == 1 else #simd[4]f32{0.2125, 0.7154, 0.0721, 0}
 		for y in y0 ..< y1 {
 			my: f32 = 1
 			if has_scissor {
@@ -2754,7 +2754,7 @@ sw_can_fill_solid :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Comma
 	}
 	pr := &b.paint_rows[inst.paint]
 	sr := &b.state_rows[inst.state]
-	if pr[10][3] == f32(Shader_Type.Fill_Color) {
+	if paint_row_type(pr) == .Fill_Color {
 		return sr[0][1] == 0 && sr[1][0] == 0
 	}
 	// A 1:1 image under source-over: its texels give each pixel's colour.
@@ -2809,7 +2809,7 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 	tex: Sw_Texture
 	tox, toy: i32
 	tflip, tstraight, texels: bool
-	if pr[10][3] != f32(Shader_Type.Fill_Color) {
+	if paint_row_type(pr) != .Fill_Color {
 		ok: bool
 		tex, tox, toy, tflip, tstraight, _, ok = sw_texel_map(images, cmd, pr, sr, false)
 		if !ok || is_copy {
@@ -2842,7 +2842,7 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 
 	// Base premultiplied color times the opacity, scaled by
 	// stroke_mask(0.5, 1).
-	base := saturate4(pr[6] * sr[4][0] * min(f32(1), pr[10][0]))
+	base := saturate4(pr[2] * sr[4][0])
 	packed_src := transmute(u32)to_unorm8x4(base)
 	opaque_src := is_copy || base[3] >= 1
 	base255_s := simd.from_array(base * 255)
@@ -2870,7 +2870,7 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 		// coverage and scissor, source-over.
 		src_px := slice.reinterpret([]u32, tex.pixels)
 		tw, th := int(tex.width), int(tex.height)
-		tint4 := simd.from_array(pr[6] * sr[4][0] * min(f32(1), pr[10][0]))
+		tint4 := simd.from_array(pr[2] * sr[4][0])
 		inv255 := #simd[4]f32{1.0 / 255, 1.0 / 255, 1.0 / 255, 1.0 / 255}
 		for row in 0 ..< h {
 			py := int(y0) + row
@@ -3384,7 +3384,7 @@ sw_glyph_assign :: proc(b: ^Software_Backend, frame: Frame, cmd: Command, target
 	}
 	pr := &b.paint_rows[inst.paint]
 	sr := &b.state_rows[inst.state]
-	if pr[10][3] != f32(Shader_Type.Fill_Color) || sr[0][1] != 0 || sr[1][0] != 0 {
+	if paint_row_type(pr) != .Fill_Color || sr[0][1] != 0 || sr[1][0] != 0 {
 		return false
 	}
 	bb := b.bounds[i]

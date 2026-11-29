@@ -1,7 +1,7 @@
-// Quads (clears, images copied unclipped) through their paint, after
-// common.glsl. MOTION: a target with a velocity twin, whose second colour
-// target takes still and farthest at the colour's alpha (a clear's Copy
-// blend on both).
+// Quads that fill with one colour (clears, a twin's reset), after
+// common.glsl: their block's first vec4, premultiplied. MOTION: a target
+// with a velocity twin, whose second colour target takes still and
+// farthest at the colour's alpha (a clear's Copy blend on both).
 
 layout(location = 0) in vec2 ftcoord;
 layout(location = 1) in vec2 fpos;
@@ -12,26 +12,9 @@ layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 motion;
 #endif
 
-vec4 main_color() {
-    paint_index = fpaint;
-    int type = shader_type();
-    float stroke_alpha = 1.0;
-    if (type != TEXTURE_COPY_UNCLIPPED) {
-        stroke_alpha = stroke_mask(ftcoord);
-        if (stroke_alpha < stroke_thr()) {
-            discard;
-        }
-    }
-    if (type == TEXTURE_COPY_UNCLIPPED) {
-        return apply_tex_type(textureLod(tex, ftcoord, 0.0)) * inner_col();
-    }
-    vec4 result = fill_color(type, fpos);
-    result *= stroke_alpha;
-    return result;
-}
-
 void main() {
-    vec4 c = main_color();
+    paint_index = fpaint;
+    vec4 c = Q(0);
     color = c;
 #ifdef MOTION
     motion = vec4(0.0, 0.0, 0.0, c.a);

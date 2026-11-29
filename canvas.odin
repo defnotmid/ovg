@@ -816,7 +816,7 @@ rec_paint_row :: proc(c: ^Recorder, paint: Paint, t: Transform2D) -> Paint_Row {
 	flavor := paint.flavor
 	cmd: Command
 	attach_paint_image(c, &cmd, &flavor)
-	params := params_from_paint(&c.images, paint_space(paint, t), &flavor, c.fringe_width, c.fringe_width, -1)
+	params := params_from_paint(&c.images, paint_space(paint, t), &flavor)
 	if c.image_bounded && params.shader_type == .Fill_Image {
 		params.shader_type = .Fill_Image_Bounded
 	}
@@ -824,7 +824,7 @@ rec_paint_row :: proc(c: ^Recorder, paint: Paint, t: Transform2D) -> Paint_Row {
 		params.shader_type = .Fill_Image_Luminance
 		params.tex_type = 1 if l == .Pdf else 0
 	}
-	params.spread = f32(u8(paint.spread) | transmute(u8)paint.gradient_clip << 2)
+	params.spread = u8(paint.spread) | transmute(u8)paint.gradient_clip << 2
 	return {add_paint(c, params), cmd.image, true}
 }
 
@@ -1017,8 +1017,6 @@ solid_paint :: proc(c: ^Recorder, color: [4]f32) -> u32 {
 	params.shader_type = .Fill_Color
 	params.inner_col = color
 	params.outer_col = color
-	params.stroke_mult = 1
-	params.stroke_thr = -1
 	return add_paint(c, params)
 }
 
@@ -1219,21 +1217,13 @@ screenshot :: proc(c: ^Recorder, allocator := context.allocator) -> (Screenshot,
 
 // ---- shader parameters ------------------------------------------------------------
 
-// Builds the uniforms for one draw from the paint and global state. Port of
-// femtovg's `Params::new`.
-params_from_paint :: proc(
-	images: ^Image_Store,
-	global_transform: Transform2D,
-	flavor: ^Paint_Flavor,
-	stroke_width: f32,
-	fringe_width: f32,
-	stroke_thr: f32,
-) -> Params {
+// A paint as its row's fields (Params), from the paint and the transform
+// from its space to drawing coordinates. Each kind's normalisation goes
+// into the matrix where that is exact: a linear gradient's t is x. An
+// image keeps its size apart, so a 1:1 image's matrix is whole numbers
+// (sw_texel_map compares them).
+params_from_paint :: proc(images: ^Image_Store, global_transform: Transform2D, flavor: ^Paint_Flavor) -> Params {
 	p := default_params()
-
-	p.stroke_mult = (stroke_width * 0.5 + fringe_width * 0.5) / fringe_width
-	p.stroke_thr = stroke_thr
-
 	inv := TRANSFORM_IDENTITY
 	switch f in flavor {
 	case Paint_Color:
@@ -1263,13 +1253,16 @@ params_from_paint :: proc(
 			inv = transform_inverse(t)
 		}
 		p.shader_type = .Fill_Image
-		p.tex_type = tex_type_for(info)
+		p.tex_type = u8(tex_type_for(info))
 		// Level 0's texels a pixel's step moves by, along x and along y.
 		sx, sy := f32(info.width) / f.width, f32(info.height) / f.height
 		step := max(inv[0] * inv[0] * sx * sx + inv[1] * inv[1] * sy * sy, inv[2] * inv[2] * sx * sx + inv[3] * inv[3] * sy * sy)
 		p.image_lod = 0.5 * math.log2(step) if step > 1 else 0
 	case Paint_Linear_Gradient:
-		LARGE :: 1e5
+		// t = 0 at the start and 1 at the end, along the line between
+		// them: (q - start) . dir / d in paint units q. A gradient shorter
+		// than 1e-4 units steps across its start along y, its step at
+		// least 1e-6 units, so that no division is by 0.
 		dx := f.end.x - f.start.x
 		dy := f.end.y - f.start.y
 		d := math.hypot(dx, dy)
@@ -1279,25 +1272,22 @@ params_from_paint :: proc(
 		} else {
 			dx, dy = 0, 1
 		}
-		t := Transform2D{dy, -dx, dx, dy, f.start.x - dx * LARGE, f.start.y - dy * LARGE}
-		inv = transform_inverse(transform_multiply(t, global_transform))
-		p.extent = {LARGE, LARGE + d * 0.5}
-		// In paint units, which a paint transform may scale (SVG
-		// objectBoundingBox): no one-unit minimum.
-		p.feather = max(d, 1e-6)
+		step := max(d, 1e-6)
+		to_t := Transform2D{dx / step, 0, dy / step, 0, 0.5 - (dx * f.start.x + dy * f.start.y + d * 0.5) / step, 0}
+		inv = transform_multiply(transform_inverse(global_transform), to_t)
 		apply_gradient_colors(&p, f.colors, false)
 	case Paint_Radial_Gradient:
 		t := transform_translation(f.center.x, f.center.y)
 		inv = transform_inverse(transform_multiply(t, global_transform))
 		if f.focal != {} || f.in_radius > f.out_radius {
-			p.extent = {f.out_radius, f.in_radius}
-			p.focal = {1, f.focal.x, f.focal.y}
+			p.focal = true
+			p.radii = {f.out_radius, f.in_radius}
+			p.focal_at = f.focal
 		} else {
-			r := (f.in_radius + f.out_radius) * 0.5
-			fe := f.out_radius - f.in_radius
-			p.extent = {r, r}
-			p.radius = r
-			p.feather = max(fe, 1e-6)
+			// t = (|q| - in) / (out - in), the width at least 1e-6 units.
+			width := max(f.out_radius - f.in_radius, 1e-6)
+			p.radial = true
+			p.radii = {(f.in_radius + f.out_radius) * 0.5 - width * 0.5, width}
 		}
 		apply_gradient_colors(&p, f.colors, false)
 	case Paint_Conic_Gradient:
@@ -1305,7 +1295,7 @@ params_from_paint :: proc(
 		inv = transform_inverse(transform_multiply(t, global_transform))
 		apply_gradient_colors(&p, f.colors, true)
 	}
-	p.paint_mat = transform_to_mat3x4(inv)
+	p.paint_mat = inv
 	return p
 }
 

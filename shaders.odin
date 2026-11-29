@@ -12,7 +12,7 @@ import cv "deps:ocurves"
 // The fragment units, each but the last three with a motion-blur variant
 // that writes its target's velocity twin beside the colour.
 Shader_Unit :: enum u8 {
-	// Quads: clears, images.
+	// Quads of one colour: clears, a twin's reset.
 	Main,
 	// Quads of image filters, apart so that the draws' shader doesn't
 	// carry them.
@@ -86,7 +86,8 @@ SHADER_BUFFERS :: [5]string{"Paints", "Shapes", "Members", "States", "Motions"}
 // `motion` its motion variant's; in `allocator`.
 shader_prelude :: proc(u: Shader_Unit, motion: bool, allocator := context.allocator) -> string {
 	src := SHADER_SOURCES[u]
-	parts := [5]string{src.defines, "#define MOTION\n" if motion else "", SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
+	// A quad unit reads its block (common.glsl's Q), a shape unit its paint row.
+	parts := [6]string{src.defines, "#define MOTION\n" if motion else "", "" if src.shapes else "#define QUAD_UNIT\n", SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
 	return strings.concatenate(parts[:], allocator)
 }
 

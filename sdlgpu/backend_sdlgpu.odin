@@ -125,10 +125,11 @@ SDL_Backend :: struct {
 	transparent:      ^Image,
 	// SPIR-V or MSL, whichever the device takes.
 	shader_format:    sdl.GPUShaderFormat,
-	// The planned frame (render.odin): the quads and paints the backend adds
-	// after the frame's, and the rows that draw them all.
+	// The planned frame (render.odin): the quads the backend adds, their
+	// blocks (vec4s after the frame's paint rows), and the rows that draw
+	// them all.
 	verts:            [dynamic]Vertex,
-	paints:           [dynamic]Paint,
+	quads:            [dynamic][4]f32,
 	rows:             [dynamic]Row,
 	// Each frame shape instance's shape, as a word offset in `shapes`, and
 	// its scissor's pixels (target pixels x0, y0, x1, y1).
@@ -185,7 +186,7 @@ init :: proc(b: ^SDL_Backend, device: ^sdl.GPUDevice = nil, allocator := context
 		scratch   = make([dynamic]Cached_Texture, allocator),
 		pipelines = make(map[Pipeline_Key]^sdl.GPUGraphicsPipeline, allocator),
 		verts     = make([dynamic]Vertex, allocator),
-		paints    = make([dynamic]Paint, allocator),
+		quads     = make([dynamic][4]f32, allocator),
 		rows      = make([dynamic]Row, allocator),
 		shape_offsets = make([dynamic]u32, allocator),
 		shape_clips = make([dynamic][4]f32, allocator),
@@ -262,7 +263,7 @@ destroy :: proc(b: ^SDL_Backend) {
 		delete(b.pipelines)
 		delete(b.scratch)
 		delete(b.verts)
-		delete(b.paints)
+		delete(b.quads)
 		delete(b.rows)
 		delete(b.shape_offsets)
 		delete(b.shape_clips)
@@ -326,7 +327,7 @@ destroy :: proc(b: ^SDL_Backend) {
 		}
 	}
 	delete(b.verts)
-	delete(b.paints)
+	delete(b.quads)
 	delete(b.rows)
 	delete(b.shape_offsets)
 	delete(b.shape_clips)

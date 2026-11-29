@@ -32,14 +32,21 @@ void quad_inputs() {}
 
 layout(location = 0) out vec4 color;
 
-vec2 blur_direction() { return P(11).yz; }
-int blur_taps() { return int(P(11).w); }
-vec3 blur_coeff() { return P(12).xyz; }
-int blur_edge() { return int(P(12).w); }
+// The filter's block (vg.Filter_Pass.paint): the source's extent (row 9
+// .xy), texture type (row 10 .z) and the pass's shader type (row 10 .w).
+vec2 extent() { return Q(9).xy; }
+int tex_type() { return int(Q(10).z); }
+int shader_type() { return int(Q(10).w); }
+vec4 apply_tex_type(vec4 color) { return apply_tt(color, tex_type()); }
+
+vec2 blur_direction() { return Q(11).yz; }
+int blur_taps() { return int(Q(11).w); }
+vec3 blur_coeff() { return Q(12).xyz; }
+int blur_edge() { return int(Q(12).w); }
 // The operation (blend mode, composite operator, colour space direction)
 // and the second input's tex type.
-int filter_op() { return int(P(9).z); }
-int backdrop_tex_type() { return int(P(13).x); }
+int filter_op() { return int(Q(9).z); }
+int backdrop_tex_type() { return int(Q(13).x); }
 
 // One blur tap at pixel `p` of an `ext`-sized image: transparent beyond it,
 // or the nearest edge pixel (`clamp_edge`).
@@ -186,10 +193,10 @@ vec4 composite_pixel(int op, vec4 k, vec4 i1, vec4 i2) {
 
 // ---- neighbourhood filters --------------------------------------------------
 //
-// Uniforms: the valid rectangle (x0, y0, x1, y1) in P(9).zw, P(10).xy; per
-// filter parameters in P(0..8), P(11), P(12).
+// Uniforms: the valid rectangle (x0, y0, x1, y1) in Q(9).zw, Q(10).xy; per
+// filter parameters in Q(0..8), Q(11), Q(12).
 
-vec4 valid_rect() { return vec4(P(9).zw, P(10).xy); }
+vec4 valid_rect() { return vec4(Q(9).zw, Q(10).xy); }
 
 // The source's pixel p (premultiplied), transparent beyond the image.
 vec4 texel(ivec2 p) {
@@ -209,11 +216,11 @@ float floor_round(float v) {
 }
 
 vec4 morphology(ivec2 p) {
-    float rf = clamp(P(0).x, 0.0, float(MORPHOLOGY_MAX_RADIUS));
+    float rf = clamp(Q(0).x, 0.0, float(MORPHOLOGY_MAX_RADIUS));
     int r = int(rf);
     float frac = rf - float(r);
-    bool dilate = P(0).y != 0.0;
-    int axis = int(P(0).z);
+    bool dilate = Q(0).y != 0.0;
+    int axis = int(Q(0).z);
     vec4 vr = valid_rect();
     int c = axis == 0 ? p.x : p.y;
     int lo = int(axis == 0 ? vr.x : vr.y);
@@ -283,12 +290,12 @@ vec4 lighting(ivec2 p) {
         }
         g.y = sum / weight * 2.0 / float(yd - yu);
     }
-    float surface_scale = P(0).w;
-    bool specular = P(1).x != 0.0;
-    int kind = int(P(1).y);
-    float constant_ = P(1).z;
-    float spec_exp = P(1).w;
-    vec3 position = P(2).xyz;
+    float surface_scale = Q(0).w;
+    bool specular = Q(1).x != 0.0;
+    int kind = int(Q(1).y);
+    float constant_ = Q(1).z;
+    float spec_exp = Q(1).w;
+    vec3 position = Q(2).xyz;
     vec3 n = vec3(-g.x * surface_scale, -g.y * surface_scale, 1.0);
     vec3 lv = position;
     if (kind != 0) {
@@ -296,16 +303,16 @@ vec4 lighting(ivec2 p) {
         float len_v = length(v);
         lv = len_v > 0.0 ? v / len_v : v;
     }
-    vec3 light = P(0).xyz * 255.0;
+    vec3 light = Q(0).xyz * 255.0;
     if (kind == 2) {
-        vec3 s = P(3).xyz - position;
+        vec3 s = Q(3).xyz - position;
         float len_s = length(s);
         if (len_s > 0.0) s /= len_s;
         float minus_l_dot_s = -dot(lv, s);
-        if (minus_l_dot_s <= 0.0 || minus_l_dot_s < P(3).w) {
+        if (minus_l_dot_s <= 0.0 || minus_l_dot_s < Q(3).w) {
             light = vec3(0.0);
         } else {
-            float f = pow(minus_l_dot_s, P(2).w);
+            float f = pow(minus_l_dot_s, Q(2).w);
             light = floor(clamp(light * f, 0.0, 255.0) + 0.5);
         }
     }
@@ -327,7 +334,7 @@ vec4 lighting(ivec2 p) {
 }
 
 vec4 tile(ivec2 p) {
-    ivec4 r = ivec4(round(P(0)));
+    ivec4 r = ivec4(round(Q(0)));
     if (r.z < 1 || r.w < 1) return vec4(0.0);
     int tx = ((p.x - r.x) % r.z + r.z) % r.z;
     int ty = ((p.y - r.y) % r.w + r.w) % r.w;
@@ -336,8 +343,8 @@ vec4 tile(ivec2 p) {
 
 vec4 displacement(ivec2 p) {
     vec4 m = backdrop_texel(p);
-    vec2 d = vec2(m[int(P(0).z) & 3], m[int(P(0).w) & 3]) - 0.5;
-    vec2 o = vec2(floor_round(float(p.x) + d.x * P(0).x), floor_round(float(p.y) + d.y * P(0).y));
+    vec2 d = vec2(m[int(Q(0).z) & 3], m[int(Q(0).w) & 3]) - 0.5;
+    vec2 o = vec2(floor_round(float(p.x) + d.x * Q(0).x), floor_round(float(p.y) + d.y * Q(0).y));
     vec4 vr = valid_rect();
     if (o.x >= vr.x && o.y >= vr.y && o.x < vr.z && o.y < vr.w) return texel(ivec2(o));
     return vec4(0.0);
@@ -349,12 +356,12 @@ vec4 convolve(ivec2 p) {
     int vw = vr.z - vr.x;
     int vh = vr.w - vr.y;
     if (vw <= 0 || vh <= 0) return vec4(0.0);
-    ivec2 order = ivec2(P(11).xy);
-    ivec2 target = ivec2(P(11).zw);
-    float divisor = P(12).x;
-    float bias = P(12).y;
-    int edge = int(P(12).z);
-    bool preserve = P(12).w != 0.0;
+    ivec2 order = ivec2(Q(11).xy);
+    ivec2 target = ivec2(Q(11).zw);
+    float divisor = Q(12).x;
+    float bias = Q(12).y;
+    int edge = int(Q(12).z);
+    bool preserve = Q(12).w != 0.0;
     vec4 sum = vec4(0.0);
     for (int i = 0; i < CONVOLVE_MAX_KERNEL; i++) {
         if (i >= order.x * order.y) break;
@@ -372,7 +379,7 @@ vec4 convolve(ivec2 p) {
             ty = clamp(ty, vr.y, vr.w - 1);
         }
         int ki = (order.y - oy - 1) * order.x + (order.x - ox - 1);
-        float k = P(ki / 4)[ki % 4];
+        float k = Q(ki / 4)[ki % 4];
         vec4 c = texel(ivec2(tx, ty));
         sum += (preserve ? unpremultiply(c) : c) * k;
     }
@@ -451,15 +458,15 @@ vec4 noise2(vec2 v, bool stitch, ivec4 st) {
 }
 
 vec4 turbulence(ivec2 p) {
-    vec2 v = (vec2(p) + P(0).xy) * P(0).zw;
-    int octaves = int(P(1).x);
-    bool fractal = P(1).y != 0.0;
-    bool stitch = P(1).z != 0.0;
+    vec2 v = (vec2(p) + Q(0).xy) * Q(0).zw;
+    int octaves = int(Q(1).x);
+    bool fractal = Q(1).y != 0.0;
+    bool stitch = Q(1).z != 0.0;
     ivec4 st = ivec4(0);
     if (stitch) {
         // resvg passes the pixel's place in the region as the tile origin.
-        ivec2 cells = ivec2(P(2).xy);
-        st = ivec4(cells, cells + ivec2(floor((vec2(p) - P(2).zw) * P(3).xy)));
+        ivec2 cells = ivec2(Q(2).xy);
+        st = ivec4(cells, cells + ivec2(floor((vec2(p) - Q(2).zw) * Q(3).xy)));
     }
     vec4 sum = vec4(0.0);
     float ratio = 1.0;
@@ -472,7 +479,7 @@ vec4 turbulence(ivec2 p) {
         st *= 2;
     }
     vec4 c = fractal ? (sum * 255.0 + 255.0) / 2.0 : sum * 255.0;
-    if (P(3).z != 0.0) {
+    if (Q(3).z != 0.0) {
         // An RGBA16F target: the noise unrounded, premultiplied.
         c = clamp(c, 0.0, 255.0) / 255.0;
         return vec4(c.xyz * c.w, c.w);
@@ -491,19 +498,19 @@ vec4 space_converted(vec4 s, bool to_linear) {
 }
 
 // Bloom (layer_bloom_into): one source pixel's light above the threshold,
-// at half the source's size four of them averaged; P(0): the threshold,
+// at half the source's size four of them averaged; Q(0): the threshold,
 // whether the source is encoded, its size (`q` clamped to it).
 vec4 bloom_above(ivec2 q) {
-    vec4 c = apply_tex_type(texelFetch(tex, min(q, ivec2(P(0).zw) - 1), 0));
-    if (P(0).y != 0.0) {
+    vec4 c = apply_tex_type(texelFetch(tex, min(q, ivec2(Q(0).zw) - 1), 0));
+    if (Q(0).y != 0.0) {
         c = space_converted(c, true);
     }
-    return max(c - P(0).x, vec4(0.0));
+    return max(c - Q(0).x, vec4(0.0));
 }
 
 vec4 bloom_bright(ivec2 p) {
     ivec2 a = p * 2;
-    ivec2 b = min(a + 1, ivec2(P(0).zw) - 1);
+    ivec2 b = min(a + 1, ivec2(Q(0).zw) - 1);
     return (bloom_above(a) + bloom_above(ivec2(b.x, a.y)) + bloom_above(ivec2(a.x, b.y)) + bloom_above(b)) * 0.25;
 }
 
@@ -518,10 +525,10 @@ vec4 render_filter(int type, vec2 p) {
     if (type == FILTER_BLOOM_BRIGHT) return bloom_bright(ip);
     vec4 s = apply_tex_type(texelFetch(tex, ip, 0));
     if (type == FILTER_BLOOM_ADD) {
-        // P(0): where the glow is read; P(1): how much, whether encoded.
-        vec4 glow = apply_tt(textureLod(glyphtex, p * P(0).xy + P(0).zw, 0.0), backdrop_tex_type());
-        bool encoded = P(1).y != 0.0;
-        vec4 o = (encoded ? space_converted(s, true) : s) + glow * P(1).x;
+        // Q(0): where the glow is read; Q(1): how much, whether encoded.
+        vec4 glow = apply_tt(textureLod(glyphtex, p * Q(0).xy + Q(0).zw, 0.0), backdrop_tex_type());
+        bool encoded = Q(1).y != 0.0;
+        vec4 o = (encoded ? space_converted(s, true) : s) + glow * Q(1).x;
         float a = clamp(o.a, 0.0, 1.0);
         o = vec4(clamp(o.rgb, vec3(0.0), vec3(a)), a);
         return encoded ? space_converted(o, false) : o;
@@ -539,7 +546,7 @@ vec4 render_filter(int type, vec2 p) {
         vec4 us = unpremultiply(s);
         vec4 o;
         for (int row = 0; row < 4; row++) {
-            o[row] = clamp(dot(P(row), us) + P(4)[row], 0.0, 1.0);
+            o[row] = clamp(dot(Q(row), us) + Q(4)[row], 0.0, 1.0);
         }
         return premultiply(o);
     }
@@ -548,7 +555,7 @@ vec4 render_filter(int type, vec2 p) {
     }
     vec4 b = apply_tt(texelFetch(glyphtex, ip, 0), backdrop_tex_type());
     if (type == FILTER_BLEND) return blend_pixel(filter_op(), s, b);
-    return composite_pixel(filter_op(), P(4), s, b);
+    return composite_pixel(filter_op(), Q(4), s, b);
 }
 
 void main() {

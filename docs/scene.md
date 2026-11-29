@@ -771,6 +771,71 @@ the step to whole device pixels: against the page rendered at 8 times the
 resolution and averaged down, 10.3% of the Scene's pixels are over 8
 levels off, 15.8% of the canvas path's and 28.5% of pdfium's.
 
+### Step 4b: the paint row shrinks to the paint (built)
+
+The paint row was 14 vectors (224 bytes) in a layout from before the
+Scene. Rows 0-2 and 8 were unused since step 4, row 11's .yzw and row 12
+were the image blur filter's, and rows 9 and 10 carried nanovg's
+encodings: extent, radius and feather described every gradient as a box
+gradient (a linear one offset by 1e5 units), and stroke_mult and
+stroke_thr were the quads' stroke ramp, which shape draws ignore.
+
+A paint row is now 5 vectors, 80 bytes, the size of a state row
+(`pack_paint_row`, common.glsl):
+
+| row | .x | .y | .z | .w |
+|---|---|---|---|---|
+| 0 | m00 | m01 | m10 | m11 |
+| 1 | tx | ty | flags | lod |
+| 2 | inner colour |  |  |  |
+| 3 | outer colour |  |  |  |
+| 4 | radial: r0, width or r, fr; image: width, height | | focal fx | fy |
+
+- **Matrix (rows 0-1):** the affine map from drawing coordinates into the
+  paint's space, two rows rather than three with a discarded `.z`. A
+  linear gradient's normalisation is folded into it, so its t is x. An
+  image keeps its size in row 4, not folded in: a 1:1 image's matrix stays
+  whole numbers, which the software backend's direct blit compares.
+- **flags:** the shader type (bits 0-4), texture type (5-6), spread
+  (7-8), Gradient_Clip (9-11), focal (12) and one-centre radial (13), one
+  integer lane exact in an f32. The shader unpacks it per fragment, the
+  software backend once per draw (`paint_row_type`, `paint_row_tex_type`).
+  The luminance read's weights are constants chosen by texture type, and
+  the bounded image read only discards transparent texels: no lane of
+  their own.
+- **Degenerate gradients:** a linear gradient shorter than 1e-4 units
+  steps along y at its start and a one-centre radial's width is at least
+  1e-6 units, as before, so nothing divides by 0.
+
+Quads (clears, the motion twins, image filters) read a block of their
+own: on the GPU the vec4s of the one `Paints` buffer from their index on,
+after the frame's paint rows, as long as each needs (a clear's colour, a
+filter's 14 vectors); on the CPU the uniform they had. One buffer keeps
+the binding per render pass (SHADER_BUFFERS is unchanged); a quad unit is
+compiled with QUAD_UNIT and reads `Q()`, a shape unit `P()`. Filters keep
+their layout. `Params` is the paint's fields alone: 92 bytes, from 160.
+
+**Measured** against v0.1.18:
+
+- **Renders.** Parity 86/86 on RADV and on Metal (M4). The svg and
+  Lottie suites pass; 54 of 64 svg renders and 72 of 78 Lottie renders
+  are identical, the others nearer resvg's references than before
+  (linearGradient_gradientTransform now matches its reference exactly,
+  mean error 0.30 to 0). odpdf's 534 pages: 494 identical, most of the
+  rest within 3 levels; the largest is issue968 (0.77% of pixels, up to
+  107 levels), where hard-stepped gradients' band edges move by a
+  fraction of a pixel, and hayro agrees with the new edges (mean 48 to
+  10.6 levels on those pixels; pdfium 56 to 60).
+- **Truth.** test_sw_gradient_t_exact: a linear gradient one unit long,
+  scaled 200 times, was 1.4 levels off its exact t; now within 1.
+- **Memory.** Per paint: the row 224 to 80 bytes (the software backend's
+  rows and the GPU buffer), `Params` 160 to 92 (frames and recorded
+  frames). A canvas caller making a row per draw (Rainier through the
+  canvas, 111k draws) held about 42.6 MB of them and now holds about 19
+  MB. Scene callers share rows: odpdf's peaks are unchanged.
+- **Time.** Within noise on odpdf's corpus and Rainier and on the bench's
+  canvas recording (the machine was loaded; onimite times the tag).
+
 ## Backends
 
 **GPU (SDL_GPU).** Compiling a Scene builds:
@@ -894,9 +959,6 @@ when it goes.
   paint turned into a canvas paint to make its row. Rows are made from the
   `Scene_Paint` itself.
 - `Frame` as the backends' input, and `Params` packing on the canvas side.
-- The 14-vector paint row: its scissor and clip lanes are unused since
-  step 4; filters and quads take blocks of their own and a paint row the
-  10 vectors a paint uses.
 - The software backend's pattern matching for its direct cases
   (`sw_match_blit_image`, `sw_fill_solid`'s checks), read from the Scene's
   paints and transforms instead.
@@ -918,7 +980,8 @@ when it goes.
   Scene itself; its per-page shape building. Its decoding of images at
   about the drawn size stays, so a huge scan is never held whole.
 
-**Gone:** `Layer_Params.clip_path` and `clip_rule` (v0.1.16),
+**Gone:** the 14-vector paint row (step 4b: 5 vectors, quads' blocks of
+their own), `Layer_Params.clip_path` and `clip_rule` (v0.1.16),
 `set_composite_blend_func`/`_separate`, box gradients, `rec_*` slots
 (`Paint_Slot` on the Recorder), `scene_record` and `Scene_Renderer` as
 public API (`draw_scene` is the one way); `layer_stack_begin` and

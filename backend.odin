@@ -44,8 +44,6 @@ Shader_Type :: enum u8 {
 	Fill_Image_Gradient       = 3,
 	Filter_Image              = 4,
 	Fill_Color                = 5,
-	Texture_Copy_Unclipped    = 6,
-	Fill_Color_Unclipped      = 7,
 	Fill_Gradient_Conic       = 8,
 	Fill_Image_Gradient_Conic = 9,
 	// Image filter passes (full-target quads, Copy blend).
@@ -71,61 +69,71 @@ Shader_Type :: enum u8 {
 
 // A paint (a row of `Frame.paints`), shared by every draw of it: what it
 // draws, in drawing coordinates, whatever a draw's scissor, clip and
-// opacity (its `Draw_State`). Every backend's shaders read it packed
-// (`pack_frag_uniforms`); so do filter passes and the backends' quads.
+// opacity (its `Draw_State`). The shape shaders read it as five vec4
+// (`pack_paint_row`, docs/scene.md step 4b).
 Params :: struct {
-	paint_mat:                   [12]f32,
-	inner_col:                   [4]f32,
-	outer_col:                   [4]f32,
-	extent:                      [2]f32,
-	radius:                      f32,
-	feather:                     f32,
-	stroke_mult:                 f32,
-	stroke_thr:                  f32,
-	tex_type:                    f32,
-	shader_type:                 Shader_Type,
-	image_blur_filter_direction: [2]f32,
-	// Blur taps each side of the center (see `blur_pass_coefficients`).
-	image_blur_filter_taps:      f32,
-	image_blur_filter_coeff:     [3]f32,
-	// 0 = transparent beyond the image, 1 = clamp to the edge.
-	image_blur_filter_edge:      f32,
+	// Drawing coordinates into the paint's own space: an image's units
+	// (0 to `extent`), a linear gradient's t along x, a radial or conic
+	// gradient's space about its centre.
+	paint_mat:   Transform2D,
+	inner_col:   [4]f32,
+	outer_col:   [4]f32,
+	shader_type: Shader_Type,
+	// How an image's texels read: 0 premultiplied, 1 straight, 2 one
+	// channel to all four (tex_type_for); a luminance read's 0 Rec. 709
+	// weights, 1 PDF's.
+	tex_type:    u8,
 	// `Gradient_Spread` plus the `Gradient_Clip` bits times 4.
-	spread:                      f32,
-	// Two-point conical radial gradient: 1 and the focal point (gradient
-	// space, outer center at the origin); extent = (outer r, focal r).
-	focal:                       [3]f32,
-	// An image paint's mip level (Image_Flag.Generate_Mipmaps): log2 of the
-	// longer step in level 0's texels from one pixel to the next, at least
-	// 0. The paint is affine, so it holds at every pixel.
-	image_lod:                   f32,
+	spread:      u8,
+	// A one-centre radial gradient: t = (|p| - radii[0]) / radii[1].
+	radial:      bool,
+	// A two-point radial gradient: the outer radius radii[0] about the
+	// origin, the focal circle radii[1] about `focal`.
+	focal:       bool,
+	radii:       [2]f32,
+	focal_at:    [2]f32,
+	// An image paint's size in its units (what `paint_mat` maps into), and
+	// its mip level (Image_Flag.Generate_Mipmaps): log2 of the longer step
+	// in level 0's texels from one pixel to the next, at least 0. The
+	// paint is affine, so it holds at every pixel.
+	extent:      [2]f32,
+	image_lod:   f32,
 }
 
 default_params :: proc "contextless" () -> Params {
 	return {}
 }
 
-// The 14 x vec4 uniform array the fragment shader reads as `frag[]`. Rows
-// 0-2 and 8 are unused (a draw's scissor and clip are its state's,
-// `pack_draw_state`): the layout stays until the row shrinks to the
-// paint's.
-pack_frag_uniforms :: proc "contextless" (p: Params) -> (out: [14][4]f32) {
-	out[3] = {p.paint_mat[0], p.paint_mat[1], p.paint_mat[2], 0}
-	out[4] = {p.paint_mat[4], p.paint_mat[5], p.paint_mat[6], 0}
-	out[5] = {p.paint_mat[8], p.paint_mat[9], p.paint_mat[10], 0}
-	out[6] = p.inner_col
-	out[7] = p.outer_col
-	out[9] = {p.extent[0], p.extent[1], p.radius, p.feather}
-	out[10] = {p.stroke_mult, p.stroke_thr, p.tex_type, f32(p.shader_type)}
-	out[11] = {
-		p.image_lod,
-		p.image_blur_filter_direction[0],
-		p.image_blur_filter_direction[1],
-		p.image_blur_filter_taps,
-	}
-	out[12] = {p.image_blur_filter_coeff[0], p.image_blur_filter_coeff[1], p.image_blur_filter_coeff[2], p.image_blur_filter_edge}
-	out[13] = {p.spread, p.focal[0], p.focal[1], p.focal[2]}
+// The lanes of a paint row's flags (row 1 .z, an integer exact in an f32):
+// the shader type in bits 0-4, the texture type in 5-6, spread and clip in
+// 7-11, focal 12, radial 13.
+PAINT_FLAG_TEX :: 5
+PAINT_FLAG_SPREAD :: 7
+PAINT_FLAG_FOCAL :: 12
+PAINT_FLAG_RADIAL :: 13
+
+// A paint as the shape shaders read it (common.glsl): the matrix's linear
+// part (row 0), its translation, flags and mip level (row 1), the inner
+// and outer colours (rows 2-3), and a radial gradient's radii and focal
+// centre or an image's size (row 4).
+pack_paint_row :: proc "contextless" (p: Params) -> (out: [5][4]f32) {
+	m := p.paint_mat
+	flags := u32(p.shader_type) | u32(p.tex_type) << PAINT_FLAG_TEX | u32(p.spread) << PAINT_FLAG_SPREAD | u32(p.focal) << PAINT_FLAG_FOCAL | u32(p.radial) << PAINT_FLAG_RADIAL
+	out[0] = {m[0], m[1], m[2], m[3]}
+	out[1] = {m[4], m[5], f32(flags), p.image_lod}
+	out[2] = p.inner_col
+	out[3] = p.outer_col
+	out[4] = {p.radii[0], p.radii[1], p.focal_at[0], p.focal_at[1]} if p.radial || p.focal else {p.extent[0], p.extent[1], 0, 0}
 	return
+}
+
+// A packed paint row's shader type and texture type.
+paint_row_type :: #force_inline proc "contextless" (pr: ^[5][4]f32) -> Shader_Type {
+	return Shader_Type(u32(pr[1][2]) & 31)
+}
+
+paint_row_tex_type :: #force_inline proc "contextless" (pr: ^[5][4]f32) -> u32 {
+	return (u32(pr[1][2]) >> PAINT_FLAG_TEX) & 3
 }
 
 // What a shape draw takes from the state it is drawn under, apart from its

@@ -3,11 +3,14 @@
 // compiles each unit with this ahead of it (oksl's Options.prelude): the
 // SDL_GPU backend for the GPU, the software backend for oksl's CPU program.
 //
-// A draw's paint is a row of `paints` (ovg.Params packed as 14 vec4s by
-// ovg.pack_frag_uniforms), so draws with different paints share one draw
-// call. SDL_GPU binds a fragment shader's samplers, then its storage
-// buffers, in declaration order: `tex`, `glyphtex`, then `paints` and the
-// shape units' buffers (shapes.glsl).
+// A shape draw's paint is a row of `paints`, five vec4 (ovg.Params packed
+// by ovg.pack_paint_row), so draws with different paints share one draw
+// call. A quad unit (QUAD_UNIT: clears, filters, the motion passes) reads
+// its block instead: on the GPU the vec4s of `paints` from its index on,
+// after the frame's rows; on the CPU a uniform. SDL_GPU binds a fragment
+// shader's samplers, then its storage buffers, in declaration order:
+// `tex`, `glyphtex`, then `paints` and the shape units' buffers
+// (shapes.glsl).
 
 const int FILL_GRADIENT = 0;
 const int FILL_IMAGE = 1;
@@ -15,7 +18,6 @@ const int FILL_IMAGE_LUMINANCE = 2;
 const int FILL_IMAGE_GRADIENT = 3;
 const int FILTER_IMAGE = 4;
 const int FILL_COLOR = 5;
-const int TEXTURE_COPY_UNCLIPPED = 6;
 const int FILL_GRADIENT_CONIC = 8;
 const int FILL_IMAGE_GRADIENT_CONIC = 9;
 const int FILL_IMAGE_BOUNDED = 23;
@@ -38,45 +40,9 @@ const float TAU = 6.28318530717958647692528676655900577;
 uniform sampler2D tex;
 uniform sampler2D glyphtex;
 
-// The fragment's paint row (set by each unit's main).
+// The fragment's paint row, or its quad block's first vec4 (set by each
+// unit's main).
 uint paint_index;
-
-#ifdef QUAD_FLAT_UNIFORMS
-// The software backend's quads (filters, the motion composite): their one
-// paint, a uniform.
-uniform vec4 quad_paint[14];
-vec4 P(int i) { return quad_paint[i]; }
-#else
-layout(std430) readonly buffer Paints { vec4 rows[]; } paints;
-vec4 P(int i) { return paints.rows[paint_index * 14u + uint(i)]; }
-#endif
-
-// `mat3(P(base).xyz, P(base + 1).xyz, P(base + 2).xyz) * vec3(p, 1)`.
-vec2 transform_point(int base, vec2 p) {
-    return (P(base).xyz * p.x + P(base + 1).xyz * p.y + P(base + 2).xyz).xy;
-}
-
-vec4 inner_col() { return P(6); }
-vec4 outer_col() { return P(7); }
-vec2 extent() { return P(9).xy; }
-float radius() { return P(9).z; }
-float feather() { return P(9).w; }
-float stroke_mult() { return P(10).x; }
-float stroke_thr() { return P(10).y; }
-int tex_type() { return int(P(10).z); }
-int shader_type() { return int(P(10).w); }
-
-float sd_round_rect(vec2 pt, vec2 ext, float rad) {
-    vec2 ext2 = ext - vec2(rad, rad);
-    vec2 d = abs(pt) - ext2;
-    return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - rad;
-}
-
-// Coverage from the vertex (u, v): a pyramid across the stroke with a
-// one-pixel slope, times the edge fade in v.
-float stroke_mask(vec2 ftcoord) {
-    return min(1.0, (1.0 - abs(ftcoord.x * 2.0 - 1.0)) * stroke_mult()) * min(1.0, ftcoord.y);
-}
 
 vec4 apply_tt(vec4 color, int tt) {
     if (tt == 1) return vec4(color.xyz * color.w, color.w);
@@ -84,13 +50,41 @@ vec4 apply_tt(vec4 color, int tt) {
     return color;
 }
 
+#if defined(QUAD_FLAT_UNIFORMS)
+// The software backend's quads (filters, the motion composite): their one
+// block, a uniform.
+uniform vec4 quad_paint[14];
+vec4 Q(int i) { return quad_paint[i]; }
+#elif defined(QUAD_UNIT)
+layout(std430) readonly buffer Paints { vec4 rows[]; } paints;
+vec4 Q(int i) { return paints.rows[paint_index + uint(i)]; }
+#else
+layout(std430) readonly buffer Paints { vec4 rows[]; } paints;
+vec4 P(int i) { return paints.rows[paint_index * 5u + uint(i)]; }
+
+// The paint row (ovg.pack_paint_row): the matrix's linear part (row 0),
+// its translation, flags and mip level (row 1), the inner and outer
+// colours, and a radial gradient's radii and focal centre or an image's
+// size (row 4). The flags: shader type in bits 0-4, texture type 5-6,
+// spread 7-8, Gradient_Clip 9-11, focal 12, radial 13.
+int paint_flags() { return int(P(1).z); }
+int shader_type() { return paint_flags() & 31; }
+int tex_type() { return (paint_flags() >> 5) & 3; }
+vec4 inner_col() { return P(2); }
+vec4 outer_col() { return P(3); }
+
+// Drawing coordinates into the paint's space.
+vec2 paint_point(vec2 p) {
+    return vec2(P(0).x * p.x + P(0).z * p.y + P(1).x, P(0).y * p.x + P(0).w * p.y + P(1).y);
+}
+
 vec4 apply_tex_type(vec4 color) {
     return apply_tt(color, tex_type());
 }
 
-// SVG spreadMethod in P(13).x's low two bits: 0 pad, 1 reflect, 2 repeat.
+// SVG spreadMethod: 0 pad, 1 reflect, 2 repeat.
 float spread_t(float t) {
-    int s = int(P(13).x) & 3;
+    int s = (paint_flags() >> 7) & 3;
     if (s == 1) {
         float m = t - 2.0 * floor(t * 0.5);
         return m > 1.0 ? 2.0 - m : m;
@@ -104,9 +98,9 @@ float spread_t(float t) {
 // through pt with a radius >= 0, and 1 where one does (else 0, with SVG's
 // nearest t).
 vec2 focal_t(vec2 pt) {
-    float r = extent().x;
-    float fr = extent().y;
-    vec2 f = P(13).zw;
+    float r = P(4).x;
+    float fr = P(4).y;
+    vec2 f = P(4).zw;
     vec2 cd = -f;
     float dr = r - fr;
     vec2 pd = pt - f;
@@ -127,19 +121,23 @@ vec2 focal_t(vec2 pt) {
 }
 
 // The gradient's t at fpos after the spread, and 0 where the paint's
-// Gradient_Clip (P(13).x's bits 2 to 4: before the start, after the end,
-// outside the cone) leaves it unpainted, else 1.
+// Gradient_Clip (before the start, after the end, outside the cone)
+// leaves it unpainted, else 1. A linear gradient's t is the paint space's
+// x; a one-centre radial's (|p| - r0) / width (row 4 .xy).
 vec2 gradient_t(vec2 fpos) {
-    vec2 pt = transform_point(3, fpos);
-    int clip = int(P(13).x) >> 2;
+    vec2 pt = paint_point(fpos);
+    int flags = paint_flags();
+    int clip = (flags >> 9) & 7;
     float t;
     bool hit = true;
-    if (P(13).y != 0.0) {
+    if ((flags & (1 << 12)) != 0) {
         vec2 ft = focal_t(pt);
         t = ft.x;
         hit = (clip & 4) == 0 || ft.y != 0.0;
+    } else if ((flags & (1 << 13)) != 0) {
+        t = (length(pt) - P(4).x) / P(4).y;
     } else {
-        t = (sd_round_rect(pt, extent(), radius()) + feather() * 0.5) / feather();
+        t = pt.x;
     }
     if ((clip & 1) != 0 && t < 0.0) hit = false;
     if ((clip & 2) != 0 && t > 1.0) hit = false;
@@ -147,14 +145,19 @@ vec2 gradient_t(vec2 fpos) {
 }
 
 float conic_fraction(vec2 fpos) {
-    vec2 pt = transform_point(3, fpos);
+    vec2 pt = paint_point(fpos);
     return (-atan(pt.x, pt.y) / TAU) + 0.5;
 }
 
 // The level an image paint samples (Params.image_lod, made on the CPU once
 // a paint): what a GPU's derivatives pick. A texture without levels reads
 // level 0 at any lod.
-float image_lod() { return P(11).x; }
+float image_lod() { return P(1).w; }
+
+// An image paint's texture coordinates at fpos: its units over its size.
+vec2 image_point(vec2 fpos) {
+    return paint_point(fpos) / P(4).xy;
+}
 
 // The paint's colour at `fpos` for the fill types (gradients, images, solid
 // colours). Gradient ramps are sampled at level 0.
@@ -167,22 +170,19 @@ vec4 fill_color(int type, vec2 fpos) {
         vec2 g = gradient_t(fpos);
         return textureLod(tex, vec2(g.x, 0.0), 0.0) * (inner_col() * g.y);
     } else if (type == FILL_IMAGE) {
-        vec2 pt = transform_point(3, fpos) / extent();
-        return apply_tex_type(textureLod(tex, pt, image_lod())) * inner_col();
+        return apply_tex_type(textureLod(tex, image_point(fpos), image_lod())) * inner_col();
     } else if (type == FILL_GRADIENT_CONIC) {
         return mix(inner_col(), outer_col(), conic_fraction(fpos));
     } else if (type == FILL_IMAGE_GRADIENT_CONIC) {
         return textureLod(tex, vec2(conic_fraction(fpos), 0.0), 0.0) * inner_col();
     } else if (type == FILL_IMAGE_LUMINANCE) {
         // A premultiplied image's luminance (Shader_Type.Fill_Image_Luminance).
-        vec2 pt = transform_point(3, fpos) / extent();
         vec3 w = tex_type() == 1 ? vec3(0.3, 0.59, 0.11) : vec3(0.2125, 0.7154, 0.0721);
-        return vec4(clamp(dot(textureLod(tex, pt, image_lod()).xyz, w), 0.0, 1.0)) * inner_col();
+        return vec4(clamp(dot(textureLod(tex, image_point(fpos), image_lod()).xyz, w), 0.0, 1.0)) * inner_col();
     } else if (type == FILL_IMAGE_BOUNDED) {
         // An image that covers only where it isn't transparent
         // (Shader_Type.Fill_Image_Bounded).
-        vec2 pt = transform_point(3, fpos) / extent();
-        vec4 c = apply_tex_type(textureLod(tex, pt, image_lod()));
+        vec4 c = apply_tex_type(textureLod(tex, image_point(fpos), image_lod()));
         if (c.a < 1.0 / 510.0) {
             discard;
         }
@@ -190,6 +190,7 @@ vec4 fill_color(int type, vec2 fpos) {
     }
     return inner_col();
 }
+#endif
 
 // A layer's or a group's motion `g` (a twin pixel), faded by `opacity` and
 // cut to the coverage `a` it composites with where that is less (a clip or
