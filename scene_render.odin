@@ -77,6 +77,10 @@ Scene_Renderer :: struct {
 	// Inside an uncoloured cell: every paint is white, so only coverage
 	// reaches the tile.
 	white:       bool,
+	// The look being drawn: its opacity (the draws' state rows') and
+	// Porter-Duff operation (their commands'), not the canvas's state.
+	alpha:       f32,
+	op:          Composite_Operation,
 	// How many pattern cells the draws being recorded are inside.
 	cells:       int,
 	// The device extent the scene draws in: the canvas, and every image a
@@ -399,6 +403,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 	r.mode, r.modes = 1, 1
 	r.moving, r.surface = len(s.motions) > 0 && c.motion_blur, 0
 	r.glyph_words = nil
+	r.alpha, r.op = 1, .Source_Over
 	scene_render_masks(r, c, ls, s)
 	scene_record_range(r, c, ls, s, s.main)
 	restore(c)
@@ -896,9 +901,8 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					anti_alias = f.edge.kind != .Aliased,
 					feather    = f.edge.feather if f.edge.kind == .Smooth else 0,
 				}
-				set_transform(c, t)
 				if sh := s.paths[f.path - 1].shape; sh != nil {
-					rec_fill_shape(c, sh, p, row = row)
+					scene_push_shape(r, c, sh, paint_instance(p, t), t, row)
 				} else {
 					// Words straight from the Scene's verbs and points, at
 					// fill_path's tolerance.
@@ -906,7 +910,9 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					shape_builder_reset(b)
 					b.tol = 1.0 / 256
 					shape_add_scene_path(b, s, f.path, t)
-					fill_built(c, p, t, row)
+					if inst, ok := built_instance(c, paint_instance(p, t)); ok {
+						scene_push(r, c, inst, row)
+					}
 				}
 			}, d)
 		case Scene_Stroke:
@@ -915,26 +921,29 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				t := scene_xf(r, s, st.transform)
 				style := s.strokes[st.style - 1]
 				row := scene_paint_row(r, c, s, st.paint).row
-				p := Paint{anti_alias = true}
 				if sh := s.paths[st.path - 1].shape; sh != nil {
 					// A kept shape's hairline (scene_record_supported):
 					// its outline under the draw's transform.
-					set_transform(c, t)
-					rec_hairline_shape(c, sh, p, style.width, row = row)
+					if style.width > 0 {
+						scene_push_shape(r, c, sh, {hairline = style.width}, t, row)
+					}
 					return
 				}
-				scene_path_into(s, st.path, &r.path)
 				if style.hairline {
 					// The path's outline as words of the frame, built once a
 					// record in the path's units; the width is in device
 					// pixels whatever the transform does.
-					set_transform(c, t)
 					if fg, ok := scene_path_words(r, c, s, st.path, true); ok && style.width > 0 {
-						push_words_instance(c, fg, p, style.width, TRANSFORM_IDENTITY, row)
+						inst := Shape_Instance{hairline = style.width, transform = transform_multiply(fg.local, t)}
+						if !outside_target(c, device_bounds(fg.bounds, inst.transform, instance_reach(inst))) {
+							inst.words = fg.words
+							scene_push(r, c, inst, row)
+						}
 					}
 					return
 				}
-				p.stroke = {
+				scene_path_into(s, st.path, &r.path)
+				pen := Stroke_Settings {
 					miter_limit    = style.miter_limit,
 					line_width     = style.width,
 					line_cap_start = style.cap_start,
@@ -944,8 +953,11 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					dash_offset    = style.dash_phase,
 					path_length    = style.path_length,
 				}
-				set_transform(c, t)
-				rec_stroke_path(c, &r.path, p, row)
+				if stroke_build(c, &r.path, pen, t) {
+					if inst, ok := built_instance(c, paint_instance({fill_rule = .Non_Zero, anti_alias = true}, t)); ok {
+						scene_push(r, c, inst, row)
+					}
+				}
 			}, d)
 		case Scene_Glyphs:
 			scene_record_glyphs(r, c, ls, s, v)
@@ -963,8 +975,13 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 					stroke = scene_canvas_paint(r, s, m.stroke, t)
 					stroke_row = scene_paint_row(r, c, s, m.stroke).row
 				}
+				// Markers draw through the canvas's state: the look's.
+				save(c)
+				set_global_alpha(c, r.alpha)
+				set_composite_operation(c, r.op)
 				set_transform(c, t)
 				rec_draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count], fill_row, stroke_row)
+				restore(c)
 			}, d)
 		case Scene_Clear:
 			save(c)
@@ -1103,6 +1120,30 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			restore(c)
 		}
 	}
+}
+
+// Instance `inst` of a Scene draw painted with `row`, under the current
+// clip and scissor and the look's opacity and operation.
+@(private = "file")
+scene_push :: proc(r: ^Scene_Renderer, c: ^Recorder, inst: Shape_Instance, row: Paint_Row) {
+	inst := inst
+	inst.paint = row.row
+	state := draw_state_row_at(c, r.alpha)
+	push_shape_in(c, {composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = row.image}, inst, state)
+}
+
+// Kept shape `sh` under `t` (Scene units to drawing coordinates) as an
+// instance like `inst` (a fill's rule and edge, or a hairline's width),
+// unless it lies outside the target.
+@(private = "file")
+scene_push_shape :: proc(r: ^Scene_Renderer, c: ^Recorder, sh: ^Shape, inst: Shape_Instance, t: Transform2D, row: Paint_Row) {
+	inst := inst
+	inst.transform = transform_multiply(shape_local(sh), t)
+	if outside_target(c, device_bounds(sh.bounds, inst.transform, instance_reach(inst))) {
+		return
+	}
+	inst.shape = sh
+	scene_push(r, c, inst, row)
 }
 
 // Frame image `id`, made now if no bracket drew it yet (a program or an
@@ -1873,11 +1914,10 @@ scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 		scene_mask_params(s, l.mask, &params)
 		rec_layer_push(ls, c, params)
 	}
-	save(c)
-	set_global_alpha(c, l.opacity)
-	set_composite_operation(c, l.blend.op)
+	alpha, op := r.alpha, r.op
+	r.alpha, r.op = l.opacity, l.blend.op
 	draw(r, c, s, d)
-	restore(c)
+	r.alpha, r.op = alpha, op
 	if wrap {
 		if l.mask != 0 {
 			scene_record_mask(r, c, ls, s, l.mask, img)
@@ -1925,32 +1965,35 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 			g := d.(Scene_Glyphs)
 			run := s.runs[g.run - 1]
 			rt := scene_xf(r, s, run.transform)
-			set_transform(c, rt)
 			pr := scene_paint_row(r, c, s, g.paint)
-			cmd, row := paint_command(c, pr.row), pr.row.row
+			row := pr.row.row
+			alpha := r.alpha
 			group: u32
-			st := state(c)
-			if !(pr.opaque && st.alpha >= 1 && st.composite_operation == composite_state_from_op(.Source_Over)) {
+			if !(pr.opaque && r.alpha >= 1 && r.op == .Source_Over) {
 				// White glyphs at full opacity under the run's scissor and
 				// clip, tinted once by the paint at the run's opacity: the
 				// group's own row, so the next run is a group of its own.
 				tinted := scene_canvas_paint(r, s, g.paint, rt)
-				paint_mul_alpha(&tinted, st.alpha)
+				paint_mul_alpha(&tinted, r.alpha)
 				group = rec_paint_row(c, tinted, rt).row + 1
 				row = solid_paint(c, {1, 1, 1, 1})
-				save(c)
-				set_global_alpha(c, 1)
+				alpha = 1
 			}
+			state := draw_state_row_at(c, alpha)
+			base := Command{composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = pr.row.image}
 			for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
-				local := s.transforms[gl.transform - 1]
+				t := transform_multiply(s.transforms[gl.transform - 1], rt)
 				if sh := s.paths[gl.path - 1].shape; sh != nil {
-					push_shape_at(c, cmd, sh, local, row, .Non_Zero, group)
+					at := transform_multiply(shape_local(sh), t)
+					if !outside_target(c, shape_device_bounds(sh, at)) {
+						push_shape_in(c, base, {shape = sh, transform = at, paint = row, rule = .Non_Zero}, state, group)
+					}
 				} else if fg, ok := scene_path_words(r, c, s, gl.path, false); ok {
-					push_words_at(c, cmd, fg, local, row, .Non_Zero, group)
+					at := transform_multiply(fg.local, t)
+					if !outside_target(c, device_bounds(fg.bounds, at, 1)) {
+						push_shape_in(c, base, {words = fg.words, transform = at, paint = row, rule = .Non_Zero}, state, group)
+					}
 				}
-			}
-			if group != 0 {
-				restore(c)
 			}
 		}, g)
 		return

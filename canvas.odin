@@ -41,11 +41,13 @@ Recorder :: struct {
 	// The draws' states (Draw_State), row 0 none: a run of shape draws
 	// under one state shares a row.
 	draw_states:           [dynamic]Draw_State,
-	// The current state's row and axis-aligned scissor (a command's), while
-	// paint_gen is still `state_gen`.
+	// The current scissor's and clip's row at opacity `state_alpha`, and
+	// the axis-aligned scissor (a command's), while paint_gen is still
+	// `state_gen`.
 	state_row:             u32,
 	state_rect:            Maybe(Rect),
 	state_gen:             u64,
+	state_alpha:           f32,
 	// Uniform blocks of custom program runs (program.odin).
 	bytes:                 [dynamic]u8,
 	filters:               [dynamic]Image_Filter,
@@ -542,24 +544,36 @@ rec_fill_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
 // as a shape for this frame; `t` is the transform they were made under.
 @(private)
 fill_built :: proc(c: ^Recorder, paint: Paint, t: Transform2D, row := Paint_Row{}) {
-	start := len(c.shape_words)
-	// The pieces alone, on every backend: each builds what it reads from
-	// them (the GPU's and the software shader's grids, cv.grid_append).
-	origin, extent, ok := cv.pieces_append(&c.scratch.builder, &c.shape_words)
+	inst, ok := built_instance(c, paint_instance(paint, t))
 	if !ok {
-		return
-	}
-	words := c.shape_words[start:]
-	inst := paint_instance(paint, t)
-	inst.words = {u32(start), u32(len(words))}
-	inst.transform = {extent, 0, 0, extent, origin.x, origin.y}
-	if outside_target(c, device_bounds(words_bounds(words), inst.transform, 1 + inst.widen)) {
-		resize(&c.shape_words, start)
 		return
 	}
 	cmd: Command
 	cmd, inst.paint = draw_paint(c, paint, row)
 	push_shape(c, cmd, inst)
+}
+
+// The canvas's builder's curves as pieces of the frame's words, in an
+// instance like `inst` (its rule, edge and widening): none when they are
+// empty or lie outside the target.
+@(private)
+built_instance :: proc(c: ^Recorder, inst: Shape_Instance) -> (Shape_Instance, bool) {
+	start := len(c.shape_words)
+	// The pieces alone, on every backend: each builds what it reads from
+	// them (the GPU's and the software shader's grids, cv.grid_append).
+	origin, extent, ok := cv.pieces_append(&c.scratch.builder, &c.shape_words)
+	if !ok {
+		return {}, false
+	}
+	words := c.shape_words[start:]
+	inst := inst
+	inst.words = {u32(start), u32(len(words))}
+	inst.transform = {extent, 0, 0, extent, origin.x, origin.y}
+	if outside_target(c, device_bounds(words_bounds(words), inst.transform, 1 + inst.widen)) {
+		resize(&c.shape_words, start)
+		return {}, false
+	}
+	return inst, true
 }
 
 // An instance filling with `paint` drawn under `t` (path units to drawing
@@ -863,20 +877,27 @@ paint_command :: proc(c: ^Recorder, p: Paint_Row) -> Command {
 // and global alpha, the last row again when that is the same.
 @(private)
 draw_state_row :: proc(c: ^Recorder) -> u32 {
-	if c.state_gen == c.paint_gen && int(c.state_row) < len(c.draw_states) {
+	return draw_state_row_at(c, state(c).alpha)
+}
+
+// The state row of the current scissor and clip at opacity `alpha`: a
+// Scene draw's, whose opacity is its look's, not the canvas's.
+@(private)
+draw_state_row_at :: proc(c: ^Recorder, alpha: f32) -> u32 {
+	if c.state_gen == c.paint_gen && c.state_alpha == alpha && int(c.state_row) < len(c.draw_states) {
 		return c.state_row
 	}
-	c.state_gen = c.paint_gen
-	c.state_row, c.state_rect = draw_state_make(c)
+	c.state_gen, c.state_alpha = c.paint_gen, alpha
+	c.state_row, c.state_rect = draw_state_make(c, alpha)
 	return c.state_row
 }
 
 @(private)
-draw_state_make :: proc(c: ^Recorder) -> (row: u32, rect: Maybe(Rect)) {
+draw_state_make :: proc(c: ^Recorder, alpha: f32) -> (row: u32, rect: Maybe(Rect)) {
 	sc, clip, exact := clip_scissor(c)
 	rect = scissor_rect_of(c, sc)
 	d := NO_DRAW_STATE
-	d.clip, d.opacity = clip, state(c).alpha
+	d.clip, d.opacity = clip, alpha
 	if sc.has_extent && sc.extent[0] >= -0.5 && sc.extent[1] >= -0.5 {
 		m := sc.transform
 		d.scissor_mat = transform_to_mat3x4(transform_inverse(m))
@@ -943,16 +964,18 @@ words_bounds :: proc "contextless" (words: []u32) -> Bounds {
 	return {x0, y0, x1, y1}
 }
 
-// Device bounds of `sb` (shape units) under `t`, grown by `grow` pixels.
+// Device bounds of `sb` (shape units) under `t`, grown by `grow` pixels:
+// the box's centre mapped, plus its half extents through the matrix's
+// magnitudes (an affine map's image of a box, exactly).
 @(private)
 device_bounds :: proc "contextless" (sb: Bounds, t: Transform2D, grow: f32) -> Bounds {
-	x0, y0, x1, y1 := sb.minx, sb.miny, sb.maxx, sb.maxy
-	b := EMPTY_BOUNDS
-	for p in ([4]Vec2{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}) {
-		q := transform_point(t, p.x, p.y)
-		b = {min(b.minx, q.x), min(b.miny, q.y), max(b.maxx, q.x), max(b.maxy, q.y)}
-	}
-	return {b.minx - grow, b.miny - grow, b.maxx + grow, b.maxy + grow}
+	cx, cy := (sb.minx + sb.maxx) * 0.5, (sb.miny + sb.maxy) * 0.5
+	ex, ey := (sb.maxx - sb.minx) * 0.5, (sb.maxy - sb.miny) * 0.5
+	x := t[0] * cx + t[2] * cy + t[4]
+	y := t[1] * cx + t[3] * cy + t[5]
+	hx := abs(t[0]) * ex + abs(t[2]) * ey + grow
+	hy := abs(t[1]) * ex + abs(t[3]) * ey + grow
+	return {x - hx, y - hy, x + hx, y + hy}
 }
 
 // Appends a shape instance, extending the frame's last command when it is
@@ -960,8 +983,14 @@ device_bounds :: proc "contextless" (sb: Bounds, t: Transform2D, grow: f32) -> B
 // command's clip image is one, and its lifetime is by command).
 @(private)
 push_shape :: proc(c: ^Recorder, base: Command, inst: Shape_Instance, group: u32 = 0) {
+	push_shape_in(c, base, inst, draw_state_row(c), group)
+}
+
+// `push_shape` under state row `row`.
+@(private)
+push_shape_in :: proc(c: ^Recorder, base: Command, inst: Shape_Instance, row: u32, group: u32 = 0) {
 	inst := inst
-	inst.state = draw_state_row(c)
+	inst.state = row
 	clip_use(c, inst)
 	append(&c.shapes, inst)
 	push_motions(c, 1)
@@ -1006,9 +1035,20 @@ push_instances :: proc(c: ^Recorder, base: Command, n: int, group: u32 = 0) {
 // itself.
 rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint, row := Paint_Row{}) {
 	t := state(c).transform
+	if stroke_build(c, p, paint.stroke, t) {
+		fill := paint
+		fill.fill_rule = .Non_Zero
+		fill_built(c, fill, t, row)
+	}
+}
+
+// `p`'s stroke outline under `t` into the canvas's builder, false when
+// the transform flattens it.
+@(private)
+stroke_build :: proc(c: ^Recorder, p: ^Path, stroke: Stroke_Settings, t: Transform2D) -> bool {
 	scale := transform_average_scale(t)
 	if scale <= 0 {
-		return
+		return false
 	}
 	b := &c.scratch.builder
 	shape_builder_reset(b)
@@ -1017,12 +1057,10 @@ rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint, row := Paint_Row{}
 	// within about one 8-bit level of the stroke's.
 	b.tol = 1.0 / 512
 	// Zero length: within a hundredth of a pixel.
-	if !stroke_add(&c.scratch, p, t, paint.stroke, b.tol / scale, 0.01 / scale, c.limits[.Dash_Segments]) {
+	if !stroke_add(&c.scratch, p, t, stroke, b.tol / scale, 0.01 / scale, c.limits[.Dash_Segments]) {
 		c.limited += {.Dash_Segments}
 	}
-	fill := paint
-	fill.fill_rule = .Non_Zero
-	fill_built(c, fill, t, row)
+	return true
 }
 
 // Adds a paint row to the frame and returns its index.
