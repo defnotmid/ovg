@@ -288,27 +288,35 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 			r.extent = {max(r.extent.x, f32(size.x)), max(r.extent.y, f32(size.y))}
 		}
 	}
-	// A blend mode reads the target as an image, as does a group drawn over
-	// a copy of its backdrop: then the frame is drawn in a root layer.
-	root := len(r.backdrop_groups) > 0
-	for d in s.draws {
-		#partial switch v in d {
+	// What reads the screen as an image (a blend mode, a group drawn over a
+	// copy of its backdrop, a backdrop blur) draws the frame in a root
+	// layer. Only main's draws outside every target bracket draw on the
+	// screen: inside a bracket, and in masks and pattern cells, the target
+	// is an image already.
+	root := false
+	brackets := 0
+	for k in s.main.start ..< s.main.start + s.main.count {
+		mode: Blend_Mode
+		#partial switch v in s.draws[k] {
+		case Target_Push:
+			brackets += 1
+		case Target_Pop:
+			brackets -= 1
 		case Scene_Fill:
-			root ||= v.blend.mode != .Normal
+			mode = v.blend.mode
 		case Scene_Stroke:
-			root ||= v.blend.mode != .Normal
+			mode = v.blend.mode
 		case Scene_Glyphs:
-			root ||= v.blend.mode != .Normal
+			mode = v.blend.mode
 		case Scene_Markers:
-			root ||= v.blend.mode != .Normal
+			mode = v.blend.mode
 		case Layer_Push:
-			// A non-isolated group that blends reads its backdrop as an
-			// image.
-			root ||= v.blend.mode != .Normal
+			mode = v.blend.mode
+			root ||= brackets == 0 && !scene_isolated(r, k, v)
 		case Scene_Backdrop_Blur:
-			// It reads what the target holds.
-			root = true
+			root ||= brackets == 0
 		}
+		root ||= brackets == 0 && mode != .Normal
 	}
 	rec_layer_stack_begin(ls, c, c.width, c.height, nil, root)
 	// A frame that starts by clearing all of its target says every pixel:

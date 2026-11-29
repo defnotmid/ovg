@@ -934,6 +934,51 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 8, 12), [4]u8{0, 0, 0, 255})
 }
 
+// A backdrop blur drawn into a render target (a UI's frame image, as
+// oui and onimite draw their frosted panels) leaves the target where it
+// was: the draws after it land in the image, not on the screen.
+@(test)
+test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
+	s: Sw
+	sw_open(&s, 32, 32)
+	defer sw_close(&s)
+	c := &s.canvas
+	img, err := create_image_empty(c, 32, 32, .RGBA8, {.Premultiplied})
+	testing.expect_value(t, err, Error.None)
+	clear_rect(c, 0, 0, 32, 32, BLACK)
+	set_render_target(c, img)
+	clear_rect(c, 0, 0, 32, 32, WHITE)
+	p: Path
+	defer path_destroy(&p)
+	path_rect(&p, 4, 4, 12, 12)
+	layer_backdrop_blur(c, &p, 2)
+	path_reset(&p)
+	path_rect(&p, 20, 20, 8, 8)
+	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
+	set_render_target(c, nil)
+	// Recorded, nothing after the clear draws to the screen: the blur reads
+	// the image it is drawn into, so the frame needs no root layer there.
+	canvas_prepare(c)
+	on_screen, target, begun := 0, Render_Target(nil), false
+	for cmd in c.commands {
+		#partial switch v in cmd.type {
+		case Cmd_Set_Render_Target:
+			target = v.target
+			begun ||= target != nil
+		case:
+			on_screen += int(begun && target == nil)
+		}
+	}
+	testing.expectf(t, on_screen == 0, "%d commands draw to the screen", on_screen)
+	flush(c)
+	pixels, rerr := read_image(c, img, context.temp_allocator)
+	testing.expect_value(t, rerr, Error.None)
+	at := (24 * 32 + 24) * 4
+	testing.expect_value(t, [4]u8{pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]}, [4]u8{255, 0, 0, 255})
+	// The screen keeps its black: nothing drawn after the blur reached it.
+	testing.expect_value(t, px(&s, 24, 24), [4]u8{0, 0, 0, 255})
+}
+
 @(test)
 test_sw_blur :: proc(t: ^testing.T) {
 	s: Sw
