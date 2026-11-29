@@ -913,72 +913,23 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 		}
 		switch v in d {
 		case Scene_Fill:
+			if !r.moving && scene_look_plain(r, v.look) {
+				k = scene_record_run(r, c, s, k, rg.start + rg.count)
+				continue
+			}
 			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
-				f := d.(Scene_Fill)
-				t := scene_xf(r, s, f.transform)
-				row := scene_paint_row(r, c, s, f.paint).row
-				// The draw's edge; its paint is the row's.
-				p := Paint {
-					fill_rule  = f.rule,
-					anti_alias = f.edge.kind != .Aliased,
-					feather    = f.edge.feather if f.edge.kind == .Smooth else 0,
-				}
-				if sh := s.paths[f.path - 1].shape; sh != nil {
-					scene_push_shape(r, c, sh, paint_instance(p, t), t, row)
-				} else {
-					// Words straight from the Scene's verbs and points, at
-					// fill_path's tolerance.
-					b := &c.scratch.builder
-					shape_builder_reset(b)
-					b.tol = 1.0 / 256
-					shape_add_scene_path(b, s, f.path, t)
-					if inst, ok := built_instance(c, paint_instance(p, t)); ok {
-						scene_push(r, c, inst, row)
-					}
+				if inst, row, ok := scene_fill_instance(r, c, s, d.(Scene_Fill)); ok {
+					scene_push(r, c, inst, row)
 				}
 			}, d)
 		case Scene_Stroke:
+			if !r.moving && scene_look_plain(r, v.look) {
+				k = scene_record_run(r, c, s, k, rg.start + rg.count)
+				continue
+			}
 			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
-				st := d.(Scene_Stroke)
-				t := scene_xf(r, s, st.transform)
-				style := s.strokes[st.style - 1]
-				row := scene_paint_row(r, c, s, st.paint).row
-				if sh := s.paths[st.path - 1].shape; sh != nil {
-					// A kept shape's hairline (scene_record_supported):
-					// its outline under the draw's transform.
-					if style.width > 0 {
-						scene_push_shape(r, c, sh, {hairline = style.width}, t, row)
-					}
-					return
-				}
-				if style.hairline {
-					// The path's outline as words of the frame, built once a
-					// record in the path's units; the width is in device
-					// pixels whatever the transform does.
-					if fg, ok := scene_path_words(r, c, s, st.path, true); ok && style.width > 0 {
-						inst := Shape_Instance{hairline = style.width, transform = transform_multiply(fg.local, t)}
-						if !outside_target(c, device_bounds(fg.bounds, inst.transform, instance_reach(inst))) {
-							inst.words = fg.words
-							scene_push(r, c, inst, row)
-						}
-					}
-					return
-				}
-				scene_path_into(s, st.path, &r.path)
-				pen := Stroke_Settings {
-					miter_limit    = style.miter_limit,
-					line_width     = style.width,
-					line_cap_start = style.cap_start,
-					line_cap_end   = style.cap_end,
-					line_join      = style.join,
-					dash           = s.dashes[style.dashes.start:][:style.dashes.count],
-					dash_offset    = style.dash_phase,
-					path_length    = style.path_length,
-				}
-				if stroke_build(c, &r.path, pen, t) {
-					if inst, ok := built_instance(c, paint_instance({fill_rule = .Non_Zero, anti_alias = true}, t)); ok {
-						scene_push(r, c, inst, row)
-					}
+				if inst, row, ok := scene_stroke_instance(r, c, s, d.(Scene_Stroke)); ok {
+					scene_push(r, c, inst, row)
 				}
 			}, d)
 		case Scene_Glyphs:
@@ -1151,18 +1102,143 @@ scene_push :: proc(r: ^Scene_Renderer, c: ^Recorder, inst: Shape_Instance, row: 
 	push_shape_in(c, {composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = row.image}, inst, state)
 }
 
+// Scene fill `f` as an instance, its paint row named (its state row not
+// yet): none where it lies outside the target. A kept shape is drawn as
+// it is; a path's words are built from the Scene's verbs and points at
+// fill_path's tolerance.
+@(private = "file")
+scene_fill_instance :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, f: Scene_Fill) -> (inst: Shape_Instance, row: Paint_Row, ok: bool) {
+	t := scene_xf(r, s, f.transform)
+	row = scene_paint_row(r, c, s, f.paint).row
+	// The draw's edge; its paint is the row's.
+	edge := paint_instance({fill_rule = f.rule, anti_alias = f.edge.kind != .Aliased, feather = f.edge.feather if f.edge.kind == .Smooth else 0}, t)
+	if sh := s.paths[f.path - 1].shape; sh != nil {
+		inst, ok = scene_shape_instance(c, sh, edge, t)
+	} else {
+		b := &c.scratch.builder
+		shape_builder_reset(b)
+		b.tol = 1.0 / 256
+		shape_add_scene_path(b, s, f.path, t)
+		inst, ok = built_instance(c, edge)
+	}
+	inst.paint = row.row
+	return
+}
+
+// Scene stroke `st` as an instance, as scene_fill_instance: a kept shape's
+// hairline (scene_record_supported), a path's hairline as words of the
+// frame built once a record in the path's units (the width in device
+// pixels whatever the transform does), or the stroke's outline filled.
+@(private = "file")
+scene_stroke_instance :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, st: Scene_Stroke) -> (inst: Shape_Instance, row: Paint_Row, ok: bool) {
+	t := scene_xf(r, s, st.transform)
+	style := s.strokes[st.style - 1]
+	row = scene_paint_row(r, c, s, st.paint).row
+	if sh := s.paths[st.path - 1].shape; sh != nil {
+		if style.width > 0 {
+			inst, ok = scene_shape_instance(c, sh, {hairline = style.width}, t)
+		}
+	} else if style.hairline {
+		if fg, built := scene_path_words(r, c, s, st.path, true); built && style.width > 0 {
+			inst = {hairline = style.width, transform = transform_multiply(fg.local, t)}
+			if !outside_target(c, device_bounds(fg.bounds, inst.transform, instance_reach(inst))) {
+				inst.words, ok = fg.words, true
+			}
+		}
+	} else {
+		scene_path_into(s, st.path, &r.path)
+		pen := Stroke_Settings {
+			miter_limit    = style.miter_limit,
+			line_width     = style.width,
+			line_cap_start = style.cap_start,
+			line_cap_end   = style.cap_end,
+			line_join      = style.join,
+			dash           = s.dashes[style.dashes.start:][:style.dashes.count],
+			dash_offset    = style.dash_phase,
+			path_length    = style.path_length,
+		}
+		if stroke_build(c, &r.path, pen, t) {
+			inst, ok = built_instance(c, paint_instance({fill_rule = .Non_Zero, anti_alias = true}, t))
+		}
+	}
+	inst.paint = row.row
+	return
+}
+
 // Kept shape `sh` under `t` (Scene units to drawing coordinates) as an
 // instance like `inst` (a fill's rule and edge, or a hairline's width),
-// unless it lies outside the target.
+// none where it lies outside the target.
 @(private = "file")
-scene_push_shape :: proc(r: ^Scene_Renderer, c: ^Recorder, sh: ^Shape, inst: Shape_Instance, t: Transform2D, row: Paint_Row) {
+scene_shape_instance :: proc(c: ^Recorder, sh: ^Shape, inst: Shape_Instance, t: Transform2D) -> (Shape_Instance, bool) {
 	inst := inst
 	inst.transform = transform_multiply(shape_local(sh), t)
 	if outside_target(c, device_bounds(sh.bounds, inst.transform, instance_reach(inst))) {
-		return
+		return {}, false
 	}
 	inst.shape = sh
-	scene_push(r, c, inst, row)
+	return inst, true
+}
+
+// Whether a draw's look needs nothing around it: no layer (its blend mode
+// Normal as drawn, no mask), drawn at some opacity, outside the shape
+// pass. Runs of such draws compile as a batch (scene_record_run).
+@(private = "file")
+scene_look_plain :: proc "contextless" (r: ^Scene_Renderer, l: Scene_Look) -> bool {
+	return !r.shape_pass && l.opacity > 0 && l.mask == 0 && scene_mode(r, l.blend.mode) == .Normal
+}
+
+// The run of fills and strokes from draw `k` (before `end`) whose looks are
+// draw k's, a plain one: one state row and command for them all, each
+// draw's instance appended, and one commit per stretch that binds one
+// image, as the draws pushed one by one would have merged. Returns the
+// run's last draw.
+@(private = "file")
+scene_record_run :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, k, end: u32) -> u32 {
+	look :: proc "contextless" (d: Scene_Draw) -> (Scene_Look, bool) {
+		#partial switch v in d {
+		case Scene_Fill:
+			return v.look, true
+		case Scene_Stroke:
+			return v.look, true
+		}
+		return {}, false
+	}
+	first, _ := look(s.draws[k])
+	alpha, op := r.alpha, r.op
+	r.alpha, r.op = first.opacity, first.blend.op
+	state := draw_state_row_at(c, r.alpha)
+	base := Command{composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect}
+	start := len(c.shapes)
+	j := k
+	for ; j < end; j += 1 {
+		l, is_draw := look(s.draws[j])
+		if !is_draw || l.opacity != first.opacity || l.blend != first.blend || l.mask != 0 {
+			break
+		}
+		inst: Shape_Instance
+		row: Paint_Row
+		ok: bool
+		#partial switch v in s.draws[j] {
+		case Scene_Fill:
+			inst, row, ok = scene_fill_instance(r, c, s, v)
+		case Scene_Stroke:
+			inst, row, ok = scene_stroke_instance(r, c, s, v)
+		}
+		if !ok {
+			continue
+		}
+		if row.image != base.image {
+			commit_instances(c, base, start)
+			start = len(c.shapes)
+			base.image = row.image
+		}
+		inst.state = state
+		clip_use(c, inst)
+		append(&c.shapes, inst)
+	}
+	commit_instances(c, base, start)
+	r.alpha, r.op = alpha, op
+	return j - 1
 }
 
 // Frame image `id`, made now if no bracket drew it yet (a program or an
@@ -1576,11 +1652,17 @@ scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			}
 		}
 	}
-	count(r, s, s.main, readers, in_passes, &opens)
-	for mk in s.masks {
-		count(r, s, mk.draws, readers, in_passes, &opens)
+	// A scene with no masks has no readers to count, and one with no
+	// patterns no tiles to plan.
+	if len(s.masks) > 0 {
+		count(r, s, s.main, readers, in_passes, &opens)
+		for mk in s.masks {
+			count(r, s, mk.draws, readers, in_passes, &opens)
+		}
 	}
-	scene_tile_plans(r, s)
+	if len(s.patterns) > 0 {
+		scene_tile_plans(r, s)
+	}
 	// (draw start, 0 mask or 1 pattern, index)
 	order := make([dynamic][3]u32, 0, len(s.masks) + len(s.patterns), context.temp_allocator)
 	// A mask its one reader draws as it is, into that layer's own mask
