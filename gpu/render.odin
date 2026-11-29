@@ -145,7 +145,8 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 		}
 		screen = b.offscreen^
 	}
-	b.last_screen = screen
+	// Only the backend's own screen is read back (Output).
+	b.last_screen = screen if o == nil else {}
 	s := slot_current(b)
 	if s == nil || !plan_frame(b, images, frame, screen) {
 		return

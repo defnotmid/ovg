@@ -63,7 +63,10 @@ Cached_Texture :: struct {
 // set the frame is recorded into it and the host submits it, before the
 // frame after next; otherwise the backend records and submits its own.
 // The backend keeps `recorder`'s address until then, so it is a recorder
-// that stays put (not a local of the flush's caller).
+// that stays put (not a local of the flush's caller). The backend never
+// reads it back: `vg.screenshot` after such a frame is
+// Unsupported_Operation, as a window's image is copied from by nothing, and
+// the caller reads its own texture (`read_texture`) when it can.
 Output :: struct {
 	texture:  gpu.Texture,
 	format:   gpu.Format,
@@ -133,7 +136,8 @@ Gpu_Backend :: struct {
 	screen_height:    u32,
 	// Default screen target, rendered into when `flush` gets no output.
 	offscreen:        ^Image,
-	// The texture the last frame rendered its screen into (for screenshot).
+	// The last frame's screen when the backend's own (`offscreen`), for
+	// screenshot; none after a frame into a caller's Output.
 	last_screen:      Image,
 	// The frame slots (slot_count of them in use) and the current one.
 	slots:            [MAX_FRAMES_IN_FLIGHT + 1]Frame_Slot,

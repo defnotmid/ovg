@@ -106,6 +106,12 @@ main :: proc() {
 		if caller_submits {
 			_ = gpu.submit(&host)
 		}
+		// The backend doesn't read a caller's texture back: it may be a
+		// window's image, which nothing copies from.
+		if _, serr := vg.screenshot(&gpu_canvas); serr != .Unsupported_Operation {
+			fmt.println("screenshot after a frame into an Output:", serr, "(want Unsupported_Operation)")
+			failed += 1
+		}
 		b, _ := vgg.read_texture(&g, {texture = tex, format = .RGBA8_Unorm, width = scenes.W, height = scenes.H})
 		d := scenes.compare(a.pixels, b)
 		if !scenes.report(out_dir, "output_host" if caller_submits else "output", "sw", "gpu", a.pixels, b, d) {

@@ -145,6 +145,10 @@ shot, _ := vg.screenshot(&c)    // RGBA8, top-down
   `^gpu.Recorder` and the host submits it, before ovg's frame after next.
   Otherwise the backend submits its own and waits, unless
   `g.frames_in_flight` (at most 3) lets that many frames keep running.
+  The backend never reads that texture back (a window's image is copied
+  from by nothing): `vg.screenshot` after such a frame is
+  `Unsupported_Operation`, and a caller whose texture can be read uses
+  `vgg.read_texture`.
 - `update_image` stages the texels in the current slot; they are copied at
   the next frame's head, or before a `read_image` or screenshot, so a read
   right after an update sees it. New images are cleared there too.
