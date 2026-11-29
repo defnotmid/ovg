@@ -145,24 +145,37 @@ scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_I
 // Scene paint `id`'s row fields in the current mode, the image its draws
 // sample (an image, a tile, a gradient's ramp) and whether its colours are
 // all opaque. The shape pass paints white; an uncoloured cell's paints are
-// white too, an image keeping its alpha (a stencil).
+// white too, an image keeping its alpha (a stencil). `alpha` multiplies
+// its colours (straight, before premultiplying); a row for draws under
+// `draw` (a glyph run's tint) maps through it back to drawing coordinates.
 @(private = "file")
-scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_Id) -> (p: Params, image: Image_Id, opaque: bool) {
-	space :: proc "contextless" (r: ^Scene_Renderer, s: ^Scene, t: Transform_Id) -> Transform2D {
-		return transform_multiply(s.transforms[t - 1], r.base)
+scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_Id, alpha: f32 = 1, draw := TRANSFORM_IDENTITY) -> (p: Params, image: Image_Id, opaque: bool) {
+	// The paint's space into drawing coordinates: onto the base, then
+	// through `draw` and back.
+	local :: proc "contextless" (r: ^Scene_Renderer, m: Transform2D, draw: Transform2D) -> Transform2D {
+		return m if draw == TRANSFORM_IDENTITY else transform_multiply(m, transform_inverse(draw))
+	}
+	global :: proc "contextless" (m: Transform2D, draw: Transform2D) -> Transform2D {
+		if draw == TRANSFORM_IDENTITY {
+			return m
+		}
+		return draw if m == TRANSFORM_IDENTITY else transform_multiply(m, draw)
+	}
+	space :: proc "contextless" (r: ^Scene_Renderer, s: ^Scene, t: Transform_Id, draw: Transform2D) -> Transform2D {
+		return global(local(r, transform_multiply(s.transforms[t - 1], r.base), draw), draw)
 	}
 	image_row :: proc(r: ^Scene_Renderer, c: ^Recorder, img: Scene_Image_Id, tint: Color, t: Transform2D) -> (Params, Image_Id) {
 		size := r.sizes[img - 1]
 		id := r.images[img - 1]
 		return params_image(&c.images, id, {}, {f32(size.x), f32(size.y)}, 0, tint, t), id
 	}
-	white := Color{1, 1, 1, 1}
+	white := Color{1, 1, 1, alpha}
 	if r.shape_pass {
 		return params_color(white), {}, true
 	}
 	if r.white {
 		if ip, is_image := s.paints[id - 1].(Scene_Image_Paint); is_image {
-			p, image = image_row(r, c, ip.image, white, space(r, s, ip.transform))
+			p, image = image_row(r, c, ip.image, white, space(r, s, ip.transform, draw))
 			return p, image, false
 		}
 		return params_color(white), {}, true
@@ -170,10 +183,12 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Pain
 	switch v in s.paints[id - 1] {
 	case Scene_Solid:
 		color := scene_color(v.color)
+		color.a *= alpha
 		return params_color(color), {}, color.a >= 1
 	case Scene_Linear:
 		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
-		p = params_linear(v.start, v.end, colors, space(r, s, v.transform))
+		gradient_colors_mul_alpha(&colors, alpha)
+		p = params_linear(v.start, v.end, colors, space(r, s, v.transform, draw))
 		p.spread = u8(v.spread) | transmute(u8)v.clip << 2
 		return p, gradient_ramp(c, colors), gradient_opaque(colors)
 	case Scene_Radial:
@@ -181,23 +196,30 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Pain
 		// outer one makes a cone (PDF); SVG's move of the focal point onto
 		// the edge is its importer's, made before the Scene.
 		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
-		p = params_radial(v.center, v.focal_r, v.radius, v.focal - v.center, colors, space(r, s, v.transform))
+		gradient_colors_mul_alpha(&colors, alpha)
+		p = params_radial(v.center, v.focal_r, v.radius, v.focal - v.center, colors, space(r, s, v.transform, draw))
 		p.spread = u8(v.spread) | transmute(u8)v.clip << 2
 		return p, gradient_ramp(c, colors), gradient_opaque(colors)
 	case Scene_Conic:
 		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
+		gradient_colors_mul_alpha(&colors, alpha)
 		// The start angle: turned about the centre in paint space.
 		turn := transform_multiply(transform_multiply(transform_translation(-v.center.x, -v.center.y), transform_rotation(v.angle)), transform_translation(v.center.x, v.center.y))
-		return params_conic(v.center, colors, transform_multiply(turn, space(r, s, v.transform))), gradient_ramp(c, colors), gradient_opaque(colors)
+		m := transform_multiply(turn, local(r, transform_multiply(s.transforms[v.transform - 1], r.base), draw))
+		return params_conic(v.center, colors, global(m, draw)), gradient_ramp(c, colors), gradient_opaque(colors)
 	case Scene_Image_Paint:
-		p, image = image_row(r, c, v.image, scene_color(v.tint), space(r, s, v.transform))
+		tint := scene_color(v.tint)
+		tint.a *= alpha
+		p, image = image_row(r, c, v.image, tint, space(r, s, v.transform, draw))
 		return p, image, false
 	case Scene_Pattern_Paint:
 		// The tile repeating, from its pixels to where it's painted; an
 		// uncoloured cell's coverage tinted.
 		t := r.tiles[v.pattern - 1]
-		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else white
-		return params_image(&c.images, t.image, {}, {f32(t.size.x), f32(t.size.y)}, 0, tint, transform_multiply(t.to_space, r.base)), t.image, false
+		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else Color{1, 1, 1, 1}
+		tint.a *= alpha
+		m := global(local(r, transform_multiply(t.to_space, r.base), draw), draw)
+		return params_image(&c.images, t.image, {}, {f32(t.size.x), f32(t.size.y)}, 0, tint, m), t.image, false
 	}
 	return params_color({}), {}, false
 }
@@ -965,22 +987,19 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
 				m := d.(Scene_Markers)
 				t := scene_xf(r, s, m.transform)
-				fill, stroke: Maybe(Paint)
-				fill_row, stroke_row: Paint_Row
+				fill, stroke: Maybe(Paint_Row)
 				if m.paint != 0 {
-					fill = scene_canvas_paint(r, s, m.paint, t)
-					fill_row = scene_paint_row(r, c, s, m.paint).row
+					fill = scene_paint_row(r, c, s, m.paint).row
 				}
 				if m.stroke != 0 {
-					stroke = scene_canvas_paint(r, s, m.stroke, t)
-					stroke_row = scene_paint_row(r, c, s, m.stroke).row
+					stroke = scene_paint_row(r, c, s, m.stroke).row
 				}
 				// Markers draw through the canvas's state: the look's.
 				save(c)
 				set_global_alpha(c, r.alpha)
 				set_composite_operation(c, r.op)
 				set_transform(c, t)
-				rec_draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count], fill_row, stroke_row)
+				rec_draw_markers(c, m.kind, m.radius, m.outline, fill, stroke, s.points[m.points.start:][:m.points.count])
 				restore(c)
 			}, d)
 		case Scene_Clear:
@@ -1283,9 +1302,7 @@ scene_copy :: proc(ls: ^Layer_Stack, c: ^Recorder, img: Image_Id) {
 	set_composite_operation(c, .Source_Over)
 	path_reset(&ls.scratch)
 	path_rect(&ls.scratch, 0, 0, f32(ls.width), f32(ls.height))
-	p := paint_image(img, 0, 0, f32(ls.width), f32(ls.height), 0)
-	p.anti_alias = false
-	rec_fill_path(c, &ls.scratch, p)
+	fill_path_row(c, &ls.scratch, false, image_row(c, img, {}, {f32(ls.width), f32(ls.height)}))
 	restore(c)
 }
 
@@ -1503,11 +1520,10 @@ scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, op
 	set_composite_operation(c, op)
 	path_reset(&ls.scratch)
 	path_rect(&ls.scratch, 0, 0, f32(ls.width), f32(ls.height))
-	p := paint_image(img, 0, 0, f32(ls.width), f32(ls.height), 0)
-	p.anti_alias = false
 	c.image_bounded = true
-	rec_fill_path(c, &ls.scratch, p)
+	row := image_row(c, img, {}, {f32(ls.width), f32(ls.height)})
 	c.image_bounded = false
+	fill_path_row(c, &ls.scratch, false, row)
 	restore(c)
 }
 
@@ -1973,9 +1989,9 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 				// White glyphs at full opacity under the run's scissor and
 				// clip, tinted once by the paint at the run's opacity: the
 				// group's own row, so the next run is a group of its own.
-				tinted := scene_canvas_paint(r, s, g.paint, rt)
-				paint_mul_alpha(&tinted, r.alpha)
-				group = rec_paint_row(c, tinted, rt).row + 1
+				tint, _, _ := scene_paint_params(r, c, s, g.paint, r.alpha, rt)
+				params_image_read(c, &tint)
+				group = add_paint(c, tint) + 1
 				row = solid_paint(c, {1, 1, 1, 1})
 				alpha = 1
 			}
@@ -2038,21 +2054,20 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 	reset_transform(c)
 	path_reset(&r.path)
 	path_rect(&r.path, b.minx, b.miny, b.maxx - b.minx, b.maxy - b.miny)
-	rec_fill_path(c, &r.path, scene_canvas_paint(r, s, g.paint, TRANSFORM_IDENTITY))
+	fill_path_row(c, &r.path, true, scene_paint_row(r, c, s, g.paint).row)
 	restore(c)
 	rec_layer_mask_begin(ls, c)
 	save(c)
 	set_transform(c, rt)
-	white := paint_color({1, 1, 1, 1})
+	white := color_row(c, {1, 1, 1, 1})
 	for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
 		scene_path_into(s, gl.path, &r.glyph, s.transforms[gl.transform - 1])
 		if g.stroke == 0 {
-			rec_fill_path(c, &r.glyph, white)
+			fill_path_row(c, &r.glyph, true, white)
 		} else {
 			st := s.strokes[g.stroke - 1]
-			w := white
-			w.stroke = {miter_limit = st.miter_limit, line_width = st.width, line_cap_start = st.cap_start, line_cap_end = st.cap_end, line_join = st.join, dash = s.dashes[st.dashes.start:][:st.dashes.count], dash_offset = st.dash_phase}
-			rec_stroke_path(c, &r.glyph, w)
+			pen := Stroke_Settings{miter_limit = st.miter_limit, line_width = st.width, line_cap_start = st.cap_start, line_cap_end = st.cap_end, line_join = st.join, dash = s.dashes[st.dashes.start:][:st.dashes.count], dash_offset = st.dash_phase}
+			stroke_path_row(c, &r.glyph, pen, white)
 		}
 	}
 	restore(c)

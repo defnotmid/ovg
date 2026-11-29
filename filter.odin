@@ -523,7 +523,7 @@ filter_draw_image :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, p: ^Filter
 	set_transform(c, xform)
 	path_reset(&ls.scratch)
 	path_rect(&ls.scratch, area.x, area.y, area.w, area.h)
-	rec_fill_path(c, &ls.scratch, paint_image(id, img.x, img.y, img.w, img.h, 0))
+	fill_path_row(c, &ls.scratch, true, image_row(c, id, {img.x, img.y}, {img.w, img.h}))
 	restore(c)
 	layer_target_end(ls, c)
 	if !f.srgb {
@@ -690,9 +690,7 @@ filter_flood_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst: Image_Id, col: Co
 	reset_scissor(c)
 	path_reset(&ls.scratch)
 	path_rect(&ls.scratch, 0, 0, f32(ls.window.w), f32(ls.window.h))
-	p := paint_color(col)
-	p.anti_alias = false
-	rec_fill_path(c, &ls.scratch, p)
+	fill_path_row(c, &ls.scratch, false, color_row(c, col))
 	restore(c)
 	layer_target_end(ls, c)
 }
@@ -708,9 +706,7 @@ draw_scaled_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, w, 
 	// paints clamp at their edges).
 	path_reset(&ls.scratch)
 	path_rect(&ls.scratch, d.x, d.y, f32(w), f32(h))
-	p := paint_image(src, d.x, d.y, f32(w), f32(h), 0)
-	p.anti_alias = false
-	rec_fill_path(c, &ls.scratch, p)
+	fill_path_row(c, &ls.scratch, false, image_row(c, src, d, {f32(w), f32(h)}))
 	restore(c)
 	layer_target_end(ls, c)
 }

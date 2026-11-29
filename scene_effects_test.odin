@@ -701,9 +701,10 @@ test_scene_path_words_match_path :: proc(t: ^testing.T) {
 	flush(c)
 }
 
-// A radial paint's focal circle outside its outer one (a PDF cone) is drawn
-// through the Scene as the recorder draws the paint itself, not with the
-// focal point moved onto the outer circle (SVG's rule, its importer's).
+// A canvas radial paint whose focal circle lies outside its outer one (a
+// PDF cone) reaches the Scene with its circles as they are, not with the
+// focal point moved onto the outer circle (SVG's rule, its importer's):
+// fill_path draws what a Scene_Radial with the same circles draws.
 @(test)
 test_scene_radial_focal_outside :: proc(t: ^testing.T) {
 	stops := [2]Gradient_Stop{{0, {0, 1, 1, 1}}, {1, {1, 0, 0, 1}}}
@@ -712,16 +713,24 @@ test_scene_radial_focal_outside :: proc(t: ^testing.T) {
 	path_init(&p)
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 128, 128)
-	scene_t, rec_t: Effects_Target
+	canvas_t, scene_t: Effects_Target
+	effects_open(&canvas_t, 128, 128)
+	defer effects_close(&canvas_t)
 	effects_open(&scene_t, 128, 128)
 	defer effects_close(&scene_t)
-	effects_open(&rec_t, 128, 128)
-	defer effects_close(&rec_t)
-	fill_path(&scene_t.canvas, &p, paint)
+	fill_path(&canvas_t.canvas, &p, paint)
+	flush(&canvas_t.canvas)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	at := u32(len(s.stops))
+	append(&s.stops, ..stops[:])
+	radial := scene_add_paint(&s, Scene_Radial{transform = id, focal = {20, 20}, focal_r = 10, center = {100, 100}, radius = 40, stops = {at, 2}})
+	scene_draw(&s, Scene_Fill{path = scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {128, 0}, {128, 128}, {0, 128}}), transform = id, look = scene_look(radial)})
+	testing.expect_value(t, draw_scene(&scene_t.canvas, &s), Scene_Problem{})
 	flush(&scene_t.canvas)
-	rec_fill_path(&rec_t.canvas, &p, paint)
-	flush(&rec_t.canvas)
-	testing.expect(t, slice.equal(scene_t.backend.pixels[:], rec_t.backend.pixels[:]), "differs from the recorder's")
+	testing.expect(t, slice.equal(canvas_t.backend.pixels[:], scene_t.backend.pixels[:]), "the canvas's radial differs from the Scene's")
 }
 
 // A Scene drawn with draw_scene lands between what the canvas drew before

@@ -1017,19 +1017,10 @@ when it goes.
 **Intermediate forms (go when the Scene compiles into the frame, step 6;
 `Frame` stays, as what a Scene compiles to):**
 
-- The Recorder's drawing calls (`rec_fill_shape`, `rec_stroke_path`,
-  `rec_draw_markers`, `fill_built`, `push_*`), which `scene_record` drives
-  draw by draw, and the `Paint_Row` they take.
 - `Canvas`'s `using rec: Recorder` and the public procs that take a
   `^Recorder` through it (state, images, programs, `screenshot`): with the
   drawing calls gone the Recorder is the package's own and those take a
   `^Canvas`.
-- `scene_canvas_paint`, a Scene paint turned into a canvas paint, now
-  only for the recorder calls that take one (markers, a glyph run's tint
-  and its bounds' fill: step 6.2), and `rec_paint_row` and
-  `params_from_paint`, which make rows from canvas paints, for the layer
-  stack's own draws (step 6.3). A Scene paint's row is made from the
-  `Scene_Paint` itself (`scene_paint_params`, by kind as `params_*`).
 - The software backend's pattern matching for its direct cases
   (`sw_match_blit_image`, `sw_fill_solid`'s checks), read from the Scene's
   paints and transforms instead.
@@ -1051,7 +1042,15 @@ when it goes.
   Scene itself; its per-page shape building. Its decoding of images at
   about the drawn size stays, so a huge scan is never held whole.
 
-**Gone:** `Params` as the frame's paints and public type (step 6.1:
+**Gone:** the Recorder's canvas-paint drawing calls (step 6.3:
+`rec_fill_path`, `rec_fill_shape(s)`, `rec_hairline_shape(s)`,
+`rec_stroke_path`, `fill_built`, `push_shape_at`, `push_words_at`,
+`push_words_instance`, `rec_paint_row`, `params_from_paint`,
+`scene_canvas_paint`): a Scene's draws compile into instances with rows
+made from its paints (6.1, 6.2), the layer stack's and filters' own
+draws fill with rows made directly (`fill_path_row`, `image_row`,
+`color_row`), and the layer stack's calls and markers are the package's
+own. `Params` as the frame's paints and public type (step 6.1:
 `Frame.paints` and `Recorded_Frame.paints` hold packed rows, packed once
 when the row is made), the 14-vector paint row (step 4b: 5 vectors, quads' blocks of
 their own), `Layer_Params.clip_path` and `clip_rule` (v0.1.16),

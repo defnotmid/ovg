@@ -524,33 +524,54 @@ outside_target :: proc(c: ^Recorder, b: Bounds) -> bool {
 	return b.maxx < x || b.minx > x + f32(w) || b.maxy < y || b.miny > y + f32(h)
 }
 
-// Fills `p` by per-pixel coverage: the path becomes a shape for this frame
-// (shape.odin), built in drawing coordinates, so its pixels' footprints
-// are upright boxes. A feathered paint widens the footprint and eases the
-// coverage in (Shape_Edge.Smooth); one without anti-aliasing takes each
-// pixel center's winding.
-rec_fill_path :: proc(c: ^Recorder, p: ^Path, paint: Paint) {
+// Fills `p` (non-zero, under the current transform and state) with a
+// prepared paint row, anti-aliased or not: the layer stack's and the
+// filters' own draws (an image laid over a rectangle, a flood).
+@(private)
+fill_path_row :: proc(c: ^Recorder, p: ^Path, anti_alias: bool, row: Paint_Row) {
 	t := state(c).transform
 	b := &c.scratch.builder
 	shape_builder_reset(b)
-	// Quadratics within 1/256 px of the cubics: an edge pixel's coverage
-	// within one 8-bit level of the path's.
 	b.tol = 1.0 / 256
 	shape_add_path(b, p, t)
-	fill_built(c, paint, t)
-}
-
-// Fills the canvas's builder's curves (drawing coordinates) with `paint`,
-// as a shape for this frame; `t` is the transform they were made under.
-@(private)
-fill_built :: proc(c: ^Recorder, paint: Paint, t: Transform2D, row := Paint_Row{}) {
-	inst, ok := built_instance(c, paint_instance(paint, t))
+	inst, ok := built_instance(c, paint_instance({anti_alias = anti_alias}, t))
 	if !ok {
 		return
 	}
-	cmd: Command
-	cmd, inst.paint = draw_paint(c, paint, row)
-	push_shape(c, cmd, inst)
+	inst.paint = row.row
+	push_shape(c, paint_command(c, row), inst)
+}
+
+// Strokes `p` (under the current transform and state) with a prepared
+// paint row: the stroke's outline filled by coverage, each pixel once.
+@(private)
+stroke_path_row :: proc(c: ^Recorder, p: ^Path, stroke: Stroke_Settings, row: Paint_Row) {
+	t := state(c).transform
+	if !stroke_build(c, p, stroke, t) {
+		return
+	}
+	inst, ok := built_instance(c, paint_instance({anti_alias = true}, t))
+	if !ok {
+		return
+	}
+	inst.paint = row.row
+	push_shape(c, paint_command(c, row), inst)
+}
+
+// The row of image `id` spanning `size` from `at` (under the current
+// transform), its tint white at `alpha`, read as the recorder reads images
+// now.
+@(private)
+image_row :: proc(c: ^Recorder, id: Image_Id, at, size: Vec2, alpha: f32 = 1) -> Paint_Row {
+	p := params_image(&c.images, id, at, size, 0, {1, 1, 1, alpha}, state(c).transform)
+	params_image_read(c, &p)
+	return {add_paint(c, p), id, true}
+}
+
+// The row of one colour.
+@(private)
+color_row :: proc(c: ^Recorder, color: Color) -> Paint_Row {
+	return {add_paint(c, params_color(color)), {}, true}
 }
 
 // The canvas's builder's curves as pieces of the frame's words, in an
@@ -592,28 +613,6 @@ paint_instance :: proc "contextless" (paint: Paint, t: Transform2D) -> Shape_Ins
 	return inst
 }
 
-// Fills a shape (shape.odin) with `paint` under the current transform, by
-// per-pixel coverage: no tessellation, so a shape built once draws at any
-// transform for the cost of its bounds. `local` maps the shape's source
-// units (its path's, or a glyph's font units, y down) to current units.
-// The paint fills as with fill_path (fill rule, anti-aliasing, feather).
-// The frame keeps `s`'s address: the shape must stay there, undestroyed,
-// until the frame has been rendered. With a `row` made for the paint
-// (rec_paint_row) the draw names it rather than making one.
-rec_fill_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, local := TRANSFORM_IDENTITY, row := Paint_Row{}) {
-	r := row
-	push_shape_instance(c, s, paint, 0, local, &r)
-}
-
-// `fill_shape` at each of `locals`, sharing one paint row: a shape drawn
-// many times (an editor's anchors and handles) costs an instance each.
-rec_fill_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, locals: []Transform2D, row := Paint_Row{}) {
-	r := row
-	for local in locals {
-		push_shape_instance(c, s, paint, 0, local, &r)
-	}
-}
-
 // A paint's row in the frame, kept by a caller that draws many shapes in
 // a few paints (a map's or a document's appearances) beside each paint,
 // zero to start: fill_shape, fill_shapes, hairline_shape and
@@ -637,31 +636,6 @@ Paint_Row :: struct {
 	made:  bool,
 }
 
-// Draws the outline of `s` (built with one: shape_from_path's `outline`)
-// as a line `width` pixels wide under the current transform and `local`,
-// whatever they scale or turn: a selection's or a handle's hairline, with
-// no stroke to build. Contours the path leaves open stay open; ends and
-// corners round. A pixel takes its share within width / 2 of the outline
-// (cv.hairline); the paint's fill rule, anti-aliasing and feather do not
-// apply. As with fill_shape, the frame keeps `s`'s address, and a `row`
-// made for the paint is named rather than a new one made.
-rec_hairline_shape :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, local := TRANSFORM_IDENTITY, row := Paint_Row{}) {
-	if width > 0 {
-		r := row
-		push_shape_instance(c, s, paint, width, local, &r)
-	}
-}
-
-// `hairline_shape` at each of `locals`, sharing one paint row.
-rec_hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, row := Paint_Row{}) {
-	if width > 0 {
-		r := row
-		for local in locals {
-			push_shape_instance(c, s, paint, width, local, &r)
-		}
-	}
-}
-
 // Markers `radius` pixels (half a square's side, a circle's radius) at each
 // of `points` (current units), whatever the transform scales or turns: an
 // editor's anchors and handles. Filled with `fill` and outlined `outline`
@@ -672,27 +646,19 @@ rec_hairline_shapes :: proc(c: ^Recorder, s: ^Shape, paint: Paint, width: f32, l
 // costs its pixels' closed-form coverage (cv.marker) where a shape costs
 // its curves. A fill and a stroke both drawing images take two batches (a
 // draw binds one image).
-rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint), points: []Vec2, fill_row := Paint_Row{}, stroke_row := Paint_Row{}) {
-	fp, filled := fill.?
-	sp, stroked := stroke.?
+@(private)
+rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, fill, stroke: Maybe(Paint_Row), points: []Vec2) {
+	fr, filled := fill.?
+	sr, stroked := stroke.?
 	stroked &&= outline > 0
 	if kind == .None || !(radius > 0) || !(filled || stroked) {
 		return
 	}
-	image :: proc(p: Paint) -> bool {
-		if _, ok := p.flavor.(Paint_Image); ok {
-			return true
-		}
-		fl := p.flavor
-		if gc := flavor_gradient_colors(&fl); gc != nil {
-			_, ok := gc.(Multi_Stop_Gradient)
-			return ok
-		}
-		return false
-	}
-	if filled && stroked && image(fp) && image(sp) {
-		rec_draw_markers(c, kind, radius, outline, fill, nil, points, fill_row)
-		rec_draw_markers(c, kind, radius, outline, nil, stroke, points, {}, stroke_row)
+	// A draw binds one image (an image paint's, a gradient's ramp): a fill
+	// and a stroke drawing two take two batches.
+	if filled && stroked && image_id_valid(fr.image) && image_id_valid(sr.image) {
+		rec_draw_markers(c, kind, radius, outline, fr, nil, points)
+		rec_draw_markers(c, kind, radius, outline, nil, sr, points)
 		return
 	}
 	cmd: Command
@@ -713,12 +679,12 @@ rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, 
 			// The fill's row on each marker, the stroke's the group's tint;
 			// the command binds the image one of them draws.
 			if filled {
-				cmd, row = draw_paint(c, fp, fill_row)
+				cmd, row = paint_command(c, fr), fr.row
 			}
 			if stroked {
-				scmd: Command
-				scmd, tint = draw_paint(c, sp, stroke_row)
-				if !filled || image(sp) {
+				scmd := paint_command(c, sr)
+				tint = sr.row
+				if !filled || image_id_valid(sr.image) {
 					cmd = scmd
 				}
 			}
@@ -731,92 +697,6 @@ rec_draw_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, 
 	if n := len(c.shapes) - start; n > 0 {
 		push_instances(c, cmd, n, tint + 1)
 	}
-}
-
-// `draw_markers` in one paint: filled, or with `outline` > 0 outlined that
-// many pixels wide.
-rec_fill_markers :: proc(c: ^Recorder, kind: Marker_Kind, radius, outline: f32, paint: Paint, points: []Vec2) {
-	if outline > 0 {
-		rec_draw_markers(c, kind, radius, outline, nil, paint, points)
-	} else {
-		rec_draw_markers(c, kind, radius, 0, paint, nil, points)
-	}
-}
-
-// One instance of `s` at `local` (under the current transform), a fill or
-// a hairline `hairline` pixels wide, unless it lies outside the target;
-// the paint's row is `row`'s, made now when it has none (and kept there).
-@(private)
-push_shape_instance :: #force_inline proc(c: ^Recorder, s: ^Shape, paint: Paint, hairline: f32, local: Transform2D, row: ^Paint_Row) {
-	to := transform_multiply(local, state(c).transform)
-	inst := Shape_Instance{hairline = hairline} if hairline > 0 else paint_instance(paint, to)
-	inst.transform = transform_multiply(shape_local(s), to)
-	if outside_target(c, device_bounds(s.bounds, inst.transform, instance_reach(inst))) {
-		return
-	}
-	inst.shape = s
-	if !row.made {
-		row^ = rec_paint_row(c, paint, state(c).transform)
-	}
-	inst.paint = row.row
-	push_shape(c, paint_command(c, row^), inst)
-}
-
-
-// Whether shapes filled with `paint` under the current state can overlap
-// without showing it: opaque colours blended source-over with no global
-// alpha. Otherwise a run fills as one (a group, `Cmd_Draw_Shapes.group`).
-@(private)
-paint_opaque :: proc(c: ^Recorder, paint: Paint) -> bool {
-	st := state(c)
-	return st.alpha >= 1 && st.composite_operation == composite_state_from_op(.Source_Over) && flavor_opaque(paint)
-}
-
-// Whether every colour `paint` gives is opaque (an image's may not be).
-@(private)
-flavor_opaque :: proc(paint: Paint) -> bool {
-	switch f in paint.flavor {
-	case Paint_Color:
-		return f.a >= 1
-	case Paint_Image:
-		return false
-	case Paint_Linear_Gradient:
-		return gradient_opaque(f.colors)
-	case Paint_Radial_Gradient:
-		return gradient_opaque(f.colors)
-	case Paint_Conic_Gradient:
-		return gradient_opaque(f.colors)
-	}
-	return false
-}
-
-// The command state and paint row for shapes filled with `paint` under the
-// current state; several shapes may share them.
-@(private)
-shape_paint :: proc(c: ^Recorder, paint: Paint) -> (cmd: Command, row: u32) {
-	return draw_paint(c, paint, {})
-}
-
-// The command and paint row a draw of `paint` takes under the current
-// state: `prepared`'s row when it has one, else one made now.
-@(private)
-draw_paint :: proc(c: ^Recorder, paint: Paint, prepared: Paint_Row) -> (cmd: Command, row: u32) {
-	pr := prepared if prepared.made else rec_paint_row(c, paint, state(c).transform)
-	return paint_command(c, pr), pr.row
-}
-
-// `paint`'s row under `t` (its user units to drawing coordinates): made
-// once and named by every draw of the paint, whatever each one's scissor,
-// clip and opacity (its state row, push_shape).
-@(private)
-rec_paint_row :: proc(c: ^Recorder, paint: Paint, t: Transform2D) -> Paint_Row {
-	flavor := paint.flavor
-	cmd: Command
-	attach_paint_image(c, &cmd, &flavor)
-	params := params_from_paint(&c.images, paint_space(paint, t), &flavor)
-	params_image_read(c, &params)
-	params.spread = u8(paint.spread) | transmute(u8)paint.gradient_clip << 2
-	return {add_paint(c, params), cmd.image, true}
 }
 
 // An image paint read as the recorder reads images now: covering only
@@ -915,42 +795,6 @@ draw_state_make :: proc(c: ^Recorder, alpha: f32) -> (row: u32, rect: Maybe(Rect
 	return u32(n), rect
 }
 
-// `fill_shape` with a paint row from `shape_paint`.
-@(private)
-push_shape_at :: proc(c: ^Recorder, cmd: Command, s: ^Shape, local: Transform2D, row: u32, rule: Fill_Rule, group: u32 = 0) {
-	t := transform_multiply(shape_local(s), transform_multiply(local, state(c).transform))
-	if outside_target(c, shape_device_bounds(s, t)) {
-		return
-	}
-	push_shape(c, cmd, {shape = s, transform = t, paint = row, rule = rule}, group)
-}
-
-// `push_shape_at` for a glyph built into the frame (frame_glyph).
-@(private)
-push_words_at :: proc(c: ^Recorder, cmd: Command, fg: Frame_Glyph, local: Transform2D, row: u32, rule: Fill_Rule, group: u32 = 0) {
-	t := transform_multiply(fg.local, transform_multiply(local, state(c).transform))
-	if outside_target(c, device_bounds(fg.bounds, t, 1)) {
-		return
-	}
-	push_shape(c, cmd, {words = fg.words, transform = t, paint = row, rule = rule}, group)
-}
-
-// `push_shape_instance` for a glyph built into the frame (frame_glyph): a
-// fill with `paint`, or a hairline `hairline` pixels wide.
-@(private)
-push_words_instance :: proc(c: ^Recorder, fg: Frame_Glyph, paint: Paint, hairline: f32, local: Transform2D, row := Paint_Row{}) {
-	to := transform_multiply(local, state(c).transform)
-	inst := Shape_Instance{hairline = hairline} if hairline > 0 else paint_instance(paint, to)
-	inst.transform = transform_multiply(fg.local, to)
-	if outside_target(c, device_bounds(fg.bounds, inst.transform, instance_reach(inst))) {
-		return
-	}
-	inst.words = fg.words
-	cmd: Command
-	cmd, inst.paint = draw_paint(c, paint, row)
-	push_shape(c, cmd, inst)
-}
-
 // Device bounds of a shape under `t` (shape units to drawing coordinates),
 // grown by the pixel its edge coverage reaches.
 shape_device_bounds :: proc "contextless" (s: ^Shape, t: Transform2D) -> Bounds {
@@ -1030,18 +874,6 @@ push_instances :: proc(c: ^Recorder, base: Command, n: int, group: u32 = 0) {
 	append(&c.commands, cmd)
 }
 
-// Strokes `p` with `paint`: the stroke's outline (stroke.odin) filled by
-// coverage like fill_path, each pixel once however the stroke overlaps
-// itself.
-rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint, row := Paint_Row{}) {
-	t := state(c).transform
-	if stroke_build(c, p, paint.stroke, t) {
-		fill := paint
-		fill.fill_rule = .Non_Zero
-		fill_built(c, fill, t, row)
-	}
-}
-
 // `p`'s stroke outline under `t` into the canvas's builder, false when
 // the transform flattens it.
 @(private)
@@ -1079,21 +911,6 @@ solid_paint :: proc(c: ^Recorder, color: [4]f32) -> u32 {
 	params.inner_col = color
 	params.outer_col = color
 	return add_paint(c, params)
-}
-
-@(private)
-attach_paint_image :: proc(c: ^Recorder, cmd: ^Command, flavor: ^Paint_Flavor) {
-	if img, ok := flavor.(Paint_Image); ok {
-		cmd.image = img.id
-		return
-	}
-	if gc := flavor_gradient_colors(flavor); gc != nil {
-		if ms, ok := gc.(Multi_Stop_Gradient); ok {
-			if id, err := gradient_store_lookup_or_add(&c.gradients, ms, &c.images); err == nil {
-				cmd.image = id
-			}
-		}
-	}
 }
 
 // ---- marks ----------------------------------------------------------------------
@@ -1277,28 +1094,6 @@ screenshot :: proc(c: ^Recorder, allocator := context.allocator) -> (Screenshot,
 }
 
 // ---- shader parameters ------------------------------------------------------------
-
-// A paint as its row's fields (Params), from the paint and the transform
-// from its space to drawing coordinates (params_* by kind, which a Scene
-// paint's row is made with too). Each kind's normalisation goes into the
-// matrix where that is exact: a linear gradient's t is x. An image keeps
-// its size apart, so a 1:1 image's matrix is whole numbers (sw_texel_map
-// compares them).
-params_from_paint :: proc(images: ^Image_Store, global_transform: Transform2D, flavor: ^Paint_Flavor) -> Params {
-	switch f in flavor {
-	case Paint_Color:
-		return params_color(f)
-	case Paint_Image:
-		return params_image(images, f.id, {f.x, f.y}, {f.width, f.height}, f.angle, f.tint, global_transform)
-	case Paint_Linear_Gradient:
-		return params_linear(f.start, f.end, f.colors, global_transform)
-	case Paint_Radial_Gradient:
-		return params_radial(f.center, f.in_radius, f.out_radius, f.focal, f.colors, global_transform)
-	case Paint_Conic_Gradient:
-		return params_conic(f.center, f.colors, global_transform)
-	}
-	return default_params()
-}
 
 @(private)
 params_color :: proc "contextless" (color: Color) -> Params {
