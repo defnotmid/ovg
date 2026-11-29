@@ -99,6 +99,12 @@ Scene_Renderer :: struct {
 	bounded:     [dynamic]Image_Id,
 	// How each image's paints read it (temp, for one record).
 	reads:       []Scene_Image_Read,
+	// Whether the frame draws in a root layer, and per mask its readers
+	// outside pattern cells and whether one is in a group drawn in passes
+	// (scene_record_supported; temp, for one record).
+	root:           bool,
+	mask_readers:   []int,
+	mask_in_passes: []bool,
 	// The draw index of every non-isolated group that reads its backdrop,
 	// ascending (scene_backdrop_groups; temp, for one record).
 	backdrop_groups: []u32,
@@ -335,14 +341,14 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 		return p
 	}
 	r.backdrop_groups = scene_backdrop_groups(s)
-	if p := scene_record_supported(r, s); p.error != .None {
+	if p := scene_record_supported(r, c, s); p.error != .None {
 		return p
 	}
 	// Images: a store image as it is (sampled and wrapped as its flags
 	// say, which must be what its paints ask); a view uploaded for this
 	// render and a frame image made at its first bracket, as their paints
 	// ask.
-	reads, _, _ := scene_sampling(s)
+	reads := r.reads
 	for img, i in s.images {
 		if id, stored := img.(Image_Id); stored && reads[i].named {
 			info, _ := image_info(c, id)
@@ -367,44 +373,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 			append(&r.sizes, [2]u32{v.width, v.height})
 		}
 	}
-	r.reads = reads
-	r.extent = {f32(c.width), f32(c.height)}
-	for d in s.draws {
-		if v, bracket := d.(Target_Push); bracket {
-			size := r.sizes[v.image - 1]
-			r.extent = {max(r.extent.x, f32(size.x)), max(r.extent.y, f32(size.y))}
-		}
-	}
-	// What reads the screen as an image (a blend mode, a group drawn over a
-	// copy of its backdrop, a backdrop blur) draws the frame in a root
-	// layer. Only main's draws outside every target bracket draw on the
-	// screen: inside a bracket, and in masks and pattern cells, the target
-	// is an image already.
-	root := false
-	brackets := 0
-	for k in s.main.start ..< s.main.start + s.main.count {
-		mode: Blend_Mode
-		#partial switch v in s.draws[k] {
-		case Target_Push:
-			brackets += 1
-		case Target_Pop:
-			brackets -= 1
-		case Scene_Fill:
-			mode = v.blend.mode
-		case Scene_Stroke:
-			mode = v.blend.mode
-		case Scene_Glyphs:
-			mode = v.blend.mode
-		case Scene_Markers:
-			mode = v.blend.mode
-		case Layer_Push:
-			mode = v.blend.mode
-			root ||= brackets == 0 && !scene_isolated(r, k, v)
-		case Scene_Backdrop_Blur:
-			root ||= brackets == 0
-		}
-		root ||= brackets == 0 && mode != .Normal
-	}
+	root := r.root
 	rec_layer_stack_begin(ls, c, c.width, c.height, nil, root)
 	// A frame that starts by clearing all of its target says every pixel:
 	// its root replaces the screen, rather than composite over the last
@@ -511,9 +480,14 @@ scene_isolated :: proc(r: ^Scene_Renderer, k: u32, v: Layer_Push) -> bool {
 	return !found
 }
 
-// Rejects, whole, what this recording can't draw exactly yet.
+// Rejects, whole, what this recording can't draw exactly yet, and in the
+// same walk over the draws gathers what recording needs to know of the
+// whole scene: whether the frame takes a root layer (r.root), the extent
+// it draws in (r.extent), each mask's readers outside pattern cells and
+// whether one is in a group drawn in passes (r.mask_readers,
+// r.mask_in_passes), and how each image is read (r.reads).
 @(private = "file")
-scene_record_supported :: proc(r: ^Scene_Renderer, s: ^Scene) -> Scene_Problem {
+scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene) -> Scene_Problem {
 	look :: proc(s: ^Scene, l: Scene_Look) -> bool {
 		// A mask or blend mode draws through a layer, which composites
 		// source-over: a Porter-Duff operation would apply inside it.
@@ -532,7 +506,28 @@ scene_record_supported :: proc(r: ^Scene_Renderer, s: ^Scene) -> Scene_Problem {
 	Open :: enum u8 {Rect, Path_Clip, Target, Isolated, Bounded, Group, Knockout}
 	opens := make([dynamic]Open, 0, 16, context.temp_allocator)
 	inside, passes, layers := 0, 0, 0
+	// What reads the screen as an image (a blend mode, a group drawn over a
+	// copy of its backdrop, a backdrop blur) draws the frame in a root
+	// layer. Only main's draws outside every target bracket draw on the
+	// screen: inside a bracket, and in masks and pattern cells, the target
+	// is an image already.
+	r.root = false
+	brackets := 0
+	main_end := s.main.start + s.main.count
+	r.extent = {f32(c.width), f32(c.height)}
+	r.mask_readers = make([]int, len(s.masks), context.temp_allocator)
+	r.mask_in_passes = make([]bool, len(s.masks), context.temp_allocator)
+	// A mask read in a pattern cell is made ready there (scene_mask_ready).
+	in_cell: []bool
+	if len(s.patterns) > 0 {
+		in_cell = make([]bool, len(s.draws), context.temp_allocator)
+		for cell in s.patterns {
+			slice.fill(in_cell[cell.draws.start:][:cell.draws.count], true)
+		}
+	}
 	for d, k in s.draws {
+		in_main := u32(k) >= s.main.start && u32(k) < main_end
+		mask: Mask_Id
 		l: Scene_Look
 		#partial switch v in d {
 		case Scene_Fill:
@@ -564,6 +559,30 @@ scene_record_supported :: proc(r: ^Scene_Renderer, s: ^Scene) -> Scene_Problem {
 					return {.Unsupported, .Draws, k}
 				}
 			}
+		}
+		// The facts of the whole scene, before this draw's push opens.
+		mask = l.mask
+		// A group drawn in passes counts as one around its own mask.
+		passes_here := inside > 0
+		#partial switch v in d {
+		case Layer_Push:
+			mask = v.mask
+			isolated := scene_isolated(r, u32(k), v)
+			passes_here ||= !isolated || v.knockout
+			r.root ||= in_main && brackets == 0 && !isolated
+		case Scene_Backdrop_Blur:
+			r.root ||= in_main && brackets == 0
+		case Target_Push:
+			size := scene_image_size(c, s, v.image)
+			r.extent = {max(r.extent.x, f32(size.x)), max(r.extent.y, f32(size.y))}
+			brackets += int(in_main)
+		case Target_Pop:
+			brackets -= int(in_main)
+		}
+		r.root ||= in_main && brackets == 0 && l.blend.mode != .Normal
+		if mask != 0 && (in_cell == nil || !in_cell[k]) {
+			r.mask_readers[mask - 1] += 1
+			r.mask_in_passes[mask - 1] ||= passes_here
 		}
 		if inside > 0 && l.blend.op != .Source_Over {
 			return {.Unsupported, .Draws, k}
@@ -678,11 +697,27 @@ scene_record_supported :: proc(r: ^Scene_Renderer, s: ^Scene) -> Scene_Problem {
 	if !ok {
 		return {.Unsupported, .Paints, i}
 	}
+	r.reads = reads
 	// A frame image is drawn, not uploaded: no mip levels for it yet.
 	for img, k in s.images {
 		if _, made := img.(Frame_Image); made && reads[k].sampling == .Area {
 			return {.Unsupported, .Images, k}
 		}
+	}
+	return {}
+}
+
+// Scene image `id`'s size in pixels.
+@(private = "file")
+scene_image_size :: proc(c: ^Recorder, s: ^Scene, id: Scene_Image_Id) -> [2]u32 {
+	switch v in s.images[id - 1] {
+	case Image_Id:
+		info, _ := image_info(c, v)
+		return {info.width, info.height}
+	case Pixel_View:
+		return {v.width, v.height}
+	case Frame_Image:
+		return {v.width, v.height}
 	}
 	return {}
 }
@@ -1619,47 +1654,8 @@ scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 	// read each mask, and whether one does inside a group drawn in passes
 	// (non-isolated or knockout), which draws it more than once. A reader in
 	// a cell makes the mask ready itself (scene_mask_ready).
-	readers := make([]int, len(s.masks), context.temp_allocator)
-	in_passes := make([]bool, len(s.masks), context.temp_allocator)
-	opens := make([dynamic]bool, 0, 16, context.temp_allocator)
-	count :: proc(r: ^Scene_Renderer, s: ^Scene, rg: Range, readers: []int, in_passes: []bool, opens: ^[dynamic]bool) {
-		clear(opens)
-		passes := 0
-		for k in rg.start ..< rg.start + rg.count {
-			m: Mask_Id
-			#partial switch v in s.draws[k] {
-			case Scene_Fill:
-				m = v.mask
-			case Scene_Stroke:
-				m = v.mask
-			case Scene_Glyphs:
-				m = v.mask
-			case Scene_Markers:
-				m = v.mask
-			case Layer_Push:
-				m = v.mask
-				grouped := !scene_isolated(r, k, v) || v.knockout
-				append(opens, grouped)
-				passes += int(grouped)
-			case Layer_Pop:
-				if len(opens) > 0 && pop(opens) {
-					passes -= 1
-				}
-			}
-			if m != 0 {
-				readers[m - 1] += 1
-				in_passes[m - 1] ||= passes > 0
-			}
-		}
-	}
-	// A scene with no masks has no readers to count, and one with no
-	// patterns no tiles to plan.
-	if len(s.masks) > 0 {
-		count(r, s, s.main, readers, in_passes, &opens)
-		for mk in s.masks {
-			count(r, s, mk.draws, readers, in_passes, &opens)
-		}
-	}
+	readers, in_passes := r.mask_readers, r.mask_in_passes
+	// A scene with no patterns has no tiles to plan.
 	if len(s.patterns) > 0 {
 		scene_tile_plans(r, s)
 	}
