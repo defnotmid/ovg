@@ -229,7 +229,7 @@ LAYER_MAX_EXACT_SIGMA :: 6
 LAYER_GROUP_MAX_WORDS :: 1 << 19
 
 @(private)
-layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	for l in ls.pool {
 		delete_image(c, l.id)
 	}
@@ -277,7 +277,7 @@ layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 // a layer (so blend modes can read it) and `layer_stack_end` copies it to
 // the target.
 @(private)
-rec_layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, width, height: u32, target: Render_Target = nil, root_layer := false) {
+rec_layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, width, height: u32, target: Render_Target = nil, root_layer := false) {
 	ls.width, ls.height = width, height
 	ls.format = .RGBA8
 	ls.frame += 1
@@ -305,7 +305,7 @@ rec_layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, width, height: u32
 
 // Ends a frame begun with `root_layer`: draws the root layer onto the target.
 @(private)
-rec_layer_stack_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_stack_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	if !image_id_valid(ls.root) {
 		return
 	}
@@ -329,7 +329,8 @@ rec_layer_stack_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 // stack with `root_layer` when it is the screen; the layer under, if any,
 // then covers the whole canvas, as for a blending child. Release it with
 // `layer_release`.
-layer_backdrop :: proc(ls: ^Layer_Stack, c: ^Recorder, format: Pixel_Format) -> Image_Id {
+@(private)
+layer_backdrop :: proc(ls: ^Layer_Stack, c: ^Canvas, format: Pixel_Format) -> Image_Id {
 	if len(ls.frames) > 0 {
 		ls.frames[len(ls.frames) - 1].full = true
 	}
@@ -351,12 +352,12 @@ layer_backdrop :: proc(ls: ^Layer_Stack, c: ^Recorder, format: Pixel_Format) -> 
 // Tiles sample nearest-neighbour (as resvg's pattern shader), so tile edges
 // stay sharp. Tiles are pooled with the layers, in the layers' format.
 @(private)
-rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32) -> Image_Id {
+rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32) -> Image_Id {
 	return layer_offscreen_begin(ls, c, &ls.tiles, w, h, ls.format, {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient})
 }
 
 @(private)
-rec_layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	layer_offscreen_end(ls, c)
 }
 
@@ -371,13 +372,13 @@ rec_layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 // 8-bit lookup, as resvg's). Values past 1, which only a composite that adds makes (`.Lighter`, or
 // blend factors that add), are kept, not clamped.
 @(private)
-rec_layer_image_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
+rec_layer_image_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
 	assert(format == .RGBA8 || format == .RGBA16F, "an offscreen image is RGBA8 or RGBA16F")
 	return layer_offscreen_begin(ls, c, &ls.images, w, h, format, {.Premultiplied, .Transient})
 }
 
 @(private)
-rec_layer_image_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_image_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	layer_offscreen_end(ls, c)
 }
 
@@ -396,7 +397,7 @@ layer_image_release :: proc(ls: ^Layer_Stack, id: Image_Id) {
 // `layer_offscreen_end` work in it: a blend reads it as the backdrop, so
 // its layers must be its size, and they keep its precision.
 @(private)
-layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
+layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
 	id := Image_Id{}
 	// Reused within the frame only once released, and then only where that
 	// is how images share memory (Backend.transient_by_lifetime).
@@ -424,7 +425,7 @@ layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, pool: ^[dynamic]Po
 // `layer_offscreen_end`, as layer_offscreen_begin does: cleared, or with
 // what it holds when `keep`.
 @(private)
-layer_offscreen_into :: proc(ls: ^Layer_Stack, c: ^Recorder, id: Image_Id, w, h: u32, format: Pixel_Format, keep: bool) {
+layer_offscreen_into :: proc(ls: ^Layer_Stack, c: ^Canvas, id: Image_Id, w, h: u32, format: Pixel_Format, keep: bool) {
 	layer_target_begin(ls, c, id, keep)
 	top := &ls.targets[len(ls.targets) - 1]
 	top.outer, top.outer_format = {ls.width, ls.height}, ls.format
@@ -432,19 +433,20 @@ layer_offscreen_into :: proc(ls: ^Layer_Stack, c: ^Recorder, id: Image_Id, w, h:
 }
 
 @(private)
-layer_offscreen_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+layer_offscreen_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	top := ls.targets[len(ls.targets) - 1]
 	ls.width, ls.height, ls.format = top.outer.x, top.outer.y, top.outer_format
 	layer_target_end(ls, c)
 }
 
+@(private)
 layer_depth :: proc(ls: ^Layer_Stack) -> int {
 	return len(ls.frames)
 }
 
 // Redirects drawing into a new layer until the matching `layer_pop`.
 @(private)
-rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Recorder, params: Layer_Params) {
+rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params) {
 	depth := len(ls.frames)
 	f: Layer_Frame
 	f.mark = rec_mark(c)
@@ -497,7 +499,7 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Recorder, params: Layer_Params) {
 // Starts drawing the top layer's mask: until `layer_mask_end`, drawing
 // goes to the mask, and the layer shows where the mask is opaque (alpha).
 @(private)
-rec_layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	depth := len(ls.frames) - 1
 	ls.frames[depth].masked = true
 	layer_target_end(ls, c)
@@ -505,7 +507,7 @@ rec_layer_mask_begin :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 }
 
 @(private)
-rec_layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	depth := len(ls.frames) - 1
 	layer_target_end(ls, c)
 	layer_target_begin(ls, c, ls.stand_ins[depth].content, keep = true, velocity = ls.frames[depth].velocity)
@@ -513,7 +515,7 @@ rec_layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
 
 // Ends the top layer: blurs, clips, masks and composites it.
 @(private)
-rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	depth := len(ls.frames) - 1
 	f := pop(&ls.frames)
 	drawn := len(c.commands)
@@ -635,7 +637,7 @@ scissor_pixels :: proc "contextless" (s: Scissor) -> Maybe(Rect) {
 // current target's twin at `alpha`'s coverage times `opacity`, both images
 // lying at (x, y); nothing where the target keeps no twin.
 @(private = "file")
-layer_composite_velocity :: proc(c: ^Recorder, source, alpha: Image_Id, x, y: f32, w, h: u32, opacity: f32) {
+layer_composite_velocity :: proc(c: ^Canvas, source, alpha: Image_Id, x, y: f32, w, h: u32, opacity: f32) {
 	if c.current_render_velocity {
 		append(&c.commands, Command{type = Cmd_Composite_Velocity{source, alpha, x, y, f32(w), f32(h), opacity}})
 	}
@@ -648,7 +650,7 @@ layer_composite_velocity :: proc(c: ^Recorder, source, alpha: Image_Id, x, y: f3
 // (`push_shape`), so that is every layer of plain shapes whose curves
 // are few enough (LAYER_GROUP_MAX_WORDS).
 @(private = "file")
-layer_group :: proc(c: ^Recorder, f: ^Layer_Frame, drawn: []Command, bounds: Bounds) -> bool {
+layer_group :: proc(c: ^Canvas, f: ^Layer_Frame, drawn: []Command, bounds: Bounds) -> bool {
 	// Under a clip its draw, recorded unclipped, can't go onto the target.
 	if f.has_filter || f.blur_px > 0 || f.masked || f.full || f.blend != .Normal || len(drawn) != 1 || state(c).clip != 0 {
 		return false
@@ -692,7 +694,7 @@ layer_filter :: proc(ls: ^Layer_Stack, depth: int) -> Filter {
 // drew (empty for a whole-canvas layer), false when nothing of it would
 // show.
 @(private = "file")
-layer_window :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Layer_Frame, si: Layer_Stand_In, depth: int) -> (win: Layer_Window, drawn: Bounds, visible: bool) {
+layer_window :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Layer_Frame, si: Layer_Stand_In, depth: int) -> (win: Layer_Window, drawn: Bounds, visible: bool) {
 	cw, ch := ls.width, ls.height
 	if cw == 0 || ch == 0 {
 		return {}, EMPTY_BOUNDS, false
@@ -749,7 +751,7 @@ layer_window :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Layer_Frame, si: Layer_
 // Bounds (device pixels) of what the commands since `start` drew into the
 // stand-ins of `si`.
 @(private = "file")
-layer_scan :: proc(c: ^Recorder, start: int, si: Layer_Stand_In) -> (content, mask: Bounds) {
+layer_scan :: proc(c: ^Canvas, start: int, si: Layer_Stand_In) -> (content, mask: Bounds) {
 	content, mask = EMPTY_BOUNDS, EMPTY_BOUNDS
 	into: ^Bounds
 	for &cmd in c.commands[start:] {
@@ -771,7 +773,7 @@ layer_scan :: proc(c: ^Recorder, start: int, si: Layer_Stand_In) -> (content, ma
 // The device-space bounds of the pixels a command can change on its
 // target; false for commands that draw nothing there.
 @(private = "file")
-command_bounds :: proc(c: ^Recorder, cmd: ^Command) -> (b: Bounds, ok: bool) {
+command_bounds :: proc(c: ^Canvas, cmd: ^Command) -> (b: Bounds, ok: bool) {
 	b = EMPTY_BOUNDS
 	#partial switch v in cmd.type {
 	case Cmd_Clear_Rect:
@@ -814,7 +816,7 @@ bounds_grow :: proc "contextless" (b: Bounds, d: Vec2) -> Bounds {
 // `content` and `mask`, placed at the window's corner. Nested layers were
 // relocated by their own pop.
 @(private = "file")
-layer_relocate :: proc(c: ^Recorder, start: int, si: Layer_Stand_In, content, mask: Image_Id, win: Layer_Window) {
+layer_relocate :: proc(c: ^Canvas, start: int, si: Layer_Stand_In, content, mask: Image_Id, win: Layer_Window) {
 	swap :: #force_inline proc "contextless" (id: ^Image_Id, si: Layer_Stand_In, content, mask: Image_Id) -> bool {
 		if id^ == si.content {
 			id^ = content
@@ -856,7 +858,7 @@ layer_relocate :: proc(c: ^Recorder, start: int, si: Layer_Stand_In, content, ma
 // `Layer_Frame.full`): through a copy of the window's backdrop, so that no
 // draw reads the target it writes.
 @(private = "file")
-layer_blend_onto_target :: proc(ls: ^Layer_Stack, c: ^Recorder, src: Image_Id, x, y, opacity: f32, mode: Blend_Mode, clip: Maybe(Rect)) {
+layer_blend_onto_target :: proc(ls: ^Layer_Stack, c: ^Canvas, src: Image_Id, x, y, opacity: f32, mode: Blend_Mode, clip: Maybe(Rect)) {
 	w, h := ls.window.w, ls.window.h
 	target, is_image := ls.targets[len(ls.targets) - 1].target.(Image_Id)
 	if !is_image {
@@ -919,7 +921,8 @@ layer_blend_onto_target :: proc(ls: ^Layer_Stack, c: ^Recorder, src: Image_Id, x
 // and clipped only to `clip` (drawing coordinates), at `opacity` times the
 // global alpha. It writes no motion: a layer's goes by its velocity twin
 // (layer_pop).
-layer_blit :: proc(ls: ^Layer_Stack, c: ^Recorder, layer: Image_Id, x, y: f32, w, h: u32, opacity: f32, clip: Maybe(Rect) = nil, keep_motion := false) {
+@(private)
+layer_blit :: proc(ls: ^Layer_Stack, c: ^Canvas, layer: Image_Id, x, y: f32, w, h: u32, opacity: f32, clip: Maybe(Rect) = nil, keep_motion := false) {
 	alpha := opacity * state(c).alpha
 	save(c)
 	if !keep_motion {
@@ -941,7 +944,8 @@ layer_blit :: proc(ls: ^Layer_Stack, c: ^Recorder, layer: Image_Id, x, y: f32, w
 // Blurs `src` (released) into a new layer of the window's size. Above the
 // backends' exact range the blur runs on a downscaled copy, which loses
 // nothing for a blur that wide.
-layer_blur :: proc(ls: ^Layer_Stack, c: ^Recorder, src: Image_Id, sigma: f32) -> Image_Id {
+@(private)
+layer_blur :: proc(ls: ^Layer_Stack, c: ^Canvas, src: Image_Id, sigma: f32) -> Image_Id {
 	dst := layer_acquire(ls, c, ls.window.w, ls.window.h)
 	layer_blur_into(ls, c, dst, src, {sigma, sigma}, LAYER_MAX_EXACT_SIGMA)
 	layer_release(ls, src)
@@ -973,7 +977,7 @@ layer_blur_cells :: proc(ls: ^Layer_Stack, f: f32) -> (gw, gh, c0, r0, sw, sh: u
 // downscaled by sigma / max_exact, on the grid a whole-canvas copy would
 // use, so the result does not depend on where the window is.
 @(private)
-layer_blur_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, sigma: [2]f32, max_exact: f32, edge := Blur_Edge.Transparent) {
+layer_blur_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id, sigma: [2]f32, max_exact: f32, edge := Blur_Edge.Transparent) {
 	s := max(sigma.x, sigma.y)
 	if s <= max_exact {
 		rec_filter_image(c, dst, Blur_XY{sigma.x, sigma.y, edge}, src)
@@ -1021,7 +1025,8 @@ layer_blur_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, sigm
 // light above `threshold`, as o3d's over a 3D frame, so the same numbers give the
 // same glow: per pixel at half its size, the Gaussian on a small image, added in
 // one pass at its size. `encoded`: `src` and `dst` are sRGB-encoded.
-layer_bloom_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, threshold, intensity: f32, sigma: [2]f32, encoded: bool) {
+@(private)
+layer_bloom_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id, threshold, intensity: f32, sigma: [2]f32, encoded: bool) {
 	win := ls.window
 	half_w, half_h := (win.w + 1) / 2, (win.h + 1) / 2
 	bright := layer_acquire(ls, c, half_w, half_h, format = .RGBA16F)
@@ -1059,7 +1064,7 @@ layer_bloom_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, thr
 // layer pushed; otherwise nothing is drawn. The fill takes the current
 // scissor, global alpha and blend.
 @(private)
-rec_layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Recorder, p: ^Path, sigma: f32) {
+rec_layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Canvas, p: ^Path, sigma: f32) {
 	top := ls.targets[len(ls.targets) - 1]
 	backdrop, is_image := top.target.(Image_Id)
 	if !is_image || len(ls.frames) > 0 || sigma <= 0 {
@@ -1126,7 +1131,8 @@ layer_bucket :: proc "contextless" (n, limit: u32) -> u32 {
 
 // A transparent `w x h` layer image of `format` (nil: the stack's) from
 // the pool, one not released after release number `released_by`.
-layer_acquire :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32, released_by := max(u32), format: Maybe(Pixel_Format) = nil) -> Image_Id {
+@(private)
+layer_acquire :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, released_by := max(u32), format: Maybe(Pixel_Format) = nil) -> Image_Id {
 	format := format.? or_else ls.format
 	// Reused within the frame only where that is how images share memory
 	// (Backend.transient_by_lifetime).
@@ -1146,7 +1152,7 @@ layer_acquire :: proc(ls: ^Layer_Stack, c: ^Recorder, w, h: u32, released_by := 
 // An image holding `src` (RGBA8) for the rest of the frame: one of the
 // upload pool not used yet this frame (exact size), else a new one.
 @(private)
-layer_upload :: proc(ls: ^Layer_Stack, c: ^Recorder, src: Image_Source, flags: Image_Flags) -> Image_Id {
+layer_upload :: proc(ls: ^Layer_Stack, c: ^Canvas, src: Image_Source, flags: Image_Flags) -> Image_Id {
 	id := Image_Id{}
 	for &t in ls.uploads {
 		if !t.in_use && t.w == src.width && t.h == src.height {
@@ -1170,7 +1176,8 @@ layer_upload :: proc(ls: ^Layer_Stack, c: ^Recorder, src: Image_Source, flags: I
 
 // The lattice image of a `Turbulence` filter with `seed`, made once and
 // kept while used.
-layer_turbulence_lattice :: proc(ls: ^Layer_Stack, c: ^Recorder, seed: i32) -> Image_Id {
+@(private)
+layer_turbulence_lattice :: proc(ls: ^Layer_Stack, c: ^Canvas, seed: i32) -> Image_Id {
 	for &l in ls.lattices {
 		if l.seed == seed {
 			l.last_used = ls.frame
@@ -1196,7 +1203,7 @@ layer_release :: proc(ls: ^Layer_Stack, id: Image_Id) {
 
 // Marks a pool's images free and frees those unused for LAYER_KEEP_FRAMES.
 @(private = "file")
-layer_pool_reset :: proc(c: ^Recorder, pool: ^[dynamic]Pooled_Layer, frame: u32) {
+layer_pool_reset :: proc(c: ^Canvas, pool: ^[dynamic]Pooled_Layer, frame: u32) {
 	for i := 0; i < len(pool); {
 		if frame - pool[i].last_used > LAYER_KEEP_FRAMES {
 			delete_image(c, pool[i].id)
@@ -1210,7 +1217,7 @@ layer_pool_reset :: proc(c: ^Recorder, pool: ^[dynamic]Pooled_Layer, frame: u32)
 
 // Replaces `dst` (dw x dh) with `src` painted as an image at (x, y, w, h).
 @(private = "file")
-layer_draw_image :: proc(ls: ^Layer_Stack, c: ^Recorder, dst: Image_Id, dw, dh: u32, src: Image_Id, x, y, w, h: f32) {
+layer_draw_image :: proc(ls: ^Layer_Stack, c: ^Canvas, dst: Image_Id, dw, dh: u32, src: Image_Id, x, y, w, h: f32) {
 	layer_target_begin(ls, c, dst)
 	save(c)
 	set_global_alpha(c, 1)
@@ -1226,7 +1233,7 @@ layer_draw_image :: proc(ls: ^Layer_Stack, c: ^Recorder, dst: Image_Id, dw, dh: 
 // Directs drawing into `layer`, its top-left pixel at `origin` (cleared
 // unless `keep`), with a velocity twin if `velocity`.
 @(private)
-layer_target_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, layer: Image_Id, keep := false, origin := [2]i32{}, velocity := false) {
+layer_target_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, layer: Image_Id, keep := false, origin := [2]i32{}, velocity := false) {
 	append(&ls.targets, Layer_Target{target = layer, origin = origin, velocity = velocity, clip = state(c).clip})
 	clip_set(c, 0)
 	render_target_set(c, layer, origin, velocity)
@@ -1240,7 +1247,7 @@ layer_target_begin :: proc(ls: ^Layer_Stack, c: ^Recorder, layer: Image_Id, keep
 }
 
 @(private)
-layer_target_end :: proc(ls: ^Layer_Stack, c: ^Recorder) {
+layer_target_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	ended := pop(&ls.targets)
 	clip_set(c, ended.clip)
 	t := ls.targets[len(ls.targets) - 1]

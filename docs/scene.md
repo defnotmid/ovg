@@ -884,11 +884,11 @@ compiled form; what goes is everything that makes it draw by draw.
    Scene.
 3. Layers, masks, tiles and passes planned over Scene ranges: the
    `rec_layer_*` calls and `Layer_Stack`'s drawing API.
-4. On its own, after 3's identical renders: the software backend's screen
-   is readable, so a frame there takes no root layer for a blend at the
-   top (onimite's lottie_launch: +50% wall time on software for one
-   Difference layer), checked over a translucent screen and with the
-   velocity twin.
+4. Dropped: the software backend reading its screen, so a frame there
+   takes no root layer for a blend at the top. lottie_launch's +50% in
+   software, which suggested it, was inverted track mattes taking passes
+   of their own (fixed in v0.1.19); the Difference layer itself measured
+   no slower.
 5. `Canvas`'s `using rec: Recorder` and the public procs taking a
    `^Recorder`: the compile's state is the canvas's own, and those take a
    `^Canvas`.
@@ -1017,10 +1017,6 @@ when it goes.
 **Intermediate forms (go when the Scene compiles into the frame, step 6;
 `Frame` stays, as what a Scene compiles to):**
 
-- `Canvas`'s `using rec: Recorder` and the public procs that take a
-  `^Recorder` through it (state, images, programs, `screenshot`): with the
-  drawing calls gone the Recorder is the package's own and those take a
-  `^Canvas`.
 - The software backend's pattern matching for its direct cases
   (`sw_match_blit_image`, `sw_fill_solid`'s checks), read from the Scene's
   paints and transforms instead.
@@ -1042,7 +1038,11 @@ when it goes.
   Scene itself; its per-page shape building. Its decoding of images at
   about the drawn size stays, so a huge scan is never held whole.
 
-**Gone:** the Recorder's canvas-paint drawing calls (step 6.3:
+**Gone:** the Recorder as a public type and every public proc taking one
+(step 6.5: state, images, programs, `screenshot` and the rest take a
+`^Canvas`; the `rec_*` calls and the layer stack's helpers are the
+package's own; the canvas keeps its fields, `width`, `images`, `backend`,
+`limits` and the like, through `using`), the Recorder's canvas-paint drawing calls (step 6.3:
 `rec_fill_path`, `rec_fill_shape(s)`, `rec_hairline_shape(s)`,
 `rec_stroke_path`, `fill_built`, `push_shape_at`, `push_words_at`,
 `push_words_instance`, `rec_paint_row`, `params_from_paint`,

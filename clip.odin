@@ -80,7 +80,8 @@ pixels_of :: proc "contextless" (b: Bounds) -> [4]i32 {
 // coverage, until `restore` drops the clip with the state that holds it.
 // A layer pushed under a clip starts unclipped; its composite is what the
 // clip cuts, so a group is clipped once, as a whole.
-rec_clip_path :: proc(c: ^Recorder, p: ^Path, rule := Fill_Rule.Non_Zero) {
+@(private)
+rec_clip_path :: proc(c: ^Canvas, p: ^Path, rule := Fill_Rule.Non_Zero) {
 	st := state(c)
 	b := &c.scratch.builder
 	shape_builder_reset(b)
@@ -135,7 +136,7 @@ rec_clip_path :: proc(c: ^Recorder, p: ^Path, rule := Fill_Rule.Non_Zero) {
 // two make one rectangle, and needs no image. `exact`: the scissor ramps
 // over one pixel, its coverage the rectangle's.
 @(private)
-clip_scissor :: proc(c: ^Recorder) -> (sc: Scissor, clip: u32, exact: bool) {
+clip_scissor :: proc(c: ^Canvas) -> (sc: Scissor, clip: u32, exact: bool) {
 	st := state(c)
 	sc, clip = st.scissor, st.clip
 	if clip == 0 || !c.clips[clip - 1].rect {
@@ -207,7 +208,7 @@ clip_axis_rect :: proc(p: ^Path, t: Transform2D) -> (r: [4]f32, ok: bool) {
 // Sets the current state's clip to `k` (a frame clip, or 0): the layers'
 // targets start unclipped and put their clip back.
 @(private)
-clip_set :: proc "contextless" (c: ^Recorder, k: u32) {
+clip_set :: proc "contextless" (c: ^Canvas, k: u32) {
 	if state(c).clip != k {
 		state(c).clip = k
 		paint_rows_stale(c)
@@ -217,7 +218,7 @@ clip_set :: proc "contextless" (c: ^Recorder, k: u32) {
 // Notes that `inst` is drawn under its state row's clip: its pixels widen
 // what the clip's cell (and each parent's) renders.
 @(private)
-clip_use :: proc(c: ^Recorder, inst: Shape_Instance) {
+clip_use :: proc(c: ^Canvas, inst: Shape_Instance) {
 	k := c.draw_states[inst.state].clip
 	if k == 0 {
 		return
@@ -238,7 +239,7 @@ clip_use :: proc(c: ^Recorder, inst: Shape_Instance) {
 // Clip `k`'s used area grown by what a draw under it covers (`b`, its
 // device bounds), within the clip's cell.
 @(private)
-clip_grow :: proc "contextless" (c: ^Recorder, k: u32, b: Bounds) {
+clip_grow :: proc "contextless" (c: ^Canvas, k: u32, b: Bounds) {
 	r := &c.clips[k - 1]
 	r.used = pixels_union(r.used, pixels_intersect(r.cell, pixels_of(b)))
 }
@@ -251,7 +252,7 @@ clip_grow :: proc "contextless" (c: ^Recorder, k: u32, b: Bounds) {
 // drawn under it and its children; one with nothing under it gets no
 // image and cuts its draws away.
 @(private)
-clip_seal :: proc(c: ^Recorder) {
+clip_seal :: proc(c: ^Canvas) {
 	n := len(c.clips)
 	if n == 0 {
 		return
@@ -516,7 +517,7 @@ clip_bucket :: proc "contextless" (n: u32) -> u32 {
 // hold, kept as the next frame's table, and their words as a temp copy the
 // next frame's words start with (the records' word ranges index it).
 @(private)
-clip_carry :: proc(c: ^Recorder) -> []u32 {
+clip_carry :: proc(c: ^Canvas) -> []u32 {
 	if len(c.clips) == 0 {
 		return nil
 	}

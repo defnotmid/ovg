@@ -282,7 +282,7 @@ Frame_Glyph :: struct {
 // the call), else built now, without grid search, with the glyph's
 // contours when `outline` (hairlines). False when it has no outline.
 @(private)
-frame_glyph :: proc(c: ^Recorder, f: ^Font, g: Glyph_Index, outline: bool) -> (Frame_Glyph, bool) {
+frame_glyph :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index, outline: bool) -> (Frame_Glyph, bool) {
 	for fg in c.frame_glyphs {
 		if fg.glyph == g {
 			return fg, fg.words.count > 0

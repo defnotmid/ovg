@@ -138,7 +138,7 @@ Scene_Paint_Row :: struct {
 // drawing coordinates (the Scene's transform onto the base), from the
 // Scene paint itself, then named by every draw of it.
 @(private)
-scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_Id) -> Scene_Paint_Row {
+scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_Id) -> Scene_Paint_Row {
 	e := &r.paint_rows[id - 1]
 	if e.mode != r.mode {
 		p, image, opaque := scene_paint_params(r, c, s, id)
@@ -155,7 +155,7 @@ scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_I
 // its colours (straight, before premultiplying); a row for draws under
 // `draw` (a glyph run's tint) maps through it back to drawing coordinates.
 @(private = "file")
-scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_Id, alpha: f32 = 1, draw := TRANSFORM_IDENTITY) -> (p: Params, image: Image_Id, opaque: bool) {
+scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_Id, alpha: f32 = 1, draw := TRANSFORM_IDENTITY) -> (p: Params, image: Image_Id, opaque: bool) {
 	// The paint's space into drawing coordinates: onto the base, then
 	// through `draw` and back.
 	local :: proc "contextless" (r: ^Scene_Renderer, m: Transform2D, draw: Transform2D) -> Transform2D {
@@ -170,7 +170,7 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Pain
 	space :: proc "contextless" (r: ^Scene_Renderer, s: ^Scene, t: Transform_Id, draw: Transform2D) -> Transform2D {
 		return global(local(r, transform_multiply(s.transforms[t - 1], r.base), draw), draw)
 	}
-	image_row :: proc(r: ^Scene_Renderer, c: ^Recorder, img: Scene_Image_Id, tint: Color, t: Transform2D) -> (Params, Image_Id) {
+	image_row :: proc(r: ^Scene_Renderer, c: ^Canvas, img: Scene_Image_Id, tint: Color, t: Transform2D) -> (Params, Image_Id) {
 		size := r.sizes[img - 1]
 		id := r.images[img - 1]
 		return params_image(&c.images, id, {}, {f32(size.x), f32(size.y)}, 0, tint, t), id
@@ -297,7 +297,7 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 }
 
 @(private)
-scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Recorder) {
+scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Canvas) {
 	scene_renderer_release(r, c)
 	path_destroy(&r.path)
 	path_destroy(&r.glyph)
@@ -324,7 +324,7 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 // Frees what recording a scene made for one render (images for borrowed
 // views): call it after the canvas has flushed.
 @(private)
-scene_renderer_release :: proc(r: ^Scene_Renderer, c: ^Recorder) {
+scene_renderer_release :: proc(r: ^Scene_Renderer, c: ^Canvas) {
 	for id in r.made {
 		delete_image(c, id)
 	}
@@ -335,7 +335,7 @@ scene_renderer_release :: proc(r: ^Scene_Renderer, c: ^Recorder) {
 // over the canvas's size). On a problem nothing is recorded and the first
 // one is returned.
 @(private)
-scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene) -> Scene_Problem {
+scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene) -> Scene_Problem {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	if p := scene_check(s); p.error != .None {
 		return p
@@ -487,7 +487,7 @@ scene_isolated :: proc(r: ^Scene_Renderer, k: u32, v: Layer_Push) -> bool {
 // whether one is in a group drawn in passes (r.mask_readers,
 // r.mask_in_passes), and how each image is read (r.reads).
 @(private = "file")
-scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene) -> Scene_Problem {
+scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene) -> Scene_Problem {
 	look :: proc(s: ^Scene, l: Scene_Look) -> bool {
 		// A mask or blend mode draws through a layer, which composites
 		// source-over: a Porter-Duff operation would apply inside it.
@@ -709,7 +709,7 @@ scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene) -> S
 
 // Scene image `id`'s size in pixels.
 @(private = "file")
-scene_image_size :: proc(c: ^Recorder, s: ^Scene, id: Scene_Image_Id) -> [2]u32 {
+scene_image_size :: proc(c: ^Canvas, s: ^Scene, id: Scene_Image_Id) -> [2]u32 {
 	switch v in s.images[id - 1] {
 	case Image_Id:
 		info, _ := image_info(c, v)
@@ -772,7 +772,7 @@ scene_image_flags :: proc "contextless" (read: Scene_Image_Read) -> Image_Flags 
 
 // A borrowed view as an image of this render, in the format it says.
 @(private = "file")
-scene_upload :: proc(r: ^Scene_Renderer, c: ^Recorder, v: Pixel_View, read: Scene_Image_Read) -> Image_Id {
+scene_upload :: proc(r: ^Scene_Renderer, c: ^Canvas, v: Pixel_View, read: Scene_Image_Read) -> Image_Id {
 	src := Image_Source{width = v.width, height = v.height, data = v.data, row_stride = v.stride}
 	flags: Image_Flags
 	switch v.format {
@@ -920,7 +920,7 @@ scene_canvas_paint :: proc(r: ^Scene_Renderer, s: ^Scene, id: Paint_Id, draw: Tr
 
 // Draws range `rg` of `s.draws` in order.
 @(private = "file")
-scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, rg: Range) {
+scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, rg: Range) {
 	culled := 0
 	for k := rg.start; k < rg.start + rg.count; k += 1 {
 		d := s.draws[k]
@@ -952,7 +952,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				k = scene_record_run(r, c, s, k, rg.start + rg.count)
 				continue
 			}
-			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
+			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, d: Scene_Draw) {
 				if inst, row, ok := scene_fill_instance(r, c, s, d.(Scene_Fill)); ok {
 					scene_push(r, c, inst, row)
 				}
@@ -962,7 +962,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				k = scene_record_run(r, c, s, k, rg.start + rg.count)
 				continue
 			}
-			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
+			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, d: Scene_Draw) {
 				if inst, row, ok := scene_stroke_instance(r, c, s, d.(Scene_Stroke)); ok {
 					scene_push(r, c, inst, row)
 				}
@@ -970,7 +970,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 		case Scene_Glyphs:
 			scene_record_glyphs(r, c, ls, s, v)
 		case Scene_Markers:
-			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
+			scene_record_look(r, c, ls, s, v.look, proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, d: Scene_Draw) {
 				m := d.(Scene_Markers)
 				t := scene_xf(r, s, m.transform)
 				fill, stroke: Maybe(Paint_Row)
@@ -1130,7 +1130,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 // Instance `inst` of a Scene draw painted with `row`, under the current
 // clip and scissor and the look's opacity and operation.
 @(private = "file")
-scene_push :: proc(r: ^Scene_Renderer, c: ^Recorder, inst: Shape_Instance, row: Paint_Row) {
+scene_push :: proc(r: ^Scene_Renderer, c: ^Canvas, inst: Shape_Instance, row: Paint_Row) {
 	inst := inst
 	inst.paint = row.row
 	state := draw_state_row_at(c, r.alpha)
@@ -1142,7 +1142,7 @@ scene_push :: proc(r: ^Scene_Renderer, c: ^Recorder, inst: Shape_Instance, row: 
 // it is; a path's words are built from the Scene's verbs and points at
 // fill_path's tolerance.
 @(private = "file")
-scene_fill_instance :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, f: Scene_Fill) -> (inst: Shape_Instance, row: Paint_Row, ok: bool) {
+scene_fill_instance :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, f: Scene_Fill) -> (inst: Shape_Instance, row: Paint_Row, ok: bool) {
 	t := scene_xf(r, s, f.transform)
 	row = scene_paint_row(r, c, s, f.paint).row
 	// The draw's edge; its paint is the row's.
@@ -1165,7 +1165,7 @@ scene_fill_instance :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, f: Scen
 // frame built once a record in the path's units (the width in device
 // pixels whatever the transform does), or the stroke's outline filled.
 @(private = "file")
-scene_stroke_instance :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, st: Scene_Stroke) -> (inst: Shape_Instance, row: Paint_Row, ok: bool) {
+scene_stroke_instance :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, st: Scene_Stroke) -> (inst: Shape_Instance, row: Paint_Row, ok: bool) {
 	t := scene_xf(r, s, st.transform)
 	style := s.strokes[st.style - 1]
 	row = scene_paint_row(r, c, s, st.paint).row
@@ -1204,7 +1204,7 @@ scene_stroke_instance :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, st: S
 // instance like `inst` (a fill's rule and edge, or a hairline's width),
 // none where it lies outside the target.
 @(private = "file")
-scene_shape_instance :: proc(c: ^Recorder, sh: ^Shape, inst: Shape_Instance, t: Transform2D) -> (Shape_Instance, bool) {
+scene_shape_instance :: proc(c: ^Canvas, sh: ^Shape, inst: Shape_Instance, t: Transform2D) -> (Shape_Instance, bool) {
 	inst := inst
 	inst.transform = transform_multiply(shape_local(sh), t)
 	if outside_target(c, device_bounds(sh.bounds, inst.transform, instance_reach(inst))) {
@@ -1228,7 +1228,7 @@ scene_look_plain :: proc "contextless" (r: ^Scene_Renderer, l: Scene_Look) -> bo
 // image, as the draws pushed one by one would have merged. Returns the
 // run's last draw.
 @(private = "file")
-scene_record_run :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, k, end: u32) -> u32 {
+scene_record_run :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, k, end: u32) -> u32 {
 	look :: proc "contextless" (d: Scene_Draw) -> (Scene_Look, bool) {
 		#partial switch v in d {
 		case Scene_Fill:
@@ -1279,7 +1279,7 @@ scene_record_run :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, k, end: u3
 // Frame image `id`, made now if no bracket drew it yet (a program or an
 // image filter writes it first): transparent, as a bracket's first is.
 @(private = "file")
-scene_frame_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
+scene_frame_image :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
 	k := int(id) - 1
 	if _, made := s.images[k].(Frame_Image); made && !image_id_valid(r.images[k]) {
 		scene_target_begin(r, c, ls, s, id)
@@ -1292,7 +1292,7 @@ scene_frame_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 // as it is, a frame image made the first time (pooled, transient: its
 // memory shared by lifetime) and kept after, under a fresh state.
 @(private = "file")
-scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
+scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
 	k := int(id) - 1
 	#partial switch v in s.images[k] {
 	case Image_Id:
@@ -1318,7 +1318,7 @@ scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 // its fill's pieces, or with `outline` a hairline's contours (a grid,
 // without search).
 @(private = "file")
-scene_path_words :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Path_Id, outline: bool) -> (Frame_Glyph, bool) {
+scene_path_words :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Path_Id, outline: bool) -> (Frame_Glyph, bool) {
 	if len(r.glyph_words) != len(s.paths) {
 		r.glyph_words = make([]Scene_Glyph_Words, len(s.paths), context.temp_allocator)
 	}
@@ -1353,7 +1353,7 @@ scene_path_words :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Path_I
 // call does, and takes that surface's motion again after a restore put an
 // older one back.
 @(private = "file")
-scene_motion :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, m: Motion_Id) {
+scene_motion :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, m: Motion_Id) {
 	if u32(m) + 1 != r.surface {
 		rec_set_motion(c, s.motions[m - 1] if m != 0 else TRANSFORM_IDENTITY)
 		r.surface, r.motion = u32(m) + 1, state(c).motion
@@ -1387,7 +1387,7 @@ scene_mask_params :: proc "contextless" (s: ^Scene, m: Mask_Id, params: ^Layer_P
 // Mask `m` into the open layer's mask: `img` (scene_mask_ready) copied
 // 1:1, or, with none, the mask drawn here.
 @(private = "file")
-scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id, img: Image_Id) {
+scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id, img: Image_Id) {
 	rec_layer_mask_begin(ls, c)
 	if image_id_valid(img) {
 		scene_copy(ls, c, img)
@@ -1405,7 +1405,7 @@ scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 
 // `img` (the canvas's size) drawn over the current target 1:1, unclipped.
 @(private = "file")
-scene_copy :: proc(ls: ^Layer_Stack, c: ^Recorder, img: Image_Id) {
+scene_copy :: proc(ls: ^Layer_Stack, c: ^Canvas, img: Image_Id) {
 	save(c)
 	reset_transform(c)
 	reset_scissor(c)
@@ -1452,7 +1452,7 @@ scene_matching_pop :: proc(s: ^Scene, push: u32) -> u32 {
 // with the group's opacity, blend mode and mask. Every image is RGBA16F,
 // so the subtraction keeps faint levels.
 @(private = "file")
-scene_group :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range) {
+scene_group :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range) {
 	w, h := ls.width, ls.height
 	b := layer_backdrop(ls, c, .RGBA16F)
 	g := rec_layer_image_begin(ls, c, w, h, .RGBA16F)
@@ -1477,7 +1477,7 @@ scene_group :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scen
 // Destination_Out, then one arithmetic composite. A pooled RGBA16F image
 // the stack's size, for `layer_release`.
 @(private = "file")
-scene_remove :: proc(ls: ^Layer_Stack, c: ^Recorder, g, a, b: Image_Id) -> Image_Id {
+scene_remove :: proc(ls: ^Layer_Stack, c: ^Canvas, g, a, b: Image_Id) -> Image_Id {
 	w, h := ls.width, ls.height
 	t := layer_acquire(ls, c, w, h, format = .RGBA16F)
 	layer_target_begin(ls, c, t, keep = true)
@@ -1498,7 +1498,7 @@ scene_remove :: proc(ls: ^Layer_Stack, c: ^Recorder, g, a, b: Image_Id) -> Image
 // A group's own colour `own` onto its backdrop, with the group's opacity,
 // blend mode and mask.
 @(private = "file")
-scene_group_composite :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, own: Image_Id) {
+scene_group_composite :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, own: Image_Id) {
 	params := Layer_Params{opacity = v.opacity, blend = scene_mode(r, v.blend.mode)}
 	scene_mask_params(s, v.mask, &params)
 	img, made := scene_mask_ready(r, c, ls, s, v.mask)
@@ -1516,7 +1516,7 @@ scene_group_composite :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack
 // `into` (a pooled image) with `shape`'s alpha f knocked out of it, then
 // `add` added: into (1 - f) + add.
 @(private = "file")
-scene_knock :: proc(ls: ^Layer_Stack, c: ^Recorder, into, shape, add: Image_Id) {
+scene_knock :: proc(ls: ^Layer_Stack, c: ^Canvas, into, shape, add: Image_Id) {
 	w, h := ls.width, ls.height
 	layer_target_begin(ls, c, into, keep = true)
 	save(c)
@@ -1541,7 +1541,7 @@ scene_knock :: proc(ls: ^Layer_Stack, c: ^Recorder, into, shape, add: Image_Id) 
 // colour is then R - (1 - a_g) C0, as in scene_group. Images are RGBA16F
 // and handed back per element.
 @(private = "file")
-scene_knockout :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range, drawn_isolated: bool) {
+scene_knockout :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range, drawn_isolated: bool) {
 	w, h := ls.width, ls.height
 	isolated := drawn_isolated || r.alpha_pass
 	b, a: Image_Id
@@ -1617,12 +1617,12 @@ scene_knockout :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^S
 // more), leaving every other pixel as it was, whatever size the backend
 // made the layer's window.
 @(private = "file")
-scene_bounded_begin :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack) {
+scene_bounded_begin :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack) {
 	append(&r.bounded, rec_layer_image_begin(ls, c, ls.width, ls.height, .RGBA16F if ls.format == .RGBA16F else .RGBA8))
 }
 
 @(private = "file")
-scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, op: Composite_Operation) {
+scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, op: Composite_Operation) {
 	img := pop(&r.bounded)
 	rec_layer_image_end(ls, c)
 	save(c)
@@ -1645,7 +1645,7 @@ scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, op
 // come before, so those are ready first. Each tile is planned first, from
 // where its pattern is painted (scene_tile_plans).
 @(private = "file")
-scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene) {
+scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene) {
 	resize(&r.mask_images, len(s.masks))
 	resize(&r.tiles, len(s.patterns))
 	slice.zero(r.mask_images[:])
@@ -1855,7 +1855,7 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 // each its cell's draws mapped from cell space onto the tile and cut to
 // its clip rectangle.
 @(private = "file")
-scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
+scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
 	t := &r.tiles[id - 1]
 	cell := s.patterns[id - 1]
 	clip := Vec2{(cell.clip.maxx - cell.clip.minx) * t.k.x, (cell.clip.maxy - cell.clip.miny) * t.k.y}
@@ -1893,7 +1893,7 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene
 // when the reader is in a cell and the mask needs a pass of its own, or
 // none, when scene_record_mask draws it in place.
 @(private = "file")
-scene_mask_ready :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) -> (img: Image_Id, made: bool) {
+scene_mask_ready :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) -> (img: Image_Id, made: bool) {
 	if m == 0 {
 		return
 	}
@@ -1909,7 +1909,7 @@ scene_mask_ready :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: 
 // A mask's draws `rg` as its own: in their own paints with blend modes on,
 // whatever pass or uncoloured cell its reader is drawn in.
 @(private = "file")
-scene_mask_draws :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, rg: Range) {
+scene_mask_draws :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, rg: Range) {
 	white, alpha_pass, shape_pass := r.white, r.alpha_pass, r.shape_pass
 	r.white, r.alpha_pass, r.shape_pass = false, false, false
 	// Paints differ in white or the shape pass: their rows are made again.
@@ -1935,7 +1935,7 @@ scene_mask_draws :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: 
 // written as white of that alpha and put through the table (PDF's /TR), so
 // readers take it as alpha.
 @(private = "file")
-scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) -> Image_Id {
+scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) -> Image_Id {
 	mk := s.masks[m - 1]
 	w, h := ls.width, ls.height
 	img := rec_layer_image_begin(ls, c, w, h)
@@ -1991,7 +1991,7 @@ scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: 
 // mask, wraps it in a layer of its own (a mask is read by that draw
 // alone); its opacity and Porter-Duff operation are the canvas's.
 @(private = "file")
-scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, l: Scene_Look, draw: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw), d: Scene_Draw) {
+scene_record_look :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, l: Scene_Look, draw: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, d: Scene_Draw), d: Scene_Draw) {
 	l := l
 	if r.shape_pass {
 		// The shape alone: an element at opacity 0 still has one.
@@ -2028,7 +2028,7 @@ scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 // paints its bounds through an alpha mask of the glyphs' strokes, so it
 // paints once wherever they overlap.
 @(private = "file")
-scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, g: Scene_Glyphs) {
+scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, g: Scene_Glyphs) {
 	g := g
 	if r.shape_pass {
 		g.opacity, g.mask, g.blend = 1, 0, {}
@@ -2055,7 +2055,7 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 		// As canvas text: each glyph an instance of the run's paint row, a
 		// translucent run one group (Cmd_Draw_Shapes.group) that paints
 		// once where glyphs overlap; a mask or blend mode through a layer.
-		scene_record_look(r, c, ls, s, g.look, proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, d: Scene_Draw) {
+		scene_record_look(r, c, ls, s, g.look, proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, d: Scene_Draw) {
 			g := d.(Scene_Glyphs)
 			run := s.runs[g.run - 1]
 			rt := scene_xf(r, s, run.transform)

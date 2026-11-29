@@ -167,7 +167,7 @@ builder_init :: proc(b: ^Builder, allocator := context.allocator) {
 }
 
 @(private)
-builder_destroy :: proc(b: ^Builder, c: ^Recorder) {
+builder_destroy :: proc(b: ^Builder, c: ^Canvas) {
 	scene_renderer_destroy(&b.render, c)
 	layer_stack_destroy(&b.layers, c)
 	scene_destroy(&b.scene)

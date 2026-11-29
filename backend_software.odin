@@ -330,7 +330,7 @@ software_backend_pixels :: proc(b: ^Software_Backend) -> Image_Source {
 // the image is next updated, reallocated, removed or drawn into. False on
 // another backend, for no such image, or for a transient one (its pixels
 // are lent for one render).
-software_backend_image :: proc(c: ^Recorder, id: Image_Id) -> (Image_Source, bool) {
+software_backend_image :: proc(c: ^Canvas, id: Image_Id) -> (Image_Source, bool) {
 	if c.backend.render != sw_render {
 		return {}, false
 	}

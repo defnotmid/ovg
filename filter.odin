@@ -235,7 +235,7 @@ merge_refs_of :: proc "contextless" (f: ^Filter, p: Filter_Primitive) -> []Filte
 // Applies `f` to `source` (released) and returns the filtered layer.
 // `xform` is the canvas transform the lengths are measured in.
 @(private)
-apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_Id, xform: Transform2D) -> Image_Id {
+apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id, xform: Transform2D) -> Image_Id {
 	n_prims := len(f.primitives)
 	if n_prims == 0 {
 		return source
@@ -292,14 +292,14 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_I
 		layer_release(ls, source)
 	}
 	alpha := Image_Id{}
-	get_alpha :: proc(ls: ^Layer_Stack, c: ^Recorder, graphic: Image_Id, alpha: ^Image_Id, format: Pixel_Format) -> Image_Id {
+	get_alpha :: proc(ls: ^Layer_Stack, c: ^Canvas, graphic: Image_Id, alpha: ^Image_Id, format: Pixel_Format) -> Image_Id {
 		if !image_id_valid(alpha^) {
 			alpha^ = layer_acquire(ls, c, ls.window.w, ls.window.h, format = format)
 			rec_filter_image(c, alpha^, Color_Matrix{ALPHA_ONLY}, graphic)
 		}
 		return alpha^
 	}
-	resolve :: proc(ls: ^Layer_Stack, c: ^Recorder, ref: Filter_Ref, i: int, results: []Image_Id, graphic: Image_Id, alpha: ^Image_Id, format: Pixel_Format) -> Image_Id {
+	resolve :: proc(ls: ^Layer_Stack, c: ^Canvas, ref: Filter_Ref, i: int, results: []Image_Id, graphic: Image_Id, alpha: ^Image_Id, format: Pixel_Format) -> Image_Id {
 		switch ref.kind {
 		case .Previous:
 			return results[i - 1] if i > 0 else graphic
@@ -465,7 +465,7 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, source: Image_I
 }
 
 @(private = "file")
-filter_clear :: proc(ls: ^Layer_Stack, c: ^Recorder, img: Image_Id) {
+filter_clear :: proc(ls: ^Layer_Stack, c: ^Canvas, img: Image_Id) {
 	layer_target_begin(ls, c, img)
 	layer_target_end(ls, c)
 }
@@ -473,7 +473,7 @@ filter_clear :: proc(ls: ^Layer_Stack, c: ^Recorder, img: Image_Id) {
 // feTurbulence into `out` (the window) as resvg computes it over the
 // region: a `Turbulence` filter of the seed's lattice.
 @(private = "file")
-filter_turbulence :: proc(ls: ^Layer_Stack, c: ^Recorder, p: ^Filter_Primitive, out: Image_Id, xform: Transform2D, s: Vec2, region: Bounds) {
+filter_turbulence :: proc(ls: ^Layer_Stack, c: ^Canvas, p: ^Filter_Primitive, out: Image_Id, xform: Transform2D, s: Vec2, region: Bounds) {
 	win := ls.window
 	if s.x < 1e-6 || s.y < 1e-6 || win.w == 0 || win.h == 0 {
 		filter_clear(ls, c, out)
@@ -496,7 +496,7 @@ filter_turbulence :: proc(ls: ^Layer_Stack, c: ^Recorder, p: ^Filter_Primitive, 
 // feImage into `out`: the image fitted into the subregion, converted to
 // the working color space.
 @(private = "file")
-filter_draw_image :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, p: ^Filter_Primitive, out: Image_Id, xform: Transform2D) {
+filter_draw_image :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, p: ^Filter_Primitive, out: Image_Id, xform: Transform2D) {
 	box, has_box := filter_region_rect(f.region)
 	if p.has_subregion {
 		box, has_box = p.subregion, true
@@ -678,12 +678,12 @@ filter_reach :: proc "contextless" (f: ^Filter, xform: Transform2D) -> (reach: V
 ALPHA_ONLY :: [20]f32{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0}
 
 @(private = "file")
-filter_offset_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, d: Vec2) {
+filter_offset_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id, d: Vec2) {
 	draw_scaled_into(ls, c, dst, src, ls.window.w, ls.window.h, d)
 }
 
 @(private = "file")
-filter_flood_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst: Image_Id, col: Color) {
+filter_flood_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst: Image_Id, col: Color) {
 	layer_target_begin(ls, c, dst)
 	save(c)
 	reset_transform(c)
@@ -697,7 +697,7 @@ filter_flood_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst: Image_Id, col: Co
 
 // Replaces `dst` (w x h) with `src` scaled to fit it and moved by `d`.
 @(private = "file")
-draw_scaled_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, w, h: u32, d: Vec2) {
+draw_scaled_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id, w, h: u32, d: Vec2) {
 	layer_target_begin(ls, c, dst)
 	save(c)
 	reset_transform(c)
@@ -715,7 +715,7 @@ draw_scaled_into :: proc(ls: ^Layer_Stack, c: ^Recorder, dst, src: Image_Id, w, 
 // region: clears the window outside the region's device bounds (whole
 // pixels; a rotated region cuts to its bounding box, as resvg).
 @(private)
-filter_region_clip :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, xform: Transform2D, img: Image_Id) {
+filter_region_clip :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, xform: Transform2D, img: Image_Id) {
 	if r, ok := filter_region_rect(f.region); ok {
 		filter_rect_clip(ls, c, r, xform, img)
 	}
@@ -724,7 +724,7 @@ filter_region_clip :: proc(ls: ^Layer_Stack, c: ^Recorder, f: ^Filter, xform: Tr
 // Cuts `img` to rectangle `r` (user units under `xform`), like
 // `filter_region_clip`.
 @(private)
-filter_rect_clip :: proc(ls: ^Layer_Stack, c: ^Recorder, r: Rect, xform: Transform2D, img: Image_Id) {
+filter_rect_clip :: proc(ls: ^Layer_Stack, c: ^Canvas, r: Rect, xform: Transform2D, img: Image_Id) {
 	rb := filter_rect_device(r, xform)
 	win := ls.window
 	wx0, wy0 := f32(win.x), f32(win.y)
@@ -739,7 +739,7 @@ filter_rect_clip :: proc(ls: ^Layer_Stack, c: ^Recorder, r: Rect, xform: Transfo
 	layer_target_begin(ls, c, img, keep = true, origin = {i32(win.x), i32(win.y)})
 	save(c)
 	reset_scissor(c)
-	strip :: proc(c: ^Recorder, x0, y0, x1, y1: f32) {
+	strip :: proc(c: ^Canvas, x0, y0, x1, y1: f32) {
 		if x1 > x0 && y1 > y0 {
 			rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), TRANSPARENT)
 		}
