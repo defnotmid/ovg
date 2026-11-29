@@ -1012,6 +1012,44 @@ test_external_reads_layer_image :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
 }
 
+// A stand-in drawn with again after a mid-frame draw_scene (whose record
+// resolved it) keeps standing for its image: the external after both
+// still reads it, and the canvas draws it where it was asked to.
+@(test)
+test_layer_image_after_draw_scene :: proc(t: ^testing.T) {
+	s: Sw
+	sw_open(&s, 16, 16)
+	defer sw_close(&s)
+	c := &s.canvas
+	Probe :: struct {
+		id:    Image_Id,
+		pixel: [4]u8,
+	}
+	probe: Probe
+	probe.id = layer_image_begin(c, 8, 8)
+	clear_rect(c, 0, 0, 8, 8, rgb(32, 64, 128))
+	layer_image_end(c)
+	scene: Scene
+	scene_init(&scene)
+	defer scene_destroy(&scene)
+	testing.expect_value(t, draw_scene(c, &scene), Scene_Problem{})
+	p: Path
+	defer path_destroy(&p)
+	path_rect(&p, 0, 0, 8, 8)
+	ip := paint_image(probe.id, 0, 0, 8, 8, 0)
+	ip.anti_alias = false
+	fill_path(c, &p, ip)
+	run_external(c, proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
+		pr := (^Probe)(user)
+		if e := image_store_get(images, pr.id); e != nil && len(e.image.pixels) >= 4 {
+			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
+		}
+	}, &probe)
+	flush(c)
+	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
+	testing.expect_value(t, px(&s, 4, 4), [4]u8{32, 64, 128, 255})
+}
+
 // A recorded frame played back resolves the same stand-in: the player's
 // store learns what the id stands for from the frame's image ops, and the
 // next frame's ops remove it (onimite renders every video this way).

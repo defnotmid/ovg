@@ -1187,7 +1187,10 @@ canvas_prepare :: proc(c: ^Canvas) {
 	b := &c.build
 	b_assemble(c)
 	b.problem = canvas_record(c, &b.scene)
-	b_resolve_virtuals(c)
+	// A rejected scene made no images (scene_record returns before).
+	if b.problem.error == .None {
+		b_resolve_virtuals(c)
+	}
 	b_reset(c)
 }
 
@@ -1200,6 +1203,12 @@ canvas_prepare :: proc(c: ^Canvas) {
 b_resolve_virtuals :: proc(c: ^Canvas) {
 	b := &c.build
 	for key, row in b.image_rows {
+		// Only this record's frame images: a stand-in an earlier record
+		// resolved (draw_scene mid-frame) is a store image's row now, the
+		// stand-in itself.
+		if _, frame := b.scene.images[row - 1].(Frame_Image); !frame {
+			continue
+		}
 		if made := b.render.images[row - 1]; image_id_valid(made) {
 			image_store_stand_in(&c.images, transmute(Image_Id)key, made)
 		}
