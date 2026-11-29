@@ -24,16 +24,16 @@ import cv "deps:ocurves"
 // A pattern cell is rendered once into a tile, before anything else: every
 // copy of its draws that reaches the tile, in cell space mapped onto whole
 // pixels, each cut to its clip rectangle. Copies that overlap (a step
-// shorter than the clip rectangle) are folded from one drawing of the cell,
-// each over those before it (scene_tile). A tile spans one lattice step,
-// or only the part of the lattice its painters reach where that is less
-// (a step longer than the canvas), at the finest scale it's painted at (a
-// pattern inside a cell at that cell tile's); a step under a pixel there
-// spans one, copies a pixel apart (scene_tile_plans). A pattern paint
-// draws the tile repeating, through the cell's transform onto where it is
-// painted. That is exact when the lattice lands on whole device pixels,
-// and resampled otherwise. Masks read inside a cell are drawn there, in
-// cell space.
+// shorter than the clip rectangle) of a cell painting in Normal are folded
+// from one drawing of the cell, each over those before it (scene_tile). A
+// tile spans one lattice step, or only the part of the lattice its
+// painters reach where that is less (a step longer than the canvas), at
+// the finest scale it's painted at (a pattern inside a cell at that cell
+// tile's); a step under a pixel there spans one, copies a pixel apart
+// (scene_tile_plans). A pattern paint draws the tile repeating, through
+// the cell's transform onto where it is painted. That is exact when the
+// lattice lands on whole device pixels, and resampled otherwise. Masks
+// read inside a cell are drawn there, in cell space.
 //
 // A mask read once is drawn where its reader is, into that layer's mask. One
 // read more than once, inside a group drawn in passes, or needing a pass of
@@ -426,22 +426,7 @@ scene_backdrop_groups :: proc(s: ^Scene) -> []u32 {
 	walk :: proc(s: ^Scene, rg: Range, opens: ^[dynamic]Open, out: ^[dynamic]u32) {
 		clear(opens)
 		for k in rg.start ..< rg.start + rg.count {
-			blend: Scene_Blend
-			reads := false
-			#partial switch v in s.draws[k] {
-			case Scene_Fill:
-				blend = v.blend
-			case Scene_Stroke:
-				blend = v.blend
-			case Scene_Glyphs:
-				blend = v.blend
-			case Scene_Markers:
-				blend = v.blend
-			case Layer_Push:
-				blend = v.blend
-			case Scene_Clear, Scene_Backdrop_Blur:
-				reads = true
-			case Layer_Pop:
+			if _, is_pop := s.draws[k].(Layer_Pop); is_pop {
 				o := pop(opens)
 				if !o.blends || o.isolated {
 					continue
@@ -451,9 +436,9 @@ scene_backdrop_groups :: proc(s: ^Scene) -> []u32 {
 				if len(opens) > 0 {
 					opens[len(opens) - 1].blends = true
 				}
+				continue
 			}
-			reads ||= blend.mode != .Normal || blend.op != .Source_Over
-			if reads && len(opens) > 0 {
+			if scene_reads_backdrop(s.draws[k]) && len(opens) > 0 {
 				opens[len(opens) - 1].blends = true
 			}
 			if v, push := s.draws[k].(Layer_Push); push {
@@ -470,6 +455,57 @@ scene_backdrop_groups :: proc(s: ^Scene) -> []u32 {
 	}
 	slice.sort(out[:])
 	return slice.unique(out[:])
+}
+
+// Whether draw `d` reads what is under it: it blends other than Normal,
+// composites other than source-over, or clears or blurs its backdrop.
+@(private = "file")
+scene_reads_backdrop :: proc "contextless" (d: Scene_Draw) -> bool {
+	blend: Scene_Blend
+	#partial switch v in d {
+	case Scene_Fill:
+		blend = v.blend
+	case Scene_Stroke:
+		blend = v.blend
+	case Scene_Glyphs:
+		blend = v.blend
+	case Scene_Markers:
+		blend = v.blend
+	case Layer_Push:
+		blend = v.blend
+	case Scene_Clear, Scene_Backdrop_Blur:
+		return true
+	}
+	return blend.mode != .Normal || blend.op != .Source_Over
+}
+
+// Whether pattern cell draws `rg` read the backdrop they are drawn over,
+// the copies under them: a draw or layer outside every isolated group in
+// them does (scene_reads_backdrop). Otherwise a copy comes out the same
+// composited over its backdrop as drawn onto it, so the cell can be drawn
+// once and replicated (PDF 11.6.7: only when it paints in Normal).
+@(private = "file")
+scene_cell_reads_backdrop :: proc "contextless" (s: ^Scene, rg: Range) -> bool {
+	open, isolated_at := 0, 0
+	for k in rg.start ..< rg.start + rg.count {
+		d := s.draws[k]
+		if isolated_at == 0 && scene_reads_backdrop(d) {
+			return true
+		}
+		#partial switch v in d {
+		case Layer_Push:
+			open += 1
+			if isolated_at == 0 && v.isolated {
+				isolated_at = open
+			}
+		case Layer_Pop:
+			if open == isolated_at {
+				isolated_at = 0
+			}
+			open -= 1
+		}
+	}
+	return false
 }
 
 // Whether the group pushed at draw `k` is drawn isolated: it is, or
@@ -1871,15 +1907,15 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 // Pattern `id`'s tile, as planned (scene_tile_plans): every copy of its
 // cell whose clip rectangle reaches the tile, in lattice order (row by row,
 // along each row), each its cell's draws mapped from cell space onto the
-// tile and cut to its clip rectangle. One copy is drawn into the tile.
-// Copies overlap when a step is shorter than the clip rectangle (PDF
-// 8.7.3.1); then the cell is drawn once, into an image of its clip
-// rectangle, and the tile folded from it: a row's copies of the image into
-// a band the tile's width, then the band's copies down the tile, each over
-// those before it, so a draw per copy along each axis, not a recording per
-// copy. That is drawing each copy over the tile when the cell's draws are
-// Normal; under other blend modes a copy's draws blend within it, not with
-// the copies under it.
+// tile and cut to its clip rectangle. Copies overlap when a step is
+// shorter than the clip rectangle (PDF 8.7.3.1). When they do and nothing
+// in the cell reads its backdrop (scene_cell_reads_backdrop), the cell is
+// drawn once, into an image of its clip rectangle, and the tile folded
+// from it: a row's copies of the image into a band the tile's width, then
+// the band's copies down the tile, each over those before it, so a draw
+// per copy along each axis, not a recording per copy; that is drawing each
+// copy over the tile. Otherwise each copy is drawn into the tile, blending
+// into the copies under it (PDF 11.6.7).
 @(private = "file")
 scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
 	t := &r.tiles[id - 1]
@@ -1898,10 +1934,13 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, 
 	set_composite_operation(c, .Source_Over)
 	base, white := r.base, r.white
 	r.white = cell.uncoloured
-	if first.x > last.x || first.y > last.y || first == last {
+	overlap := first.x <= last.x && first.y <= last.y && first != last
+	if !overlap || scene_cell_reads_backdrop(s, cell.draws) {
 		t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y)
-		if first == last {
-			scene_tile_cell(r, c, ls, s, t^, cell, first * step - t.origin, clip)
+		for j := first.y; j <= last.y; j += 1 {
+			for i := first.x; i <= last.x; i += 1 {
+				scene_tile_cell(r, c, ls, s, t^, cell, Vec2{i, j} * step - t.origin, clip)
+			}
 		}
 		rec_layer_pattern_end(ls, c)
 	} else {

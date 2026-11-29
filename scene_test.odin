@@ -709,6 +709,40 @@ test_scene_truth_pattern_overlap_rows :: proc(t: ^testing.T) {
 	testing.expectf(t, worst * 255 <= 1, "copies overlapping both ways are %.1f levels off", worst * 255)
 }
 
+// Overlapping copies of a cell that blends: a half-grey square filling the
+// cell's 0..4 clip under Multiply, stepping 2, so four copies cover each
+// pixel. A cell not painting in Normal is drawn for each copy, over the
+// copies under it (PDF 11.6.7), not drawn once and replicated: half grey
+// four times over is a sixteenth, where one copy over the others would
+// leave half.
+@(test)
+test_scene_truth_pattern_overlap_blend :: proc(t: ^testing.T) {
+	W, H :: 8, 8
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	look := scene_look(scene_add_paint(&s, Scene_Solid{{0.5, 0.5, 0.5, 1}}))
+	look.blend = {op = .Source_Over, mode = .Multiply}
+	draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {4, 0}, {4, 4}, {0, 4}}), transform = id, look = look}})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = id, step = {2, 2}, clip = {0, 0, 4, 4}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 1, 1, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	worst: f32
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			d := target_px(&tg, x, y) - {0.0625, 0.0625, 0.0625, 1}
+			worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+		}
+	}
+	testing.expectf(t, worst * 255 <= 1, "overlapping Multiply copies are %.1f levels off", worst * 255)
+}
+
 // Steps far under a pixel (pdf.js's tiling-pattern-tiny-steps files): a
 // cell 10 across stepping 0.001, all filled, and one 100 across that fills
 // only its square at 90..100. Copies that dense cover every point, so the
