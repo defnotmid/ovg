@@ -288,9 +288,9 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 			r.extent = {max(r.extent.x, f32(size.x)), max(r.extent.y, f32(size.y))}
 		}
 	}
-	// A blend mode reads the target as an image: then the frame is drawn
-	// in a root layer.
-	root := false
+	// A blend mode reads the target as an image, as does a group drawn over
+	// a copy of its backdrop: then the frame is drawn in a root layer.
+	root := len(r.backdrop_groups) > 0
 	for d in s.draws {
 		#partial switch v in d {
 		case Scene_Fill:
@@ -339,8 +339,8 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 
 // The draw index of each non-isolated group whose draws read its
 // backdrop, ascending: one with a draw or layer inside that blends other
-// than Normal, composites other than source-over or clears, or with such a
-// group inside. Every other non-isolated group
+// than Normal, composites other than source-over, clears or blurs its
+// backdrop, or with such a group inside. Every other non-isolated group
 // (knockout or not) composites as the isolated one does: with Normal
 // elements, a group drawn over its backdrop B comes out I + (1 - a_g) B,
 // I the isolated group's colour and a_g its alpha, so taking B back out
@@ -371,7 +371,7 @@ scene_backdrop_groups :: proc(s: ^Scene) -> []u32 {
 				blend = v.blend
 			case Layer_Push:
 				blend = v.blend
-			case Scene_Clear:
+			case Scene_Clear, Scene_Backdrop_Blur:
 				reads = true
 			case Layer_Pop:
 				o := pop(opens)
