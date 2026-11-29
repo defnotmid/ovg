@@ -44,6 +44,8 @@ Builder :: struct {
 	// Keyed by the id as a number: it is a value, and the map keeps none
 	// of what a caller's paint or filter points at.
 	image_rows: map[u64]Scene_Image_Id,
+	// The stand-in ids of the frame images made this frame (b_frame_image),
+	// kept until the frame has rendered (b_release_virtuals).
 	virtuals:   [dynamic]Image_Id,
 	nearness:   f32,
 	motion_row: Motion_Id,
@@ -1155,10 +1157,6 @@ b_reset :: proc(c: ^Canvas) {
 	clear(&b.ended)
 	clear(&b.hoists)
 	clear(&b.image_rows)
-	for id in b.virtuals {
-		image_store_remove(&c.images, id)
-	}
-	clear(&b.virtuals)
 	b.motion_row = 0
 	for &f in b.fonts[:b.nfonts] {
 		for g in f.set {
@@ -1189,7 +1187,34 @@ canvas_prepare :: proc(c: ^Canvas) {
 	b := &c.build
 	b_assemble(c)
 	b.problem = canvas_record(c, &b.scene)
+	b_resolve_virtuals(c)
 	b_reset(c)
+}
+
+// Each frame image this record made, its stand-in id pointed at the image
+// recording drew it into, so that what the frame runs by that id (an
+// external call at its row, say, reading the image layer_image_begin
+// returned) finds it drawn. The stand-ins stay until the frame has
+// rendered; removing one never frees the image it points at.
+@(private = "file")
+b_resolve_virtuals :: proc(c: ^Canvas) {
+	b := &c.build
+	for key, row in b.image_rows {
+		stand_in := slot_map_get(&c.images.entries, (transmute(Image_Id)key).key)
+		if stand_in != nil && stand_in.virtual {
+			stand_in.stands_for = b.render.images[row - 1]
+		}
+	}
+}
+
+// The frame's stand-in ids, once it has rendered.
+@(private = "file")
+b_release_virtuals :: proc(c: ^Canvas) {
+	b := &c.build
+	for id in b.virtuals {
+		image_store_remove(&c.images, id)
+	}
+	clear(&b.virtuals)
 }
 
 // Records Scene `s` into the frame, from the default state, the canvas's
@@ -1232,6 +1257,7 @@ flush :: proc(c: ^Canvas, output: Render_Output = 0) {
 	canvas_prepare(c)
 	rec_flush(c, output)
 	scene_renderer_release(&c.build.render, c)
+	b_release_virtuals(c)
 	c.build.recorded_nearness = 1
 }
 
@@ -1239,6 +1265,7 @@ canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
 	canvas_prepare(c)
 	rec_canvas_take(c, out)
 	scene_renderer_release(&c.build.render, c)
+	b_release_virtuals(c)
 	c.build.recorded_nearness = 1
 }
 

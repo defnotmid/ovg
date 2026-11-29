@@ -606,6 +606,9 @@ Image_Entry :: struct {
 	image:    Backend_Image,
 	// No storage: a stand-in id (see `image_store_alloc_virtual`).
 	virtual:  bool,
+	// A stand-in's image once one is made for it: image_store_get gives
+	// that image's entry.
+	stands_for: Image_Id,
 	// Storage owned elsewhere (`Shared_Images`): never freed through
 	// this store.
 	borrowed: bool,
@@ -739,8 +742,16 @@ image_store_realloc :: proc(s: ^Image_Store, id: Image_Id, info: Image_Info) -> 
 	return nil
 }
 
+// Image `id`'s entry; a stand-in's (image_store_alloc_virtual) is the
+// entry of the image it stands for once one is set, itself until then.
 image_store_get :: proc(s: ^Image_Store, id: Image_Id) -> ^Image_Entry {
-	return slot_map_get(&s.entries, id.key)
+	e := slot_map_get(&s.entries, id.key)
+	if e != nil && e.virtual && e.stands_for != {} {
+		if made := slot_map_get(&s.entries, e.stands_for.key); made != nil {
+			return made
+		}
+	}
+	return e
 }
 
 image_store_info :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Info, bool) {

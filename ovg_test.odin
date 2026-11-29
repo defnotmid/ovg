@@ -934,9 +934,10 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 8, 12), [4]u8{0, 0, 0, 255})
 }
 
-// A backdrop blur drawn into a render target (a UI's frame image, as
-// oui and onimite draw their frosted panels) leaves the target where it
-// was: the draws after it land in the image, not on the screen.
+// A backdrop blur and a blend layer drawn into a render target (a UI's
+// frame image: oui's and onimite's frosted panels, an SVG's
+// mix-blend-mode) read that image: the draws after them land in it, and
+// nothing goes to the screen, which may have no texture (SDL_GPU output).
 @(test)
 test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 	s: Sw
@@ -952,9 +953,11 @@ test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 4, 4, 12, 12)
 	layer_backdrop_blur(c, &p, 2)
+	layer_push(c, {opacity = 1, blend = .Multiply})
 	path_reset(&p)
 	path_rect(&p, 20, 20, 8, 8)
 	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
+	layer_pop(c)
 	set_render_target(c, nil)
 	// Recorded, nothing after the clear draws to the screen: the blur reads
 	// the image it is drawn into, so the frame needs no root layer there.
@@ -977,6 +980,36 @@ test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 	testing.expect_value(t, [4]u8{pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]}, [4]u8{255, 0, 0, 255})
 	// The screen keeps its black: nothing drawn after the blur reached it.
 	testing.expect_value(t, px(&s, 24, 24), [4]u8{0, 0, 0, 255})
+}
+
+// An external call reads, by the id layer_image_begin returned, the image
+// drawn into it earlier in the frame (onimite's 3D panels): the stand-in
+// id resolves to the image recording made.
+@(test)
+test_external_reads_layer_image :: proc(t: ^testing.T) {
+	s: Sw
+	sw_open(&s, 16, 16)
+	defer sw_close(&s)
+	c := &s.canvas
+	Probe :: struct {
+		id:    Image_Id,
+		pixel: [4]u8,
+		found: bool,
+	}
+	probe: Probe
+	probe.id = layer_image_begin(c, 8, 8)
+	clear_rect(c, 0, 0, 8, 8, rgb(32, 64, 128))
+	layer_image_end(c)
+	run_external(c, proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
+		pr := (^Probe)(user)
+		if e := image_store_get(images, pr.id); e != nil && len(e.image.pixels) >= 4 {
+			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
+			pr.found = true
+		}
+	}, &probe)
+	flush(c)
+	testing.expect(t, probe.found, "the external finds the layer image's pixels")
+	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
 }
 
 @(test)
