@@ -673,6 +673,113 @@ test_scene_truth_pattern_overlap :: proc(t: ^testing.T) {
 	testing.expectf(t, worst * 255 <= 1, "overlapping copies are %.1f levels off", worst * 255)
 }
 
+// Copies overlapping along both axes: a cell clipped to 0..4 each way,
+// stepping 2, with a green square at 0..1 across and 2..3 down and a
+// half-transparent blue one at 2..3 across and 0..1 down. On each even
+// pixel the green comes from the copy a row up, the blue from the next
+// row's copy a step left; rows go in order, so the blue is over the green.
+// Black elsewhere.
+@(test)
+test_scene_truth_pattern_overlap_rows :: proc(t: ^testing.T) {
+	W, H :: 12, 12
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	draws := scene_add_draws(&s, {
+		Scene_Fill{path = scene_polygon(&s, {{0, 2}, {1, 2}, {1, 3}, {0, 3}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))},
+		Scene_Fill{path = scene_polygon(&s, {{2, 0}, {3, 0}, {3, 1}, {2, 1}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 0.5, 0.5}}))},
+	})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = id, step = {2, 2}, clip = {0, 0, 4, 4}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	worst: f32
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			want := [4]f32{0, 0.5, 0.5, 1} if x % 2 == 0 && y % 2 == 0 else {0, 0, 0, 1}
+			d := target_px(&tg, x, y) - want
+			worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+		}
+	}
+	testing.expectf(t, worst * 255 <= 1, "copies overlapping both ways are %.1f levels off", worst * 255)
+}
+
+// Steps far under a pixel (pdf.js's tiling-pattern-tiny-steps files): a
+// cell 10 across stepping 0.001, all filled, and one 100 across that fills
+// only its square at 90..100. Copies that dense cover every point, so the
+// fill is solid. The copies go a pixel apart into a 1-pixel tile, folded
+// from one drawing of the cell at the device's scale, not 10,000 or
+// 100,000 recordings across a cell drawn 1000 times its size.
+@(test)
+test_scene_truth_pattern_dense_steps :: proc(t: ^testing.T) {
+	W, H :: 24, 12
+	for size in ([2]f32{10, 100}) {
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		defer target_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		lo := size - 10
+		draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{lo, lo}, {size, lo}, {size, size}, {lo, size}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))}})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = id, step = {0.001, 0.001}, clip = {0, 0, size, size}})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+		testing.expect_value(t, tg.canvas.build.render.tiles[0].size, [2]u32{1, 1})
+		flush(&tg.canvas)
+		worst: f32
+		for y in 0 ..< H {
+			for x in 0 ..< W {
+				d := target_px(&tg, x, y) - {0, 0, 1, 1}
+				worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+			}
+		}
+		testing.expectf(t, worst * 255 <= 1, "a cell %v across stepping 0.001 is %.1f levels off", size, worst * 255)
+	}
+}
+
+// Cells under a pixel stepping under a pixel: clipped to 0.5 square and
+// stepping 0.5, one filling the clip is solid and one filling a 0.25
+// square in it covers a quarter. The cell is drawn larger until its step
+// spans a pixel; copies a pixel apart at the device's scale would leave the
+// first only a quarter covered.
+@(test)
+test_scene_truth_pattern_subpixel_cells :: proc(t: ^testing.T) {
+	W, H :: 8, 8
+	for size in ([2]f32{0.5, 0.25}) {
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		defer target_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {size, 0}, {size, size}, {0, size}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))}})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = id, step = {0.5, 0.5}, clip = {0, 0, 0.5, 0.5}})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+		cover := (size / 0.5) * (size / 0.5)
+		worst: f32
+		for y in 0 ..< H {
+			for x in 0 ..< W {
+				d := target_px(&tg, x, y) - {0, 0, cover, 1}
+				worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+			}
+		}
+		testing.expectf(t, worst * 255 <= 1, "a %v square stepping 0.5 is %.1f levels off", size, worst * 255)
+	}
+}
+
 // A step far past the canvas: the tile holds only the part of the lattice
 // the canvas reaches, not a 1000-pixel step. The cell's square at 2..10
 // lands on 12..20 across from its second copy.

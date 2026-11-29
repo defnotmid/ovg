@@ -22,16 +22,18 @@ import cv "deps:ocurves"
 // composites with the operation where it isn't transparent (bounded).
 //
 // A pattern cell is rendered once into a tile, before anything else: every
-// copy of its draws that reaches the tile (copies overlap when a step is
-// shorter than the clip rectangle), in cell space mapped onto whole
-// pixels, each cut to its clip rectangle. A tile spans one lattice step,
+// copy of its draws that reaches the tile, in cell space mapped onto whole
+// pixels, each cut to its clip rectangle. Copies that overlap (a step
+// shorter than the clip rectangle) are folded from one drawing of the cell,
+// each over those before it (scene_tile). A tile spans one lattice step,
 // or only the part of the lattice its painters reach where that is less
 // (a step longer than the canvas), at the finest scale it's painted at (a
-// pattern inside a cell at that cell tile's). A pattern paint draws the
-// tile repeating, through the cell's transform onto where it is painted.
-// That is exact when the lattice lands on whole device pixels, and
-// resampled otherwise. Masks read inside a cell are drawn there, in cell
-// space.
+// pattern inside a cell at that cell tile's); a step under a pixel there
+// spans one, copies a pixel apart (scene_tile_plans). A pattern paint
+// draws the tile repeating, through the cell's transform onto where it is
+// painted. That is exact when the lattice lands on whole device pixels,
+// and resampled otherwise. Masks read inside a cell are drawn there, in
+// cell space.
 //
 // A mask read once is drawn where its reader is, into that layer's mask. One
 // read more than once, inside a group drawn in passes, or needing a pass of
@@ -260,8 +262,9 @@ Scene_Layer_Mask :: struct {
 }
 
 // A pattern cell's tile (scene_tile_plans): its image and size in pixels,
-// the lattice step in those pixels (the size, unless the tile holds only
-// the part of the lattice its painters reach), where pixel 0 is in the
+// the copies' spacing in those pixels (a step, or a pixel where a step is
+// less; the size, unless the tile holds only the part of the lattice its
+// painters reach), where pixel 0 is in the
 // lattice's pixels (the clip rectangle's corner at their origin), and
 // pixels per cell unit; cell space onto the tile, and the tile onto the
 // space its painters draw in (the cell transform's).
@@ -1741,11 +1744,17 @@ scene_range_refs :: proc(s: ^Scene, rg: Range, out: ^[dynamic]u32) {
 // Each painted pattern's tile, planned from where it is painted: in device
 // space (main's draws, and those of masks read there) or in a pattern
 // cell's (its draws, and those of masks read in it). Its pixels per cell
-// unit are its cell transform's scale onto the finest of those; it holds
-// one lattice step, or, along an axis where what its painters can reach
-// (the device's extent, a cell's tile) spans less than a step, just that
-// part of the lattice. Planned last first: whatever paints a pattern comes
-// after it in `draws`, so it is planned before it.
+// unit are its cell transform's scale onto the finest of those, raised so
+// a step spans a whole number of pixels. Along an axis where a step spans
+// less than a pixel there, copies go a pixel apart instead (no finer
+// lattice shows, and PDF's tiling types let a reader space cells by device
+// pixels, 8.7.3.1): the scale is raised only until the step or the clip
+// rectangle spans a pixel, so copies leave no gap the step wouldn't, and a
+// cell many steps wide isn't drawn that many pixels wide. A tile holds one
+// spacing of copies, or, along an axis where what its painters can reach
+// (the device's extent, a cell's tile) spans less, just that part of the
+// lattice. Planned last first: whatever paints a pattern comes after it in
+// `draws`, so it is planned before it.
 @(private = "file")
 scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 	nm := len(s.masks)
@@ -1802,8 +1811,18 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 		}
 		step := Vec2{abs(cell.step.x), abs(cell.step.y)}
 		px := Vec2{math.hypot(t[0], t[1]), math.hypot(t[2], t[3])} * u
-		period := [2]u32{u32(max(math.ceil(step.x * px.x - 1e-3), 1)), u32(max(math.ceil(step.y * px.y - 1e-3), 1))}
-		k := Vec2{f32(period.x) / step.x, f32(period.y) / step.y}
+		extent := Vec2{cell.clip.maxx - cell.clip.minx, cell.clip.maxy - cell.clip.miny}
+		period: [2]u32
+		k: Vec2
+		for a in 0 ..< 2 {
+			if step[a] * px[a] >= 1 {
+				period[a] = u32(math.ceil(step[a] * px[a] - 1e-3))
+				k[a] = f32(period[a]) / step[a]
+			} else {
+				period[a] = 1
+				k[a] = min(1 / step[a], max(px[a], 1 / extent[a]))
+			}
+		}
 		// Cell space onto the lattice's pixels, the clip rectangle's corner
 		// at the origin; the users' space onto those.
 		to_tile := transform_multiply(transform_translation(-cell.clip.minx, -cell.clip.miny), transform_scaling(k.x, k.y))
@@ -1850,10 +1869,17 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 }
 
 // Pattern `id`'s tile, as planned (scene_tile_plans): every copy of its
-// cell whose clip rectangle reaches the tile, in lattice order (copies
-// overlap when a step is shorter than the clip rectangle, PDF 8.7.3.1),
-// each its cell's draws mapped from cell space onto the tile and cut to
-// its clip rectangle.
+// cell whose clip rectangle reaches the tile, in lattice order (row by row,
+// along each row), each its cell's draws mapped from cell space onto the
+// tile and cut to its clip rectangle. One copy is drawn into the tile.
+// Copies overlap when a step is shorter than the clip rectangle (PDF
+// 8.7.3.1); then the cell is drawn once, into an image of its clip
+// rectangle, and the tile folded from it: a row's copies of the image into
+// a band the tile's width, then the band's copies down the tile, each over
+// those before it, so a draw per copy along each axis, not a recording per
+// copy. That is drawing each copy over the tile when the cell's draws are
+// Normal; under other blend modes a copy's draws blend within it, not with
+// the copies under it.
 @(private = "file")
 scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
 	t := &r.tiles[id - 1]
@@ -1861,30 +1887,58 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, 
 	clip := Vec2{(cell.clip.maxx - cell.clip.minx) * t.k.x, (cell.clip.maxy - cell.clip.miny) * t.k.y}
 	step := Vec2{f32(t.period.x), f32(t.period.y)}
 	n := Vec2{f32(t.size.x), f32(t.size.y)}
-	// Copy i along an axis covers i step ..< i step + clip there.
-	first := Vec2{math.floor((t.origin.x - clip.x) / step.x) + 1, math.floor((t.origin.y - clip.y) / step.y) + 1}
-	last := Vec2{math.ceil((t.origin.x + n.x) / step.x) - 1, math.ceil((t.origin.y + n.y) / step.y) - 1}
-	t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y)
+	// Copy i along an axis covers i step ..< i step + clip there; one that
+	// reaches the tile by under a thousandth of a pixel adds nothing.
+	EPS :: 1e-3
+	first := Vec2{math.floor((t.origin.x + EPS - clip.x) / step.x) + 1, math.floor((t.origin.y + EPS - clip.y) / step.y) + 1}
+	last := Vec2{math.ceil((t.origin.x + n.x - EPS) / step.x) - 1, math.ceil((t.origin.y + n.y - EPS) / step.y) - 1}
 	save(c)
 	reset_transform(c)
+	set_global_alpha(c, 1)
+	set_composite_operation(c, .Source_Over)
 	base, white := r.base, r.white
 	r.white = cell.uncoloured
-	r.cells += 1
-	for j := first.y; j <= last.y; j += 1 {
-		for i := first.x; i <= last.x; i += 1 {
-			at := Vec2{i * step.x, j * step.y}
-			reset_scissor(c)
-			scissor(c, at.x - t.origin.x, at.y - t.origin.y, clip.x, clip.y)
-			r.base = transform_multiply(t.to_image, transform_translation(at.x, at.y))
-			mode := scene_mode_begin(r)
-			scene_record_range(r, c, ls, s, cell.draws)
-			scene_mode_end(r, mode)
+	if first.x > last.x || first.y > last.y || first == last {
+		t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y)
+		if first == last {
+			scene_tile_cell(r, c, ls, s, t^, cell, first * step - t.origin, clip)
 		}
+		rec_layer_pattern_end(ls, c)
+	} else {
+		w, h := u32(math.ceil(clip.x)), u32(math.ceil(clip.y))
+		img := rec_layer_image_begin(ls, c, w, h, ls.format)
+		scene_tile_cell(r, c, ls, s, t^, cell, {}, clip)
+		rec_layer_image_end(ls, c)
+		band := rec_layer_image_begin(ls, c, t.size.x, h, ls.format)
+		for i := first.x; i <= last.x; i += 1 {
+			layer_blit(ls, c, img, i * step.x - t.origin.x, 0, w, h, 1)
+		}
+		rec_layer_image_end(ls, c)
+		layer_image_release(ls, img)
+		t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y)
+		for j := first.y; j <= last.y; j += 1 {
+			layer_blit(ls, c, band, 0, j * step.y - t.origin.y, t.size.x, h, 1)
+		}
+		rec_layer_pattern_end(ls, c)
+		layer_image_release(ls, band)
 	}
-	r.cells -= 1
 	r.base, r.white = base, white
 	restore(c)
-	rec_layer_pattern_end(ls, c)
+}
+
+// Pattern cell `cell`'s draws (tile `t`'s), from cell space onto the
+// current target with the clip rectangle's corner at `at` (in its pixels),
+// cut to the rectangle (`clip` pixels).
+@(private = "file")
+scene_tile_cell :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, t: Scene_Tile, cell: Pattern_Cell, at, clip: Vec2) {
+	reset_scissor(c)
+	scissor(c, at.x, at.y, clip.x, clip.y)
+	r.base = transform_multiply(t.to_image, transform_translation(at.x + t.origin.x, at.y + t.origin.y))
+	r.cells += 1
+	mode := scene_mode_begin(r)
+	scene_record_range(r, c, ls, s, cell.draws)
+	scene_mode_end(r, mode)
+	r.cells -= 1
 }
 
 // Mask `m` made ready for a reader about to push its layer: the image
