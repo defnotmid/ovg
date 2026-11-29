@@ -1997,20 +1997,35 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 			}
 			state := draw_state_row_at(c, alpha)
 			base := Command{composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = pr.row.image}
+			// The run's glyphs as one batch: the target once, each glyph
+			// culled against it, the clip's used area grown by those drawn
+			// (clip_use's bounds), one commit.
+			w, h := render_target_size(c)
+			x0, y0 := f32(c.current_render_origin.x), f32(c.current_render_origin.y)
+			x1, y1 := x0 + f32(w), y0 + f32(h)
+			clip := c.draw_states[state].clip
+			start := len(c.shapes)
 			for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
 				t := transform_multiply(s.transforms[gl.transform - 1], rt)
+				inst := Shape_Instance{paint = row, rule = .Non_Zero, state = state}
+				sb: Bounds
 				if sh := s.paths[gl.path - 1].shape; sh != nil {
-					at := transform_multiply(shape_local(sh), t)
-					if !outside_target(c, shape_device_bounds(sh, at)) {
-						push_shape_in(c, base, {shape = sh, transform = at, paint = row, rule = .Non_Zero}, state, group)
-					}
+					inst.shape, inst.transform, sb = sh, transform_multiply(shape_local(sh), t), sh.bounds
 				} else if fg, ok := scene_path_words(r, c, s, gl.path, false); ok {
-					at := transform_multiply(fg.local, t)
-					if !outside_target(c, device_bounds(fg.bounds, at, 1)) {
-						push_shape_in(c, base, {words = fg.words, transform = at, paint = row, rule = .Non_Zero}, state, group)
-					}
+					inst.words, inst.transform, sb = fg.words, transform_multiply(fg.local, t), fg.bounds
+				} else {
+					continue
 				}
+				b := device_bounds(sb, inst.transform, 1)
+				if b.maxx < x0 || b.minx > x1 || b.maxy < y0 || b.miny > y1 {
+					continue
+				}
+				if clip != 0 {
+					clip_grow(c, clip, device_bounds(sb, inst.transform, 1 + instance_reach(inst)))
+				}
+				append(&c.shapes, inst)
 			}
+			commit_instances(c, base, start, group)
 		}, g)
 		return
 	}

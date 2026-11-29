@@ -851,6 +851,30 @@ push_shape_in :: proc(c: ^Recorder, base: Command, inst: Shape_Instance, row: u3
 	append(&c.commands, cmd)
 }
 
+// Commits the instances appended since `start`, their state rows and
+// clips' used areas already set, as push_shape would one by one: their
+// motions, and one command, extending the last when it matches (a glyph
+// run's instances, pushed at once).
+@(private)
+commit_instances :: proc(c: ^Recorder, base: Command, start: int, group: u32 = 0) {
+	n := len(c.shapes) - start
+	if n <= 0 {
+		return
+	}
+	push_motions(c, n)
+	at := u32(start)
+	if k := len(c.commands); k > 0 {
+		last := &c.commands[k - 1]
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
+			d.instances.count += u32(n)
+			return
+		}
+	}
+	cmd := base
+	cmd.type = Cmd_Draw_Shapes{{at, u32(n)}, group}
+	append(&c.commands, cmd)
+}
+
 // `push_shape` for the last `n` instances appended at once.
 @(private)
 push_instances :: proc(c: ^Recorder, base: Command, n: int, group: u32 = 0) {

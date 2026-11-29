@@ -232,7 +232,14 @@ clip_use :: proc(c: ^Recorder, inst: Shape_Instance) {
 		return
 	}
 	// The instance's transform takes shape units to the drawing's.
-	b := device_bounds(instance_shape_bounds(inst, c.shape_words[:]), inst.transform, 1 + instance_reach(inst))
+	clip_grow(c, k, device_bounds(instance_shape_bounds(inst, c.shape_words[:]), inst.transform, 1 + instance_reach(inst)))
+}
+
+// Clip `k`'s used area grown by what a draw under it covers (`b`, its
+// device bounds), within the clip's cell.
+@(private)
+clip_grow :: proc "contextless" (c: ^Recorder, k: u32, b: Bounds) {
+	r := &c.clips[k - 1]
 	r.used = pixels_union(r.used, pixels_intersect(r.cell, pixels_of(b)))
 }
 
