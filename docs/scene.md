@@ -836,6 +836,74 @@ their layout. `Params` is the paint's fields alone: 92 bytes, from 160.
 - **Time.** Within noise on odpdf's corpus and Rainier and on the bench's
   canvas recording (the machine was loaded; onimite times the tag).
 
+### Step 6: the Scene compiled into the frame (A, decided in review)
+
+**Why now.** Recording a Scene still replays it draw by draw through the
+Recorder's drawing calls (`scene_record` driving `rec_fill_shape`,
+`push_shape_at`, `rec_layer_push` and the rest), each of which saves and
+restores canvas state, culls, makes a state row, appends an instance and
+checks whether it merges with the last command. A design app's GPU frames
+(1,268 draws) spend 0.23 ms a flush there, about 2,700 instructions a
+draw, and the builder already did part of that work (it culled the same
+draws). Against v0.1.16, drawing its document got 0.07 to 0.23 ms faster
+and the flush 0.24 to 0.34 ms slower: 0.05 to 0.26 ms a frame, 2 to 12% of
+a 2 to 4 ms frame, past the margin. odpdf and onimite stay within it.
+
+**Two ways.**
+- *A, one compile into the frame tables (recommended).* One pass over the
+  Scene writes `Frame` directly: paint rows packed from each `Scene_Paint`
+  (and mode), state rows per run of draws under one clip, scissor and
+  opacity (from the Scene's clip pushes, not canvas state), instances from
+  the Scene's draws and paths, and a command wherever image, blend,
+  scissor, group, clip or target changes. Layers, masks, pattern tiles and
+  the groups drawn in passes are planned over Scene ranges by the layer
+  stack's logic, which keeps its pooling and windows but loses its
+  drawing-call API. Both backends read `Frame` as they do now. The
+  planning exists once, and `Frame` is what a Scene compiles to: the flat
+  tables the backends read, made in one pass rather than appended draw by
+  draw.
+- *B, each backend compiles the Scene.* What "Backends" below describes
+  taken literally: the GPU and software backends each walk the Scene. The
+  planning (layers, masks, tiles, groups, clip images, pools) would exist
+  twice, kept equal by parity alone.
+
+A keeps one semantic path. It changes "What goes": `Frame` stays, as the
+compiled form; what goes is everything that makes it draw by draw.
+
+**What goes, in order (each its own commit, renders gated identical):**
+1. Paint rows from the Scene's paints: `scene_canvas_paint`,
+   `rec_paint_row`, `params_from_paint` for Scene paints, and `Params`
+   itself (`Frame.paints` holds packed rows; the canvas builder makes
+   Scene paints already).
+2. Instances and state rows from Scene draws: `rec_fill_shape(s)`,
+   `rec_hairline_shape(s)`, `fill_built`, `rec_stroke_path`,
+   `rec_draw_markers`, `push_*`, `Paint_Row`, and the per-draw save and
+   restore. One compile path for every Scene: a draw is culled by its
+   path's bounds against the target and scissor there (four floats), and
+   the builder still culls early, which keeps offscreen paths out of the
+   Scene.
+3. Layers, masks, tiles and passes planned over Scene ranges: the
+   `rec_layer_*` calls and `Layer_Stack`'s drawing API.
+4. On its own, after 3's identical renders: the software backend's screen
+   is readable, so a frame there takes no root layer for a blend at the
+   top (onimite's lottie_launch: +50% wall time on software for one
+   Difference layer), checked over a translucent screen and with the
+   velocity twin.
+5. `Canvas`'s `using rec: Recorder` and the public procs taking a
+   `^Recorder`: the compile's state is the canvas's own, and those take a
+   `^Canvas`.
+
+**Stays:** `Frame` and `Recorded_Frame` (recording canvases and `Player`
+are a separate ledger item, with onimite), clip images, the software
+backend's direct fills and copies (read from paint rows by lane, as since
+step 4b).
+
+**Gate.** Commits 1 to 3 and 5: renders byte-identical to the one before (parity
+on RADV and Metal, svg, Lottie, odpdf's 534 pages, onimite's frames);
+then measured on the design app's frames (document plus flush against
+v0.1.16, within the 2% margin), odpdf's corpus and Rainier, onimite and
+the bench, memory included.
+
 ## Backends
 
 **GPU (SDL_GPU).** Compiling a Scene builds:
@@ -946,7 +1014,8 @@ when it goes.
 
 **Shims (go before the next tag):** none open.
 
-**Intermediate forms (go when the backends read the Scene, "Backends"):**
+**Intermediate forms (go when the Scene compiles into the frame, step 6;
+`Frame` stays, as what a Scene compiles to):**
 
 - The Recorder's drawing calls (`rec_fill_shape`, `rec_stroke_path`,
   `rec_draw_markers`, `fill_built`, `push_*`), which `scene_record` drives
@@ -958,7 +1027,7 @@ when it goes.
 - `scene_canvas_paint` and `rec_paint_row` from a canvas `Paint`: a Scene
   paint turned into a canvas paint to make its row. Rows are made from the
   `Scene_Paint` itself.
-- `Frame` as the backends' input, and `Params` packing on the canvas side.
+- `Params` packing on the canvas side: `Frame.paints` holds packed rows.
 - The software backend's pattern matching for its direct cases
   (`sw_match_blit_image`, `sw_fill_solid`'s checks), read from the Scene's
   paints and transforms instead.
