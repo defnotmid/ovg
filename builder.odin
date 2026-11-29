@@ -270,13 +270,6 @@ b_path :: proc(c: ^Canvas, p: ^Path) -> Path_Id {
 	return Path_Id(len(s.paths))
 }
 
-@(private = "file")
-b_shape_path :: proc(c: ^Canvas, sh: ^Shape) -> Path_Id {
-	s := &c.build.scene
-	append(&s.paths, Scene_Path{shape = sh, bounds = sh.bounds})
-	return Path_Id(len(s.paths))
-}
-
 // The Scene image row of image `id` (a store image, or one the canvas made
 // this frame).
 @(private = "file")
@@ -700,7 +693,7 @@ fill_shape :: proc(c: ^Canvas, s: ^Shape, paint: Paint, local := TRANSFORM_IDENT
 	}
 	b_sync(c)
 	id := b_slot_paint(c, paint, slot)
-	b_draw(c, Scene_Fill{path = b_shape_path(c, s), transform = b_transform(c, transform_multiply(local, state(c).transform)), rule = paint.fill_rule, edge = b_edge(paint), look = b_look(c, id)})
+	b_draw(c, Scene_Fill{path = scene_add_shape(&c.build.scene, s), transform = b_transform(c, transform_multiply(local, state(c).transform)), rule = paint.fill_rule, edge = b_edge(paint), look = b_look(c, id)})
 }
 
 fill_shapes :: proc(c: ^Canvas, s: ^Shape, paint: Paint, locals: []Transform2D, slot: ^Paint_Slot = nil) {
@@ -722,7 +715,7 @@ hairline_shape :: proc(c: ^Canvas, s: ^Shape, paint: Paint, width: f32, local :=
 	b_sync(c)
 	id := b_slot_paint(c, paint, slot)
 	style := scene_add_stroke(&c.build.scene, {width = width, hairline = true})
-	b_draw(c, Scene_Stroke{path = b_shape_path(c, s), transform = b_transform(c, transform_multiply(local, state(c).transform)), style = style, look = b_look(c, id)})
+	b_draw(c, Scene_Stroke{path = scene_add_shape(&c.build.scene, s), transform = b_transform(c, transform_multiply(local, state(c).transform)), style = style, look = b_look(c, id)})
 }
 
 hairline_shapes :: proc(c: ^Canvas, s: ^Shape, paint: Paint, width: f32, locals: []Transform2D, slot: ^Paint_Slot = nil) {
@@ -858,7 +851,7 @@ b_glyph_path :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index) -> Path_Id {
 			id = b_path(c, p)
 		}
 	} else if sh := kept_glyph_shape(f, g); sh != nil {
-		id = b_shape_path(c, sh)
+		id = scene_add_shape(&c.build.scene, sh)
 	}
 	t.paths[g] = id
 	append(&t.set, u32(g))

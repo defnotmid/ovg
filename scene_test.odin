@@ -548,16 +548,6 @@ test_scene_record_rejects_unsupported :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Stroke{path = square, transform = id, style = scene_add_stroke(&s, {width = 1, miter_limit = 4}), look = scene_look(paint)})
 	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{.Unsupported, .Draws, 0})
 
-	// Overlapping pattern cells (a step under the clip's size) aren't cut
-	// silently.
-	scene_clear(&s)
-	id = scene_add_transform(&s, TRANSFORM_IDENTITY)
-	cell_at := u32(len(s.draws))
-	append(&s.draws, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {4, 0}, {4, 4}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{1, 1, 1, 1}}))})
-	append(&s.patterns, Pattern_Cell{draws = {cell_at, 1}, transform = id, step = {3, 4}, clip = {0, 0, 4, 4}})
-	s.main = {}
-	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{.Unsupported, .Patterns, 0})
-
 	// Inside a path clip (coverage each draw takes), what reads its
 	// backdrop is accepted: a blend mode, a Porter-Duff operation, a
 	// non-isolated group, or with an isolated layer between. A clear inside
@@ -644,6 +634,150 @@ test_scene_truth_patterns :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expectf(t, worst * 255 <= 1, "pattern (uncoloured %v) is %.1f levels off", uncoloured, worst * 255)
+		scene_destroy(&s)
+		target_close(&tg)
+	}
+}
+
+// Overlapping copies (PDF 8.7.3.1: a step shorter than the clip
+// rectangle): a cell clipped to 0..6 across, red over 0..3 and blue over
+// 3..6, stepping 4. Each copy paints over the one before it, so over a
+// period the next copy's red covers the last one's blue: red, red, red,
+// blue, from x = 0.
+@(test)
+test_scene_truth_pattern_overlap :: proc(t: ^testing.T) {
+	W, H :: 24, 12
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	draws := scene_add_draws(&s, {
+		Scene_Fill{path = scene_polygon(&s, {{0, 0}, {3, 0}, {3, 6}, {0, 6}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}}))},
+		Scene_Fill{path = scene_polygon(&s, {{3, 0}, {6, 0}, {6, 6}, {3, 6}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))},
+	})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = id, step = {4, 6}, clip = {0, 0, 6, 6}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	worst: f32
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			want := [4]f32{0, 0, 1, 1} if x % 4 == 3 else {1, 0, 0, 1}
+			d := target_px(&tg, x, y) - want
+			worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+		}
+	}
+	testing.expectf(t, worst * 255 <= 1, "overlapping copies are %.1f levels off", worst * 255)
+}
+
+// A step far past the canvas: the tile holds only the part of the lattice
+// the canvas reaches, not a 1000-pixel step. The cell's square at 2..10
+// lands on 12..20 across from its second copy.
+@(test)
+test_scene_truth_pattern_long_step :: proc(t: ^testing.T) {
+	W, H :: 24, 12
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{2, 2}, {10, 2}, {10, 10}, {2, 10}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))}})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_translation(-990, 0)), step = {1000, 1000}, clip = {0, 0, 1000, 1000}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+	tile := tg.canvas.build.render.tiles[0].size
+	testing.expectf(t, tile.x <= W && tile.y <= H, "a long step's tile is %v pixels", tile)
+	flush(&tg.canvas)
+	worst: f32
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			want := [4]f32{0, 0, 1, 1} if x >= 12 && x < 20 && y >= 2 && y < 10 else {0, 0, 0, 1}
+			d := target_px(&tg, x, y) - want
+			worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+		}
+	}
+	testing.expectf(t, worst * 255 <= 1, "a long step is %.1f levels off", worst * 255)
+}
+
+// A pattern painted inside a pattern cell, its tile at the device's pixels:
+// an outer cell stepping 4 under a scale of 2 fills itself with an inner
+// pattern stepping 2 in outer cell units, whose triangle (0, 0), (1, 0),
+// (0, 1) lands on (0, 0), (2, 0), (0, 2) every 4 device pixels; its edge's
+// coverage is the device's, not a coarser tile's stretched.
+@(test)
+test_scene_truth_pattern_nested :: proc(t: ^testing.T) {
+	W, H :: 16, 16
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	inner := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {1, 0}, {0, 1}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))}})
+	append(&s.patterns, Pattern_Cell{draws = inner, transform = id, step = {2, 2}, clip = {0, 0, 2, 2}})
+	inner_paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	outer := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {4, 0}, {4, 4}, {0, 4}}), transform = id, look = scene_look(inner_paint)}})
+	append(&s.patterns, Pattern_Cell{draws = outer, transform = scene_add_transform(&s, transform_scaling(2, 2)), step = {4, 4}, clip = {0, 0, 4, 4}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	worst: f32
+	for y in 0 ..< H {
+		for x in 0 ..< W {
+			ox, oy := f32(x / 4 * 4), f32(y / 4 * 4)
+			f := pixel_area({{ox, oy}, {ox + 2, oy}, {ox, oy + 2}}, x, y)
+			d := target_px(&tg, x, y) - [4]f32{0, 0, f, 1}
+			worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+		}
+	}
+	testing.expectf(t, worst * 255 <= 1, "a nested pattern is %.1f levels off", worst * 255)
+}
+
+// A mask read inside a pattern cell, drawn in cell space: the cell's red
+// square stepping 4, masked by half of it in grey (luminance 0.5), drawn
+// in place or, over a backdrop colour of luminance 0.2, in a pass of its
+// own; in an uncoloured cell the mask keeps its grey (only the cell's own
+// paints go white). Red at half alpha over x mod 4 < 2, and at the
+// backdrop's 0.2 (or none) over the rest.
+@(test)
+test_scene_truth_pattern_masked :: proc(t: ^testing.T) {
+	W, H :: 16, 8
+	for combo in 0 ..< 4 {
+		own_pass, uncoloured := combo & 1 != 0, combo & 2 != 0
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		s: Scene
+		scene_init(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		square := scene_polygon(&s, {{0, 0}, {4, 0}, {4, 4}, {0, 4}})
+		mask_draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {2, 0}, {2, 4}, {0, 4}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0.5, 0.5, 0.5, 1}}))}})
+		append(&s.masks, Scene_Mask{draws = mask_draws, read = .Luminance, backdrop = {0.2, 0.2, 0.2, 1} if own_pass else {0, 0, 0, 1}})
+		look := scene_look(scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}}))
+		look.mask = Mask_Id(len(s.masks))
+		draws := scene_add_draws(&s, {Scene_Fill{path = square, transform = id, look = look}})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = id, step = {4, 4}, clip = {0, 0, 4, 4}, uncoloured = uncoloured})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns)), color = {1, 0, 0, 1}})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+		worst: f32
+		for y in 0 ..< H {
+			for x in 0 ..< W {
+				want := [4]f32{0.5, 0, 0, 1} if x % 4 < 2 else {0.2 if own_pass else 0, 0, 0, 1}
+				d := target_px(&tg, x, y) - want
+				worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+			}
+		}
+		testing.expectf(t, worst * 255 <= 1.5, "a mask in a cell (own pass %v, uncoloured %v) is %.1f levels off", own_pass, uncoloured, worst * 255)
 		scene_destroy(&s)
 		target_close(&tg)
 	}
@@ -756,6 +890,9 @@ test_scene_truth_groups :: proc(t: ^testing.T) {
 // opacity q1 over (2, 2)..(14, 14), then green at 0.5 Multiply over
 // (8.5, 8)..(20, 20), shape 0.5 in its left column. The truth follows
 // 11.4's compositing per pixel (tools/scene_truth has the same cases).
+// With green Normal, the non-isolated groups read nothing of B and are
+// drawn as isolated ones (scene_backdrop_groups): the truth, still
+// composited over B, says that is the same.
 @(test)
 test_scene_truth_knockout :: proc(t: ^testing.T) {
 	W, H :: 24, 24
@@ -768,8 +905,9 @@ test_scene_truth_knockout :: proc(t: ^testing.T) {
 	Combo :: struct {
 		isolated, knockout, screen: bool,
 		q1:                         f32,
+		normal:                     bool,
 	}
-	for combo in ([5]Combo{{false, false, false, 0.5}, {true, false, false, 0.5}, {false, true, false, 0.5}, {true, true, false, 0.5}, {false, true, true, 1}}) {
+	for combo in ([8]Combo{{false, false, false, 0.5, false}, {true, false, false, 0.5, false}, {false, true, false, 0.5, false}, {true, true, false, 0.5, false}, {false, true, true, 1, false}, {false, false, false, 0.5, true}, {false, true, false, 0.5, true}, {false, false, true, 0.5, true}}) {
 		tg: Scene_Target
 		target_open(&tg, W, H)
 		s: Scene
@@ -780,7 +918,7 @@ test_scene_truth_knockout :: proc(t: ^testing.T) {
 		red.opacity = combo.q1
 		green := scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))
 		green.opacity = 0.5
-		green.blend.mode = .Multiply
+		green.blend.mode = .Normal if combo.normal else .Multiply
 		rect2 := [4]Vec2{{8.5, 8}, {20, 8}, {20, 20}, {8.5, 20}}
 		scene_draw(&s, Layer_Push{opacity = 1, isolated = combo.isolated, knockout = combo.knockout, blend = {mode = .Screen if combo.screen else .Normal}})
 		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{2, 2}, {14, 2}, {14, 14}, {2, 14}}), transform = id, look = red})
@@ -801,11 +939,11 @@ test_scene_truth_knockout :: proc(t: ^testing.T) {
 				for i in 0 ..< 2 {
 					f, q := fs[i], qs[i]
 					if combo.knockout {
-						pt, at := over(pz, az, cs[i], q, i == 1)
+						pt, at := over(pz, az, cs[i], q, i == 1 && !combo.normal)
 						p, a = (1 - f) * p + f * pt, (1 - f) * a + f * at
 						ag = (1 - f) * ag + f * q
 					} else {
-						p, a = over(p, a, cs[i], f * q, i == 1)
+						p, a = over(p, a, cs[i], f * q, i == 1 && !combo.normal)
 						ag = ag + f * q - ag * f * q
 					}
 				}

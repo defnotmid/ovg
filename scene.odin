@@ -119,7 +119,9 @@ Repeat_Axis :: enum u8 {
 Image_Repeat :: bit_set[Repeat_Axis;u8]
 
 // A pattern cell drawn per lattice cell; an uncoloured cell's draws are
-// coverage, painted in `color`.
+// coverage, painted in `color`. A coloured cell's draws carry their own
+// colours and `color` is unused: an alpha for the whole pattern is the
+// draw's opacity.
 Scene_Pattern_Paint :: struct {
 	pattern: Pattern_Id,
 	color:   [4]f32,
@@ -177,7 +179,8 @@ Frame_Image :: struct {
 }
 
 // A persistent image in the backend's store, a view borrowed for this
-// render, or an image made for it.
+// render, or an image made for it. A store image is read as stored: its
+// Flip_Y (rows bottom up, as a render target's) holds for its paints too.
 Scene_Image :: union {
 	Image_Id,
 	Pixel_View,
@@ -570,6 +573,13 @@ scene_add_path :: proc(s: ^Scene, verbs: []Path_Verb, points: []Vec2) -> Path_Id
 		b = {min(b.minx, p.x), min(b.miny, p.y), max(b.maxx, p.x), max(b.maxy, p.y)}
 	}
 	append(&s.paths, Scene_Path{verbs = {u32(v0), u32(len(verbs))}, points = {u32(p0), u32(len(points))}, bounds = b})
+	return Path_Id(len(s.paths))
+}
+
+// A kept shape the caller owns (until the frame renders), its bounds the
+// shape's.
+scene_add_shape :: proc(s: ^Scene, sh: ^Shape) -> Path_Id {
+	append(&s.paths, Scene_Path{shape = sh, bounds = sh.bounds})
 	return Path_Id(len(s.paths))
 }
 

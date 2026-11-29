@@ -15,21 +15,31 @@ import cv "deps:ocurves"
 // glyph run under a Porter-Duff operation), programs and
 // external calls inside a layer, and the pattern cases listed at
 // scene_record_supported. Non-isolated and knockout groups are
-// drawn as scene_group and scene_knockout say. A layer or a run
+// drawn as scene_group and scene_knockout say, when something in them
+// reads their backdrop (scene_backdrop_groups); otherwise as isolated
+// groups, which composite the same. A layer or a run
 // under a Porter-Duff operation is drawn into an image first, which then
 // composites with the operation where it isn't transparent (bounded).
 //
-// A pattern cell is rendered once into a tile, before anything else: its
-// draws in cell space, mapped onto a tile of whole pixels spanning one
-// lattice step, cut to the cell's clip rectangle. A pattern paint draws the
-// tile repeating, through the cell's transform. That is exact when the
-// lattice lands on whole device pixels, and resampled otherwise.
+// A pattern cell is rendered once into a tile, before anything else: every
+// copy of its draws that reaches the tile (copies overlap when a step is
+// shorter than the clip rectangle), in cell space mapped onto whole
+// pixels, each cut to its clip rectangle. A tile spans one lattice step,
+// or only the part of the lattice its painters reach where that is less
+// (a step longer than the canvas), at the finest scale it's painted at (a
+// pattern inside a cell at that cell tile's). A pattern paint draws the
+// tile repeating, through the cell's transform onto where it is painted.
+// That is exact when the lattice lands on whole device pixels, and
+// resampled otherwise. Masks read inside a cell are drawn there, in cell
+// space.
 //
-// Each mask a draw or layer names is rendered once, before anything else
-// and outside every layer, into an image of the canvas's size: a luminance
-// mask's group isolated, then over its backdrop colour (PDF's /BC), its
-// transfer table (/TR) applied once to its value. Every reader copies that
-// image into its own mask, 1:1. Clips by path and run are clip_path:
+// A mask read once is drawn where its reader is, into that layer's mask. One
+// read more than once, inside a group drawn in passes, or needing a pass of
+// its own is rendered once, before anything else and outside every layer,
+// into an image of the canvas's size: a luminance mask's group isolated,
+// then over its backdrop colour (PDF's /BC; black adds nothing to the
+// luminance and is skipped), its transfer table (/TR) applied once to its
+// value. Every reader copies that image into its own mask, 1:1. Clips by path and run are clip_path:
 // coverage each draw takes.
 //
 // A layer's blur and filter graph go to layer_push under the layer's
@@ -52,8 +62,9 @@ Scene_Renderer :: struct {
 	sizes:     [dynamic][2]u32,
 	made:      [dynamic]Image_Id,
 	rgba:      [dynamic]u8,
-	// Per open Layer_Push, the mask its pop draws (0: none).
-	layer_masks: [dynamic]Mask_Id,
+	// Per open Layer_Push, the mask its pop draws (0: none), as
+	// scene_mask_ready made it ready.
+	layer_masks: [dynamic]Scene_Layer_Mask,
 	// Per open push, whether it pushed a layer (true) or saved a scissor.
 	pushed_layer: [dynamic]bool,
 	// Per mask, its image (none when nothing names it).
@@ -66,6 +77,11 @@ Scene_Renderer :: struct {
 	// Inside an uncoloured cell: every paint is white, so only coverage
 	// reaches the tile.
 	white:       bool,
+	// How many pattern cells the draws being recorded are inside.
+	cells:       int,
+	// The device extent the scene draws in: the canvas, and every image a
+	// bracket draws into.
+	extent:      Vec2,
 	// Drawing a non-isolated group's alpha: blend modes are off and groups
 	// inside are isolated (scene_group).
 	alpha_pass:  bool,
@@ -79,6 +95,9 @@ Scene_Renderer :: struct {
 	bounded:     [dynamic]Image_Id,
 	// How each image's paints read it (temp, for one record).
 	reads:       []Scene_Image_Read,
+	// The draw index of every non-isolated group that reads its backdrop,
+	// ascending (scene_backdrop_groups; temp, for one record).
+	backdrop_groups: []u32,
 	// Per path, its glyph words once built (scene_glyph_words; temp, for
 	// one record).
 	glyph_words: []Scene_Glyph_Words,
@@ -140,12 +159,28 @@ Scene_Glyph_Words :: struct {
 	built: [2]bool,
 }
 
-// A pattern cell's tile: its image and size in pixels, and the map from
-// tile pixels to device space.
+@(private)
+Scene_Layer_Mask :: struct {
+	mask:  Mask_Id,
+	image: Image_Id,
+	made:  bool,
+}
+
+// A pattern cell's tile (scene_tile_plans): its image and size in pixels,
+// the lattice step in those pixels (the size, unless the tile holds only
+// the part of the lattice its painters reach), where pixel 0 is in the
+// lattice's pixels (the clip rectangle's corner at their origin), and
+// pixels per cell unit; cell space onto the tile, and the tile onto the
+// space its painters draw in (the cell transform's).
+@(private)
 Scene_Tile :: struct {
-	image:   Image_Id,
-	size:    [2]u32,
-	to_device: Transform2D,
+	image:    Image_Id,
+	size:     [2]u32,
+	period:   [2]u32,
+	origin:   Vec2,
+	k:        Vec2,
+	to_image: Transform2D,
+	to_space: Transform2D,
 }
 
 @(private)
@@ -159,7 +194,7 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 	r.sizes = make([dynamic][2]u32, allocator)
 	r.made = make([dynamic]Image_Id, allocator)
 	r.rgba = make([dynamic]u8, allocator)
-	r.layer_masks = make([dynamic]Mask_Id, allocator)
+	r.layer_masks = make([dynamic]Scene_Layer_Mask, allocator)
 	r.pushed_layer = make([dynamic]bool, allocator)
 	r.mask_images = make([dynamic]Image_Id, allocator)
 	r.tiles = make([dynamic]Scene_Tile, allocator)
@@ -212,7 +247,8 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 	if p := scene_check(s); p.error != .None {
 		return p
 	}
-	if p := scene_record_supported(s); p.error != .None {
+	r.backdrop_groups = scene_backdrop_groups(s)
+	if p := scene_record_supported(r, s); p.error != .None {
 		return p
 	}
 	// Images: a store image as it is (sampled and wrapped as its flags
@@ -245,6 +281,13 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 		}
 	}
 	r.reads = reads
+	r.extent = {f32(c.width), f32(c.height)}
+	for d in s.draws {
+		if v, bracket := d.(Target_Push); bracket {
+			size := r.sizes[v.image - 1]
+			r.extent = {max(r.extent.x, f32(size.x)), max(r.extent.y, f32(size.y))}
+		}
+	}
 	// A blend mode reads the target as an image: then the frame is drawn
 	// in a root layer.
 	root := false
@@ -259,8 +302,9 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 		case Scene_Markers:
 			root ||= v.blend.mode != .Normal
 		case Layer_Push:
-			// A non-isolated group reads its backdrop as an image.
-			root ||= v.blend.mode != .Normal || !v.isolated
+			// A non-isolated group that blends reads its backdrop as an
+			// image.
+			root ||= v.blend.mode != .Normal
 		case Scene_Backdrop_Blur:
 			// It reads what the target holds.
 			root = true
@@ -293,9 +337,87 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Sce
 	return {}
 }
 
+// The draw index of each non-isolated group whose draws read its
+// backdrop, ascending: one with a draw or layer inside that blends other
+// than Normal, composites other than source-over or clears, or with such a
+// group inside. Every other non-isolated group
+// (knockout or not) composites as the isolated one does: with Normal
+// elements, a group drawn over its backdrop B comes out I + (1 - a_g) B,
+// I the isolated group's colour and a_g its alpha, so taking B back out
+// (scene_group, scene_knockout) leaves I (PDF 11.4.8). Those are drawn as
+// isolated groups, in one pass.
+@(private = "file")
+scene_backdrop_groups :: proc(s: ^Scene) -> []u32 {
+	Open :: struct {
+		at:       u32,
+		isolated: bool,
+		blends:   bool,
+	}
+	out := make([dynamic]u32, 0, 0, context.temp_allocator)
+	opens := make([dynamic]Open, 0, 16, context.temp_allocator)
+	walk :: proc(s: ^Scene, rg: Range, opens: ^[dynamic]Open, out: ^[dynamic]u32) {
+		clear(opens)
+		for k in rg.start ..< rg.start + rg.count {
+			blend: Scene_Blend
+			reads := false
+			#partial switch v in s.draws[k] {
+			case Scene_Fill:
+				blend = v.blend
+			case Scene_Stroke:
+				blend = v.blend
+			case Scene_Glyphs:
+				blend = v.blend
+			case Scene_Markers:
+				blend = v.blend
+			case Layer_Push:
+				blend = v.blend
+			case Scene_Clear:
+				reads = true
+			case Layer_Pop:
+				o := pop(opens)
+				if !o.blends || o.isolated {
+					continue
+				}
+				append(out, o.at)
+				// Its draws see the backdrop of the group around it.
+				if len(opens) > 0 {
+					opens[len(opens) - 1].blends = true
+				}
+			}
+			reads ||= blend.mode != .Normal || blend.op != .Source_Over
+			if reads && len(opens) > 0 {
+				opens[len(opens) - 1].blends = true
+			}
+			if v, push := s.draws[k].(Layer_Push); push {
+				append(opens, Open{k, v.isolated, false})
+			}
+		}
+	}
+	walk(s, s.main, &opens, &out)
+	for mk in s.masks {
+		walk(s, mk.draws, &opens, &out)
+	}
+	for cell in s.patterns {
+		walk(s, cell.draws, &opens, &out)
+	}
+	slice.sort(out[:])
+	return slice.unique(out[:])
+}
+
+// Whether the group pushed at draw `k` is drawn isolated: it is, or
+// nothing in it reads its backdrop (scene_backdrop_groups).
+@(private = "file")
+scene_isolated :: proc(r: ^Scene_Renderer, k: u32, v: Layer_Push) -> bool {
+	if v.isolated {
+		return true
+	}
+	_, found := slice.binary_search(r.backdrop_groups, k)
+	return !found
+}
+
 // Rejects, whole, what this recording can't draw exactly yet.
 @(private = "file")
-scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
+scene_record_supported :: proc(r: ^Scene_Renderer, s: ^Scene) -> Scene_Problem {
 	look :: proc(s: ^Scene, l: Scene_Look) -> bool {
 		// A mask or blend mode draws through a layer, which composites
 		// source-over: a Porter-Duff operation would apply inside it.
@@ -357,7 +479,8 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 		}
 		#partial switch v in d {
 		case Layer_Push:
-			o := Open.Knockout if v.knockout else .Isolated if v.isolated && v.blend.op == .Source_Over else .Bounded if v.isolated else .Group
+			isolated := scene_isolated(r, u32(k), v)
+			o := Open.Knockout if v.knockout else .Isolated if isolated && v.blend.op == .Source_Over else .Bounded if isolated else .Group
 			if (v.filter != 0 || v.blur != 0) && (o != .Isolated || passes > 0) {
 				return {.Unsupported, .Draws, k}
 			}
@@ -412,60 +535,42 @@ scene_record_supported :: proc(s: ^Scene) -> Scene_Problem {
 				}
 			}
 		case Layer_Push:
-			ok = v.blend.op == .Source_Over || v.mask == 0 && v.blend.mode == .Normal && v.isolated && !v.knockout
+			ok = v.blend.op == .Source_Over || v.mask == 0 && v.blend.mode == .Normal && scene_isolated(r, u32(k), v) && !v.knockout
 		}
 		if !ok {
 			return {.Unsupported, .Draws, k}
 		}
 	}
-	// Pattern cells: cells that don't overlap (a step at least the clip's
-	// size), a tile of at most 4096 pixels a side, and draws made in cell
-	// space: no whole-pixel clips or clears, masks or patterns inside; an
-	// uncoloured cell paints coverage, so its images must be stencils.
+	// Pattern cells: a step along each axis, and draws made in cell space:
+	// no whole-pixel clips or clears inside; an uncoloured cell paints
+	// coverage, so its images must be stencils.
 	for cell, i in s.patterns {
-		w, h := cell.clip.maxx - cell.clip.minx, cell.clip.maxy - cell.clip.miny
-		if abs(cell.step.x) < w || abs(cell.step.y) < h || cell.step.x == 0 || cell.step.y == 0 {
-			return {.Unsupported, .Patterns, i}
-		}
-		size := scene_tile_size(s, cell)
-		if size.x > 4096 || size.y > 4096 {
+		if cell.step.x == 0 || cell.step.y == 0 {
 			return {.Unsupported, .Patterns, i}
 		}
 		for k in cell.draws.start ..< cell.draws.start + cell.draws.count {
-			l: Scene_Look
-			has_look := false
-			switch d in s.draws[k] {
+			paint: Paint_Id
+			#partial switch d in s.draws[k] {
 			case Scene_Fill:
-				l, has_look = d.look, true
+				paint = d.paint
 			case Scene_Stroke:
-				l, has_look = d.look, true
+				paint = d.paint
 			case Scene_Glyphs:
-				l, has_look = d.look, true
+				paint = d.paint
 			case Scene_Markers:
-				l, has_look = d.look, true
+				paint = d.paint
 			case Clip_Push:
 				if _, rect := d.shape.(Clip_Rect); rect {
 					return {.Unsupported, .Draws, int(k)}
 				}
-			case Layer_Push:
-				if d.mask != 0 {
-					return {.Unsupported, .Draws, int(k)}
-				}
 			case Scene_Clear:
 				return {.Unsupported, .Draws, int(k)}
-			case Clip_Pop, Layer_Pop, Scene_Program, Scene_External, Scene_Image_Filter, Scene_Backdrop_Blur, Target_Push, Target_Pop:
 			}
-			if !has_look || l.paint == 0 {
+			if paint == 0 || !cell.uncoloured {
 				continue
 			}
-			if l.mask != 0 {
-				return {.Unsupported, .Draws, int(k)}
-			}
-			#partial switch pv in s.paints[l.paint - 1] {
-			case Scene_Pattern_Paint:
-				return {.Unsupported, .Draws, int(k)}
-			case Scene_Image_Paint:
-				if view, is_view := s.images[pv.image - 1].(Pixel_View); cell.uncoloured && (!is_view || view.format != .Alpha8) {
+			if ip, is_image := s.paints[paint - 1].(Scene_Image_Paint); is_image {
+				if view, is_view := s.images[ip.image - 1].(Pixel_View); !is_view || view.format != .Alpha8 {
 					return {.Unsupported, .Draws, int(k)}
 				}
 			}
@@ -674,7 +779,7 @@ scene_canvas_paint :: proc(r: ^Scene_Renderer, s: ^Scene, id: Paint_Id, draw: Tr
 		t := r.tiles[v.pattern - 1]
 		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else Color{1, 1, 1, 1}
 		p = paint_image_tint(t.image, 0, 0, f32(t.size.x), f32(t.size.y), 0, tint)
-		p.transform = transform_multiply(t.to_device, transform_inverse(draw))
+		p.transform = transform_multiply(transform_multiply(t.to_space, r.base), transform_inverse(draw))
 	}
 	if p.transform == TRANSFORM_IDENTITY {
 		p.transform = {}
@@ -833,7 +938,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			if r.shape_pass {
 				// A group's shape is its elements' union, whatever it is.
 				rec_layer_push(ls, c, {opacity = 1})
-				append(&r.layer_masks, 0)
+				append(&r.layer_masks, Scene_Layer_Mask{})
 				append(&r.layer_ops, Composite_Operation.Source_Over)
 				continue
 			}
@@ -843,11 +948,11 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 			}
 			if v.knockout {
 				pop_at := scene_matching_pop(s, k)
-				scene_knockout(r, c, ls, s, v, {k + 1, pop_at - k - 1})
+				scene_knockout(r, c, ls, s, v, {k + 1, pop_at - k - 1}, scene_isolated(r, k, v))
 				k = pop_at
 				continue
 			}
-			if !v.isolated && !r.alpha_pass {
+			if !r.alpha_pass && !scene_isolated(r, k, v) {
 				pop_at := scene_matching_pop(s, k)
 				scene_group(r, c, ls, s, v, {k + 1, pop_at - k - 1})
 				k = pop_at
@@ -881,14 +986,19 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 				}
 				params.filter = &fl
 			}
+			img, made := scene_mask_ready(r, c, ls, s, v.mask)
 			rec_layer_push(ls, c, params)
-			append(&r.layer_masks, v.mask)
+			append(&r.layer_masks, Scene_Layer_Mask{v.mask, img, made})
 			append(&r.layer_ops, v.blend.op)
 		case Layer_Pop:
-			if m := pop(&r.layer_masks); m != 0 {
-				scene_record_mask(r, c, ls, s, m)
+			m := pop(&r.layer_masks)
+			if m.mask != 0 {
+				scene_record_mask(r, c, ls, s, m.mask, m.image)
 			}
 			rec_layer_pop(ls, c)
+			if m.made {
+				layer_image_release(ls, m.image)
+			}
 			if op := pop(&r.layer_ops); op != .Source_Over {
 				scene_bounded_end(r, c, ls, op)
 			}
@@ -1033,10 +1143,10 @@ scene_mask_params :: proc "contextless" (s: ^Scene, m: Mask_Id, params: ^Layer_P
 	}
 }
 
-// Mask `m` into the open layer's mask: its image, copied 1:1.
+// Mask `m` into the open layer's mask: `img` (scene_mask_ready) copied
+// 1:1, or, with none, the mask drawn here.
 @(private = "file")
-scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) {
-	img := r.mask_images[m - 1]
+scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id, img: Image_Id) {
 	rec_layer_mask_begin(ls, c)
 	if image_id_valid(img) {
 		scene_copy(ls, c, img)
@@ -1046,9 +1156,7 @@ scene_record_mask :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 		reset_scissor(c)
 		set_global_alpha(c, 1)
 		set_composite_operation(c, .Source_Over)
-		pushed := len(r.pushed_layer)
-		scene_record_range(r, c, ls, s, s.masks[m - 1].draws)
-		assert(len(r.pushed_layer) == pushed)
+		scene_mask_draws(r, c, ls, s, s.masks[m - 1].draws)
 		restore(c)
 	}
 	rec_layer_mask_end(ls, c)
@@ -1154,12 +1262,16 @@ scene_remove :: proc(ls: ^Layer_Stack, c: ^Recorder, g, a, b: Image_Id) -> Image
 scene_group_composite :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, own: Image_Id) {
 	params := Layer_Params{opacity = v.opacity, blend = scene_mode(r, v.blend.mode)}
 	scene_mask_params(s, v.mask, &params)
+	img, made := scene_mask_ready(r, c, ls, s, v.mask)
 	rec_layer_push(ls, c, params)
 	scene_copy(ls, c, own)
 	if v.mask != 0 {
-		scene_record_mask(r, c, ls, s, v.mask)
+		scene_record_mask(r, c, ls, s, v.mask, img)
 	}
 	rec_layer_pop(ls, c)
+	if made {
+		layer_image_release(ls, img)
+	}
 }
 
 // `into` (a pooled image) with `shape`'s alpha f knocked out of it, then
@@ -1190,9 +1302,9 @@ scene_knock :: proc(ls: ^Layer_Stack, c: ^Recorder, into, shape, add: Image_Id) 
 // colour is then R - (1 - a_g) C0, as in scene_group. Images are RGBA16F
 // and handed back per element.
 @(private = "file")
-scene_knockout :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range) {
+scene_knockout :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range, drawn_isolated: bool) {
 	w, h := ls.width, ls.height
-	isolated := v.isolated || r.alpha_pass
+	isolated := drawn_isolated || r.alpha_pass
 	b, a: Image_Id
 	if !isolated {
 		b = layer_backdrop(ls, c, .RGBA16F)
@@ -1288,57 +1400,60 @@ scene_bounded_end :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, op
 	restore(c)
 }
 
-// Every mask a draw or layer names and every pattern a paint uses,
-// rendered before main and outside every layer (a layer that turns out to
+// Every mask a draw or layer names and every pattern a paint uses, made
+// ready before main and outside every layer (a layer that turns out to
 // draw nothing drops what was recorded in it), in the order their draws
 // come in `draws`: their draws name only masks and patterns whose draws
-// come before, so those are ready first.
+// come before, so those are ready first. Each tile is planned first, from
+// where its pattern is painted (scene_tile_plans).
 @(private = "file")
 scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene) {
 	resize(&r.mask_images, len(s.masks))
 	resize(&r.tiles, len(s.patterns))
-	// How many draws and layers read each mask, and whether one does inside
-	// a group drawn in passes (non-isolated or knockout), which draws it
-	// more than once.
+	slice.zero(r.mask_images[:])
+	slice.zero(r.tiles[:])
+	// How many draws and layers outside pattern cells (main's and masks')
+	// read each mask, and whether one does inside a group drawn in passes
+	// (non-isolated or knockout), which draws it more than once. A reader in
+	// a cell makes the mask ready itself (scene_mask_ready).
 	readers := make([]int, len(s.masks), context.temp_allocator)
 	in_passes := make([]bool, len(s.masks), context.temp_allocator)
-	painted := make([]bool, len(s.patterns), context.temp_allocator)
-	passes := 0
 	opens := make([dynamic]bool, 0, 16, context.temp_allocator)
-	for d in s.draws {
-		l: Scene_Look
-		#partial switch v in d {
-		case Scene_Fill:
-			l = v.look
-		case Scene_Stroke:
-			l = v.look
-		case Scene_Glyphs:
-			l = v.look
-		case Scene_Markers:
-			l = v.look
-		case Layer_Push:
-			l.mask = v.mask
-		}
-		if l.mask != 0 {
-			readers[l.mask - 1] += 1
-			in_passes[l.mask - 1] ||= passes > 0
-		}
-		#partial switch v in d {
-		case Layer_Push:
-			grouped := !v.isolated || v.knockout
-			append(&opens, grouped)
-			passes += int(grouped)
-		case Layer_Pop:
-			if len(opens) > 0 && pop(&opens) {
-				passes -= 1
+	count :: proc(r: ^Scene_Renderer, s: ^Scene, rg: Range, readers: []int, in_passes: []bool, opens: ^[dynamic]bool) {
+		clear(opens)
+		passes := 0
+		for k in rg.start ..< rg.start + rg.count {
+			m: Mask_Id
+			#partial switch v in s.draws[k] {
+			case Scene_Fill:
+				m = v.mask
+			case Scene_Stroke:
+				m = v.mask
+			case Scene_Glyphs:
+				m = v.mask
+			case Scene_Markers:
+				m = v.mask
+			case Layer_Push:
+				m = v.mask
+				grouped := !scene_isolated(r, k, v) || v.knockout
+				append(opens, grouped)
+				passes += int(grouped)
+			case Layer_Pop:
+				if len(opens) > 0 && pop(opens) {
+					passes -= 1
+				}
 			}
-		}
-		if l.paint != 0 {
-			if pp, ok := s.paints[l.paint - 1].(Scene_Pattern_Paint); ok {
-				painted[pp.pattern - 1] = true
+			if m != 0 {
+				readers[m - 1] += 1
+				in_passes[m - 1] ||= passes > 0
 			}
 		}
 	}
+	count(r, s, s.main, readers, in_passes, &opens)
+	for mk in s.masks {
+		count(r, s, mk.draws, readers, in_passes, &opens)
+	}
+	scene_tile_plans(r, s)
 	// (draw start, 0 mask or 1 pattern, index)
 	order := make([dynamic][3]u32, 0, len(s.masks) + len(s.patterns), context.temp_allocator)
 	// A mask its one reader draws as it is, into that layer's own mask
@@ -1346,15 +1461,12 @@ scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 	// once, or needing its own pass (a backdrop colour, a transfer table)
 	// or read inside a group drawn in passes, is rendered once first.
 	for mk, i in s.masks {
-		r.mask_images[i] = {}
-		backdrop := mk.read != .Alpha && mk.backdrop != {}
-		if readers[i] > 1 || readers[i] == 1 && (mk.lut != 0 || backdrop || in_passes[i]) {
+		if readers[i] > 1 || readers[i] == 1 && (scene_mask_own_pass(mk) || in_passes[i]) {
 			append(&order, [3]u32{mk.draws.start, 0, u32(i)})
 		}
 	}
 	for cell, i in s.patterns {
-		r.tiles[i] = {}
-		if painted[i] {
+		if r.tiles[i].size.x > 0 {
 			append(&order, [3]u32{cell.draws.start, 1, u32(i)})
 		}
 	}
@@ -1365,44 +1477,249 @@ scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s
 		if o[1] == 0 {
 			r.mask_images[o[2]] = scene_mask_image(r, c, ls, s, Mask_Id(o[2] + 1))
 		} else {
-			r.tiles[o[2]] = scene_tile(r, c, ls, s, Pattern_Id(o[2] + 1))
+			scene_tile(r, c, ls, s, Pattern_Id(o[2] + 1))
 		}
 	}
 }
 
-// A cell's tile size: one lattice step, in the device pixels the cell's
-// transform stretches each axis to.
+// Whether mask `mk` is drawn in a pass of its own before its reader can
+// read it: over a backdrop colour (scene_mask_over), or through a transfer
+// table.
 @(private = "file")
-scene_tile_size :: proc(s: ^Scene, cell: Pattern_Cell) -> [2]u32 {
-	t := s.transforms[cell.transform - 1]
-	sx, sy := math.hypot(t[0], t[1]), math.hypot(t[2], t[3])
-	return {u32(max(math.ceil(abs(cell.step.x) * sx - 1e-3), 1)), u32(max(math.ceil(abs(cell.step.y) * sy - 1e-3), 1))}
+scene_mask_own_pass :: proc "contextless" (mk: Scene_Mask) -> bool {
+	return mk.lut != 0 || scene_mask_over(mk)
 }
 
-// Pattern `id`'s tile: its cell's draws mapped from cell space onto the
-// tile (the clip rectangle's corner at its origin, one step across it),
-// cut to the clip rectangle.
+// Whether a luminance mask's group goes over its backdrop colour: unless
+// that is black, whatever its alpha, which adds nothing to the colour the
+// luminance is read from (premultiplied).
 @(private = "file")
-scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) -> Scene_Tile {
+scene_mask_over :: proc "contextless" (mk: Scene_Mask) -> bool {
+	return mk.read != .Alpha && mk.backdrop.rgb != 0
+}
+
+// The masks and patterns range `rg`'s draws name, as items: mask m is
+// m - 1, pattern p is len(s.masks) + p - 1.
+@(private = "file")
+scene_range_refs :: proc(s: ^Scene, rg: Range, out: ^[dynamic]u32) {
+	clear(out)
+	pattern :: proc(s: ^Scene, p: Paint_Id, out: ^[dynamic]u32) {
+		if p == 0 {
+			return
+		}
+		if pp, ok := s.paints[p - 1].(Scene_Pattern_Paint); ok {
+			append(out, u32(len(s.masks)) + u32(pp.pattern) - 1)
+		}
+	}
+	for k in rg.start ..< rg.start + rg.count {
+		l: Scene_Look
+		#partial switch v in s.draws[k] {
+		case Scene_Fill:
+			l = v.look
+		case Scene_Stroke:
+			l = v.look
+		case Scene_Glyphs:
+			l = v.look
+		case Scene_Markers:
+			l = v.look
+			pattern(s, v.stroke, out)
+		case Layer_Push:
+			l.mask = v.mask
+		}
+		if l.mask != 0 {
+			append(out, u32(l.mask) - 1)
+		}
+		pattern(s, l.paint, out)
+	}
+}
+
+// Each painted pattern's tile, planned from where it is painted: in device
+// space (main's draws, and those of masks read there) or in a pattern
+// cell's (its draws, and those of masks read in it). Its pixels per cell
+// unit are its cell transform's scale onto the finest of those; it holds
+// one lattice step, or, along an axis where what its painters can reach
+// (the device's extent, a cell's tile) spans less than a step, just that
+// part of the lattice. Planned last first: whatever paints a pattern comes
+// after it in `draws`, so it is planned before it.
+@(private = "file")
+scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
+	nm := len(s.masks)
+	n := nm + len(s.patterns)
+	// Per item (scene_range_refs), whether it's drawn in device space, and
+	// (item, pattern) pairs for each cell it's drawn in.
+	device := make([]bool, n, context.temp_allocator)
+	in_cell := make([dynamic][2]u32, 0, 0, context.temp_allocator)
+	refs := make([dynamic]u32, 0, 16, context.temp_allocator)
+	scene_range_refs(s, s.main, &refs)
+	for it in refs {
+		device[it] = true
+	}
+	// (draw start, item), last first.
+	order := make([][2]u32, n, context.temp_allocator)
+	for mk, i in s.masks {
+		order[i] = {mk.draws.start, u32(i)}
+	}
+	for cell, i in s.patterns {
+		order[nm + i] = {cell.draws.start, u32(nm + i)}
+	}
+	slice.sort_by(order, proc(a, b: [2]u32) -> bool {
+		return a[0] > b[0] || a[0] == b[0] && a[1] > b[1]
+	})
+	for o in order {
+		it := o[1]
+		cells := len(in_cell)
+		if int(it) < nm {
+			// Drawn wherever its readers are.
+			scene_range_refs(s, s.masks[it].draws, &refs)
+			for ref in refs {
+				device[ref] ||= device[it]
+				for k in 0 ..< cells {
+					if in_cell[k][0] == it {
+						append(&in_cell, [2]u32{ref, in_cell[k][1]})
+					}
+				}
+			}
+			continue
+		}
+		p := int(it) - nm
+		cell := s.patterns[p]
+		t := s.transforms[cell.transform - 1]
+		// The finest of where it's painted, in pixels per unit there.
+		u: f32 = 1 if device[it] else 0
+		for k in 0 ..< cells {
+			if in_cell[k][0] == it {
+				o := r.tiles[in_cell[k][1]]
+				u = max(u, o.k.x, o.k.y)
+			}
+		}
+		if u == 0 {
+			continue
+		}
+		step := Vec2{abs(cell.step.x), abs(cell.step.y)}
+		px := Vec2{math.hypot(t[0], t[1]), math.hypot(t[2], t[3])} * u
+		period := [2]u32{u32(max(math.ceil(step.x * px.x - 1e-3), 1)), u32(max(math.ceil(step.y * px.y - 1e-3), 1))}
+		k := Vec2{f32(period.x) / step.x, f32(period.y) / step.y}
+		// Cell space onto the lattice's pixels, the clip rectangle's corner
+		// at the origin; the users' space onto those.
+		to_tile := transform_multiply(transform_translation(-cell.clip.minx, -cell.clip.miny), transform_scaling(k.x, k.y))
+		from_space := transform_multiply(transform_inverse(t), to_tile)
+		lo, hi := Vec2{max(f32), max(f32)}, Vec2{min(f32), min(f32)}
+		reach :: proc(lo, hi: ^Vec2, m: Transform2D, size: Vec2) {
+			for q in ([4]Vec2{{0, 0}, {size.x, 0}, {0, size.y}, size}) {
+				v := transform_point(m, q.x, q.y)
+				lo^ = {min(lo.x, v.x), min(lo.y, v.y)}
+				hi^ = {max(hi.x, v.x), max(hi.y, v.y)}
+			}
+		}
+		if device[it] {
+			reach(&lo, &hi, from_space, r.extent)
+		}
+		for j in 0 ..< cells {
+			if in_cell[j][0] == it {
+				o := r.tiles[in_cell[j][1]]
+				reach(&lo, &hi, transform_multiply(transform_inverse(o.to_image), from_space), {f32(o.size.x), f32(o.size.y)})
+			}
+		}
+		origin: Vec2
+		size := period
+		for a in 0 ..< 2 {
+			l, h := math.floor(lo[a]), math.ceil(hi[a])
+			if h - l < f32(period[a]) {
+				origin[a], size[a] = l, u32(max(h - l, 1))
+			}
+		}
+		to_image := transform_multiply(to_tile, transform_translation(-origin.x, -origin.y))
+		r.tiles[p] = {
+			size     = size,
+			period   = period,
+			origin   = origin,
+			k        = k,
+			to_image = to_image,
+			to_space = transform_multiply(transform_inverse(to_image), t),
+		}
+		scene_range_refs(s, cell.draws, &refs)
+		for ref in refs {
+			append(&in_cell, [2]u32{ref, u32(p)})
+		}
+	}
+}
+
+// Pattern `id`'s tile, as planned (scene_tile_plans): every copy of its
+// cell whose clip rectangle reaches the tile, in lattice order (copies
+// overlap when a step is shorter than the clip rectangle, PDF 8.7.3.1),
+// each its cell's draws mapped from cell space onto the tile and cut to
+// its clip rectangle.
+@(private = "file")
+scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
+	t := &r.tiles[id - 1]
 	cell := s.patterns[id - 1]
-	size := scene_tile_size(s, cell)
-	k := Vec2{f32(size.x) / abs(cell.step.x), f32(size.y) / abs(cell.step.y)}
-	to_tile := transform_multiply(transform_translation(-cell.clip.minx, -cell.clip.miny), transform_scaling(k.x, k.y))
-	to_cell := transform_inverse(to_tile)
-	tile := rec_layer_pattern_begin(ls, c, size.x, size.y)
+	clip := Vec2{(cell.clip.maxx - cell.clip.minx) * t.k.x, (cell.clip.maxy - cell.clip.miny) * t.k.y}
+	step := Vec2{f32(t.period.x), f32(t.period.y)}
+	n := Vec2{f32(t.size.x), f32(t.size.y)}
+	// Copy i along an axis covers i step ..< i step + clip there.
+	first := Vec2{math.floor((t.origin.x - clip.x) / step.x) + 1, math.floor((t.origin.y - clip.y) / step.y) + 1}
+	last := Vec2{math.ceil((t.origin.x + n.x) / step.x) - 1, math.ceil((t.origin.y + n.y) / step.y) - 1}
+	t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y)
 	save(c)
 	reset_transform(c)
-	reset_scissor(c)
-	scissor(c, 0, 0, (cell.clip.maxx - cell.clip.minx) * k.x, (cell.clip.maxy - cell.clip.miny) * k.y)
 	base, white := r.base, r.white
-	r.base, r.white = to_tile, cell.uncoloured
-	mode := scene_mode_begin(r)
-	scene_record_range(r, c, ls, s, cell.draws)
-	scene_mode_end(r, mode)
+	r.white = cell.uncoloured
+	r.cells += 1
+	for j := first.y; j <= last.y; j += 1 {
+		for i := first.x; i <= last.x; i += 1 {
+			at := Vec2{i * step.x, j * step.y}
+			reset_scissor(c)
+			scissor(c, at.x - t.origin.x, at.y - t.origin.y, clip.x, clip.y)
+			r.base = transform_multiply(t.to_image, transform_translation(at.x, at.y))
+			mode := scene_mode_begin(r)
+			scene_record_range(r, c, ls, s, cell.draws)
+			scene_mode_end(r, mode)
+		}
+	}
+	r.cells -= 1
 	r.base, r.white = base, white
 	restore(c)
 	rec_layer_pattern_end(ls, c)
-	return {tile, size, transform_multiply(to_cell, s.transforms[cell.transform - 1])}
+}
+
+// Mask `m` made ready for a reader about to push its layer: the image
+// rendered before main when there is one and the reader is outside pattern
+// cells, one rendered now (`made`, for the reader to release after its pop)
+// when the reader is in a cell and the mask needs a pass of its own, or
+// none, when scene_record_mask draws it in place.
+@(private = "file")
+scene_mask_ready :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) -> (img: Image_Id, made: bool) {
+	if m == 0 {
+		return
+	}
+	if r.cells == 0 {
+		return r.mask_images[m - 1], false
+	}
+	if scene_mask_own_pass(s.masks[m - 1]) {
+		return scene_mask_image(r, c, ls, s, m), true
+	}
+	return
+}
+
+// A mask's draws `rg` as its own: in their own paints with blend modes on,
+// whatever pass or uncoloured cell its reader is drawn in.
+@(private = "file")
+scene_mask_draws :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, rg: Range) {
+	white, alpha_pass, shape_pass := r.white, r.alpha_pass, r.shape_pass
+	r.white, r.alpha_pass, r.shape_pass = false, false, false
+	// Paints differ in white or the shape pass: their rows are made again.
+	fresh := white || shape_pass
+	mode: u32
+	if fresh {
+		mode = scene_mode_begin(r)
+	}
+	pushed := len(r.pushed_layer)
+	scene_record_range(r, c, ls, s, rg)
+	assert(len(r.pushed_layer) == pushed)
+	if fresh {
+		scene_mode_end(r, mode)
+	}
+	r.white, r.alpha_pass, r.shape_pass = white, alpha_pass, shape_pass
 }
 
 // Mask `m` rendered, in device space and the canvas's size. Read as
@@ -1415,21 +1732,19 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene
 @(private = "file")
 scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: ^Scene, m: Mask_Id) -> Image_Id {
 	mk := s.masks[m - 1]
-	w, h := c.width, c.height
+	w, h := ls.width, ls.height
 	img := rec_layer_image_begin(ls, c, w, h)
 	save(c)
 	reset_scissor(c)
 	set_global_alpha(c, 1)
 	set_composite_operation(c, .Source_Over)
-	over := mk.read != .Alpha && mk.backdrop != {}
+	over := scene_mask_over(mk)
 	if over {
 		rec_clear_rect(c, 0, 0, w, h, scene_color(mk.backdrop))
 		rec_layer_push(ls, c, {opacity = 1})
 	}
 	// A mask is drawn whatever the clips of its readers.
-	pushed := len(r.pushed_layer)
-	scene_record_range(r, c, ls, s, mk.draws)
-	assert(len(r.pushed_layer) == pushed)
+	scene_mask_draws(r, c, ls, s, mk.draws)
 	if over {
 		rec_layer_pop(ls, c)
 	}
@@ -1446,6 +1761,7 @@ scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: 
 		scene_copy(ls, c, img)
 		c.image_luminance = nil
 		rec_layer_image_end(ls, c)
+		layer_image_release(ls, img)
 		// RGB stays white; alpha goes through the table.
 		table := s.luts[mk.lut - 1]
 		lut: [256 * 4]u8
@@ -1458,9 +1774,11 @@ scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s: 
 			img = rec_layer_image_begin(ls, c, w, h)
 			rec_layer_image_end(ls, c)
 			rec_filter_image(c, img, Component_Transfer{lut_id}, value)
+			layer_image_release(ls, value)
+		} else {
+			img = value
 		}
 	}
-	r.mask_images[m - 1] = img
 	return img
 }
 
@@ -1479,6 +1797,7 @@ scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 	}
 	mode := scene_mode(r, l.blend.mode)
 	wrap := mode != .Normal || l.mask != 0
+	img, made := scene_mask_ready(r, c, ls, s, l.mask)
 	if wrap {
 		params := Layer_Params{opacity = 1, blend = mode}
 		scene_mask_params(s, l.mask, &params)
@@ -1491,9 +1810,12 @@ scene_record_look :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, s:
 	restore(c)
 	if wrap {
 		if l.mask != 0 {
-			scene_record_mask(r, c, ls, s, l.mask)
+			scene_record_mask(r, c, ls, s, l.mask, img)
 		}
 		rec_layer_pop(ls, c)
+	}
+	if made {
+		layer_image_release(ls, img)
 	}
 }
 
@@ -1591,6 +1913,7 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 	// the blend mode, so the blend meets the backdrop.
 	masked := g.mask != 0
 	mode := scene_mode(r, g.blend.mode)
+	img, made := scene_mask_ready(r, c, ls, s, g.mask)
 	if masked {
 		outer := Layer_Params{opacity = 1, blend = mode}
 		scene_mask_params(s, g.mask, &outer)
@@ -1623,8 +1946,11 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Recorder, ls: ^Layer_Stack, 
 	rec_layer_mask_end(ls, c)
 	rec_layer_pop(ls, c)
 	if masked {
-		scene_record_mask(r, c, ls, s, g.mask)
+		scene_record_mask(r, c, ls, s, g.mask, img)
 		rec_layer_pop(ls, c)
+	}
+	if made {
+		layer_image_release(ls, img)
 	}
 }
 

@@ -722,6 +722,55 @@ paints are, so the 25 MB of Rainier's per-draw rows goes when odpdf builds
 Scenes naming one paint per colour or gradient (step 5), and their size
 when the paint row shrinks to the paint's 10 vectors.
 
+### Step 5: odpdf builds Scenes
+
+odpdf's adapter (render.odin) builds a Scene from its display list and
+calls `draw_scene`: a paint row per (PDF paint, context), so Rainier's
+first page names 6,594 paints for 112,297 draws, where the canvas made a
+row per draw. Its first run found what the Scene path rejected or drew
+slowly, and ovg changed:
+
+- **Isolation is decided from the range.** A non-isolated group whose
+  draws all composite Normal and source-over, with no clears and no such
+  group inside, comes out the same as the isolated group (PDF 11.4.8: over
+  its backdrop B it is I + (1 - a_g) B, and taking B back out leaves I),
+  so it is drawn as one, in one pass; knockout groups alike
+  (`scene_backdrop_groups`). PDF's /I defaults to false, so nearly every
+  group was drawn in passes before. The truth test's Normal cases check
+  both ways against PDF's compositing.
+- **Patterns as PDF has them.** Copies overlap when a step is shorter than
+  the clip rectangle: every copy that reaches the tile is drawn into it,
+  in lattice order. A tile holds only the part of the lattice its painters
+  can reach when that is less than a step (a step longer than the canvas),
+  so no tile is larger than what it's painted over and the 4096-pixel
+  limit is gone. Patterns and masks can be read inside cells: a pattern's
+  tile is planned from where it's painted (the device, or a cell's tile,
+  at the finest scale), and a mask read in a cell is drawn there in cell
+  space, with its own paints even in an uncoloured cell.
+- **A black mask backdrop is no backdrop.** odpdf passes /BC for every
+  luminosity mask, black by default; black adds nothing to the colour the
+  luminance is read from, so such a mask is drawn where it's read rather
+  than in a pass of its own over the canvas.
+- `scene_add_shape` adds a kept shape as a path (the builder uses it).
+
+Measured against odpdf's canvas path on v0.1.16, the hayro corpus at 72
+dpi (three passes, median of five alternating runs) and Rainier's first
+page at 100 dpi: hayro 1.301 to 1.312 s a pass, peak 153 to 135 MB;
+Rainier 609 to 562 ms, 437 to 410 MB. Per file: mask_alpha 0.28 ms both,
+issue629 2.84 to 2.73 ms, tile_clamp_bug 60.2 to 67.4 ms, which is its
+Multiply draws inside non-isolated groups composited against the
+backdrop, as the canvas path never did (0.2% of its pixels differ, by up
+to 64 levels). Before these changes the Scene path took 1.56 s and 184 MB
+on hayro, and left 11 pages blank.
+
+Renders against b1ff241d: 515 of 534 pages identical, 8 within 2 levels
+(groups now drawn in one pass), and the 11 formerly rejected pattern pages
+drawn, as close to pdfium as the canvas path's were. pdftc_100k_1894's
+striped backgrounds sit differently from odpdf's old tiles, which rounded
+the step to whole device pixels: against the page rendered at 8 times the
+resolution and averaged down, 10.3% of the Scene's pixels are over 8
+levels off, 15.8% of the canvas path's and 28.5% of pdfium's.
+
 ## Backends
 
 **GPU (SDL_GPU).** Compiling a Scene builds:
@@ -862,10 +911,12 @@ when it goes.
   `Recorded_Frame`), `Player` and `Shared_Images`: a Scene is the frame
   handed to another thread. onimite's frame recording and feedback
   simulation move first.
-- In odpdf: its display list (`interp.Display`) and render.odin's
-  conversion of it into canvas calls, replaced by building Scenes (step
-  5); its per-page shape building. Its decoding of images at about the
-  drawn size stays, so a huge scan is never held whole.
+- In odpdf: render.odin's conversion of its display list into canvas
+  calls, which its Scene adapter deletes (on a side branch until oui, which
+  its viewer builds on, moves off the layer stack calls); its display list
+  (`interp.Display`), on odpdf's own ledger, once the interpreter builds the
+  Scene itself; its per-page shape building. Its decoding of images at
+  about the drawn size stays, so a huge scan is never held whole.
 
 **Gone:** `Layer_Params.clip_path` and `clip_rule` (v0.1.16),
 `set_composite_blend_func`/`_separate`, box gradients, `rec_*` slots

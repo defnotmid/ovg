@@ -363,10 +363,13 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	append(&s.masks, Scene_Mask{draws = r})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
 
-	// scene_record: a filter on a non-isolated group, motion inside a
-	// knockout group, a program inside a layer.
+	// scene_record: a filter on a non-isolated group that blends with its
+	// backdrop, motion inside a knockout group, a program inside a layer.
 	id, square, look = add(&s)
+	multiply := look
+	multiply.blend.mode = .Multiply
 	scene_draw(&s, Layer_Push{opacity = 1, blur = 1, transform = id})
+	scene_draw(&s, Scene_Fill{path = square, transform = id, look = multiply})
 	scene_draw(&s, Layer_Pop{})
 	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 0})
 	id, square, look = add(&s)
