@@ -1200,9 +1200,8 @@ canvas_prepare :: proc(c: ^Canvas) {
 b_resolve_virtuals :: proc(c: ^Canvas) {
 	b := &c.build
 	for key, row in b.image_rows {
-		stand_in := slot_map_get(&c.images.entries, (transmute(Image_Id)key).key)
-		if stand_in != nil && stand_in.virtual {
-			stand_in.stands_for = b.render.images[row - 1]
+		if made := b.render.images[row - 1]; image_id_valid(made) {
+			image_store_stand_in(&c.images, transmute(Image_Id)key, made)
 		}
 	}
 }

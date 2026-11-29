@@ -1012,6 +1012,55 @@ test_external_reads_layer_image :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
 }
 
+// A recorded frame played back resolves the same stand-in: the player's
+// store learns what the id stands for from the frame's image ops, and the
+// next frame's ops remove it (onimite renders every video this way).
+@(test)
+test_external_reads_layer_image_played :: proc(t: ^testing.T) {
+	Probe :: struct {
+		id:    Image_Id,
+		pixel: [4]u8,
+		found: bool,
+	}
+	read :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
+		pr := (^Probe)(user)
+		if e := image_store_get(images, pr.id); e != nil && len(e.image.pixels) >= 4 {
+			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
+			pr.found = true
+		}
+	}
+	c: Canvas
+	canvas_init_recording(&c)
+	defer canvas_destroy(&c)
+	played: Software_Backend
+	software_backend_init(&played)
+	defer software_backend_destroy(&played)
+	p: Player
+	player_init(&p, software_backend(&played))
+	defer player_destroy(&p)
+	ids: [2]Image_Id
+	for frame in 0 ..< 2 {
+		set_size(&c, 16, 16)
+		probe: Probe
+		probe.id = layer_image_begin(&c, 8, 8)
+		ids[frame] = probe.id
+		clear_rect(&c, 0, 0, 8, 8, rgb(32, 64, 128))
+		layer_image_end(&c)
+		run_external(&c, read, &probe)
+		rec: Recorded_Frame
+		canvas_take(&c, &rec)
+		player_apply(&p, &rec)
+		player_render(&p, &rec)
+		recorded_frame_destroy(&rec)
+		testing.expectf(t, probe.found, "frame %d: the played external finds the layer image", frame)
+		testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
+	}
+	// Frame 0's stand-in went with frame 1's ops.
+	if ids[0] != ids[1] {
+		testing.expect(t, slot_map_get(&p.images.entries, ids[0].key) == nil, "the player keeps a stand-in past its frame")
+	}
+}
+
 @(test)
 test_sw_blur :: proc(t: ^testing.T) {
 	s: Sw

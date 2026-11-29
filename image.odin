@@ -638,6 +638,9 @@ Image_Op_Kind :: enum u8 {
 	// Alloc + Update of an image every player may share (`Shared_Images`),
 	// found by `key`.
 	Share,
+	// A stand-in id (`image_store_alloc_virtual`) naming the image it
+	// stands for (`stands_for`) until its Remove.
+	Stand_In,
 }
 
 // One step of image work logged by a recording store, applied in order.
@@ -654,6 +657,8 @@ Image_Op :: struct {
 	borrowed: []u8,
 	copied:   Range,
 	key:      u64,
+	// Stand_In: the image the id stands for.
+	stands_for: Image_Id,
 }
 
 image_store_init :: proc(s: ^Image_Store, backend: Backend, allocator := context.allocator) {
@@ -688,6 +693,20 @@ image_store_add :: proc(s: ^Image_Store, info: Image_Info, image: Backend_Image)
 // reaches the backend.
 image_store_alloc_virtual :: proc(s: ^Image_Store, info: Image_Info) -> Image_Id {
 	return {slot_map_insert(&s.entries, Image_Entry{info = info, virtual = true})}
+}
+
+// Points stand-in `id` at image `target`: image_store_get(id) gives
+// target's entry from now on. A recording store logs it, so a player's
+// store resolves the id alike.
+image_store_stand_in :: proc(s: ^Image_Store, id, target: Image_Id) {
+	e := slot_map_get(&s.entries, id.key)
+	if e == nil || !e.virtual {
+		return
+	}
+	e.stands_for = target
+	if s.recording {
+		append(&s.ops, Image_Op{kind = .Stand_In, id = id, info = e.info, stands_for = target})
+	}
 }
 
 // An image filled with `src` that players of recorded frames create once
@@ -786,7 +805,14 @@ image_store_update :: proc(s: ^Image_Store, id: Image_Id, src: Image_Source, x, 
 
 image_store_remove :: proc(s: ^Image_Store, id: Image_Id) {
 	entry, ok := slot_map_remove(&s.entries, id.key)
-	if !ok || entry.virtual {
+	if !ok {
+		return
+	}
+	if entry.virtual {
+		// A player's store holds a stand-in once it was logged.
+		if s.recording && entry.stands_for != {} {
+			append(&s.ops, Image_Op{kind = .Remove, id = id})
+		}
 		return
 	}
 	if s.recording {

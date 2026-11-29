@@ -108,6 +108,8 @@ player_apply :: proc(p: ^Player, f: ^Recorded_Frame) {
 			image_store_remove(s, op.id)
 		case .Share:
 			player_share(p, op, src)
+		case .Stand_In:
+			slot_map_put(&s.entries, op.id.key, Image_Entry{info = op.info, virtual = true, stands_for = op.stands_for})
 		}
 	}
 }
