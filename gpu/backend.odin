@@ -218,8 +218,10 @@ Frame_Stats :: struct {
 	shape_grows:        int,
 }
 
-// Prepares the backend on `device`, or on a device of its own when nil. On
-// failure what was made is released: `destroy` is not needed.
+// Prepares the backend on `device`, or on a device of its own when nil. oplat
+// keeps one Device per process, so an app that has one passes it; with nil
+// while another lives, init fails. On failure what was made is released:
+// `destroy` is not needed.
 init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.allocator) -> (err: vg.Error) {
 	b^ = {
 		allocator     = allocator,
