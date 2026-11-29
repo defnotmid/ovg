@@ -85,7 +85,8 @@ Software_Backend :: struct {
 	// source. Each is compiled the first time a run draws with it.
 	programs:  [Sw_Unit][2]Sw_Program_Unit,
 	// The frame's paints, draw states and motions as the shaders read them.
-	paint_rows:  [dynamic][5][4]f32,
+	// The frame's paint rows (Frame.paints), for one render.
+	paint_rows:  [][5][4]f32,
 	state_rows:  [dynamic][5][4]f32,
 	motion_rows: [dynamic]Shader_Motion,
 	// A run's groups (Cmd_Draw_Shapes.group), built before its bands: their
@@ -199,7 +200,6 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b.twin_at = make([dynamic]int, allocator)
 	b.velocity = make([dynamic][2]f32, allocator)
 	b.nearness = make([dynamic]f32, allocator)
-	b.paint_rows = make([dynamic][5][4]f32, allocator)
 	b.state_rows = make([dynamic][5][4]f32, allocator)
 	b.motion_rows = make([dynamic]Shader_Motion, allocator)
 	b.group_words = make([dynamic]u32, allocator)
@@ -271,7 +271,6 @@ software_backend_destroy :: proc(b: ^Software_Backend) {
 	delete(b.twin_at)
 	delete(b.velocity)
 	delete(b.nearness)
-	delete(b.paint_rows)
 	delete(b.state_rows)
 	delete(b.motion_rows)
 	delete(b.group_words)
@@ -494,10 +493,7 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 	}
 	sw_glyph_frame(b, len(frame.shapes))
 	// The paints, states and motions as the shaders read them, once a frame.
-	resize(&b.paint_rows, len(frame.paints))
-	for p, i in frame.paints {
-		b.paint_rows[i] = pack_paint_row(p)
-	}
+	b.paint_rows = frame.paints
 	resize(&b.state_rows, len(frame.draw_states))
 	for d, i in frame.draw_states {
 		b.state_rows[i] = pack_draw_state(d)

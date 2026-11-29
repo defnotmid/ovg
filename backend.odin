@@ -71,6 +71,7 @@ Shader_Type :: enum u8 {
 // draws, in drawing coordinates, whatever a draw's scissor, clip and
 // opacity (its `Draw_State`). The shape shaders read it as five vec4
 // (`pack_paint_row`, docs/scene.md step 4b).
+@(private)
 Params :: struct {
 	// Drawing coordinates into the paint's own space: an image's units
 	// (0 to `extent`), a linear gradient's t along x, a radial or conic
@@ -100,6 +101,7 @@ Params :: struct {
 	image_lod:   f32,
 }
 
+@(private)
 default_params :: proc "contextless" () -> Params {
 	return {}
 }
@@ -116,6 +118,7 @@ PAINT_FLAG_RADIAL :: 13
 // part (row 0), its translation, flags and mip level (row 1), the inner
 // and outer colours (rows 2-3), and a radial gradient's radii and focal
 // centre or an image's size (row 4).
+@(private)
 pack_paint_row :: proc "contextless" (p: Params) -> (out: [5][4]f32) {
 	m := p.paint_mat
 	flags := u32(p.shader_type) | u32(p.tex_type) << PAINT_FLAG_TEX | u32(p.spread) << PAINT_FLAG_SPREAD | u32(p.focal) << PAINT_FLAG_FOCAL | u32(p.radial) << PAINT_FLAG_RADIAL
@@ -423,7 +426,8 @@ Command :: struct {
 
 // Everything one `flush` hands to the backend.
 Frame :: struct {
-	paints:    []Params,
+	// Paint rows as the shaders read them (pack_paint_row).
+	paints:    [][5][4]f32,
 	draw_states: []Draw_State,
 	commands:  []Command,
 	// Uniform blocks of program runs (`Program_Run.uniforms`).

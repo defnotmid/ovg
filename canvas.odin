@@ -37,7 +37,7 @@ Recorder :: struct {
 	image_bounded:         bool,
 	states:                [dynamic]State,
 	commands:              [dynamic]Command,
-	paints:                [dynamic]Params,
+	paints:                [dynamic][5][4]f32,
 	// The draws' states (Draw_State), row 0 none: a run of shape draws
 	// under one state shares a row.
 	draw_states:           [dynamic]Draw_State,
@@ -98,7 +98,7 @@ canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator
 		backend         = backend,
 		states          = make([dynamic]State, allocator),
 		commands        = make([dynamic]Command, allocator),
-		paints          = make([dynamic]Params, allocator),
+		paints          = make([dynamic][5][4]f32, allocator),
 		draw_states     = make([dynamic]Draw_State, allocator),
 		shapes          = make([dynamic]Shape_Instance, allocator),
 		shape_words     = make([dynamic]u32, allocator),
@@ -761,34 +761,17 @@ paint_opaque :: proc(c: ^Recorder, paint: Paint) -> bool {
 // Whether every colour `paint` gives is opaque (an image's may not be).
 @(private)
 flavor_opaque :: proc(paint: Paint) -> bool {
-	opaque :: proc(gc: Gradient_Colors) -> bool {
-		switch g in gc {
-		case Two_Stop_Gradient:
-			return g.start_color.a >= 1 && g.end_color.a >= 1
-		case Multi_Stop_Gradient:
-			if g.tint < 1 {
-				return false
-			}
-			for s in g.stops {
-				if s.color.a < 1 {
-					return false
-				}
-			}
-			return true
-		}
-		return false
-	}
 	switch f in paint.flavor {
 	case Paint_Color:
 		return f.a >= 1
 	case Paint_Image:
 		return false
 	case Paint_Linear_Gradient:
-		return opaque(f.colors)
+		return gradient_opaque(f.colors)
 	case Paint_Radial_Gradient:
-		return opaque(f.colors)
+		return gradient_opaque(f.colors)
 	case Paint_Conic_Gradient:
-		return opaque(f.colors)
+		return gradient_opaque(f.colors)
 	}
 	return false
 }
@@ -817,15 +800,55 @@ rec_paint_row :: proc(c: ^Recorder, paint: Paint, t: Transform2D) -> Paint_Row {
 	cmd: Command
 	attach_paint_image(c, &cmd, &flavor)
 	params := params_from_paint(&c.images, paint_space(paint, t), &flavor)
-	if c.image_bounded && params.shader_type == .Fill_Image {
-		params.shader_type = .Fill_Image_Bounded
-	}
-	if l, read := c.image_luminance.?; read && params.shader_type == .Fill_Image {
-		params.shader_type = .Fill_Image_Luminance
-		params.tex_type = 1 if l == .Pdf else 0
-	}
+	params_image_read(c, &params)
 	params.spread = u8(paint.spread) | transmute(u8)paint.gradient_clip << 2
 	return {add_paint(c, params), cmd.image, true}
+}
+
+// An image paint read as the recorder reads images now: covering only
+// where it isn't transparent (a bounded composite), or as luminance (a
+// mask's read).
+@(private)
+params_image_read :: proc "contextless" (c: ^Recorder, p: ^Params) {
+	if c.image_bounded && p.shader_type == .Fill_Image {
+		p.shader_type = .Fill_Image_Bounded
+	}
+	if l, read := c.image_luminance.?; read && p.shader_type == .Fill_Image {
+		p.shader_type = .Fill_Image_Luminance
+		p.tex_type = 1 if l == .Pdf else 0
+	}
+}
+
+// The ramp image a gradient's colours sample (more than two stops), or
+// none.
+@(private)
+gradient_ramp :: proc(c: ^Recorder, colors: Gradient_Colors) -> Image_Id {
+	if ms, ok := colors.(Multi_Stop_Gradient); ok {
+		if id, err := gradient_store_lookup_or_add(&c.gradients, ms, &c.images); err == nil {
+			return id
+		}
+	}
+	return {}
+}
+
+// Whether every colour of a gradient is opaque.
+@(private)
+gradient_opaque :: proc "contextless" (gc: Gradient_Colors) -> bool {
+	switch g in gc {
+	case Two_Stop_Gradient:
+		return g.start_color.a >= 1 && g.end_color.a >= 1
+	case Multi_Stop_Gradient:
+		if g.tint < 1 {
+			return false
+		}
+		for s in g.stops {
+			if s.color.a < 1 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // The command a draw of paint row `p` takes under the current state: its
@@ -1005,7 +1028,7 @@ rec_stroke_path :: proc(c: ^Recorder, p: ^Path, paint: Paint, row := Paint_Row{}
 // Adds a paint row to the frame and returns its index.
 @(private)
 add_paint :: proc(c: ^Recorder, params: Params) -> u32 {
-	append(&c.paints, params)
+	append(&c.paints, pack_paint_row(params))
 	return u32(len(c.paints) - 1)
 }
 
@@ -1138,7 +1161,7 @@ Recorded_Frame :: struct {
 	width:       u32,
 	height:      u32,
 	dpi:         f32,
-	paints:      [dynamic]Params,
+	paints:      [dynamic][5][4]f32,
 	draw_states: [dynamic]Draw_State,
 	commands:    [dynamic]Command,
 	bytes:       [dynamic]u8,
@@ -1218,84 +1241,122 @@ screenshot :: proc(c: ^Recorder, allocator := context.allocator) -> (Screenshot,
 // ---- shader parameters ------------------------------------------------------------
 
 // A paint as its row's fields (Params), from the paint and the transform
-// from its space to drawing coordinates. Each kind's normalisation goes
-// into the matrix where that is exact: a linear gradient's t is x. An
-// image keeps its size apart, so a 1:1 image's matrix is whole numbers
-// (sw_texel_map compares them).
+// from its space to drawing coordinates (params_* by kind, which a Scene
+// paint's row is made with too). Each kind's normalisation goes into the
+// matrix where that is exact: a linear gradient's t is x. An image keeps
+// its size apart, so a 1:1 image's matrix is whole numbers (sw_texel_map
+// compares them).
 params_from_paint :: proc(images: ^Image_Store, global_transform: Transform2D, flavor: ^Paint_Flavor) -> Params {
-	p := default_params()
-	inv := TRANSFORM_IDENTITY
 	switch f in flavor {
 	case Paint_Color:
-		pm := color_to_array(premultiplied(f))
-		p.inner_col = pm
-		p.outer_col = pm
-		p.shader_type = .Fill_Color
+		return params_color(f)
 	case Paint_Image:
-		info, ok := image_store_info(images, f.id)
-		if !ok {
-			return p
-		}
-		p.extent = {f.width, f.height}
-		pm := color_to_array(premultiplied(f.tint))
-		p.inner_col = pm
-		p.outer_col = pm
-		t := transform_rotation(f.angle)
-		t[4] += f.x
-		t[5] += f.y
-		t = transform_multiply(t, global_transform)
-		if .Flip_Y in info.flags {
-			m := transform_multiply(transform_translation(0, f.height * 0.5), t)
-			m = transform_multiply(transform_scaling(1, -1), m)
-			m = transform_multiply(transform_translation(0, -f.height * 0.5), m)
-			inv = transform_inverse(m)
-		} else {
-			inv = transform_inverse(t)
-		}
-		p.shader_type = .Fill_Image
-		p.tex_type = u8(tex_type_for(info))
-		// Level 0's texels a pixel's step moves by, along x and along y.
-		sx, sy := f32(info.width) / f.width, f32(info.height) / f.height
-		step := max(inv[0] * inv[0] * sx * sx + inv[1] * inv[1] * sy * sy, inv[2] * inv[2] * sx * sx + inv[3] * inv[3] * sy * sy)
-		p.image_lod = 0.5 * math.log2(step) if step > 1 else 0
+		return params_image(images, f.id, {f.x, f.y}, {f.width, f.height}, f.angle, f.tint, global_transform)
 	case Paint_Linear_Gradient:
-		// t = 0 at the start and 1 at the end, along the line between
-		// them: (q - start) . dir / d in paint units q. A gradient shorter
-		// than 1e-4 units steps across its start along y, its step at
-		// least 1e-6 units, so that no division is by 0.
-		dx := f.end.x - f.start.x
-		dy := f.end.y - f.start.y
-		d := math.hypot(dx, dy)
-		if d > 0.0001 {
-			dx /= d
-			dy /= d
-		} else {
-			dx, dy = 0, 1
-		}
-		step := max(d, 1e-6)
-		to_t := Transform2D{dx / step, 0, dy / step, 0, 0.5 - (dx * f.start.x + dy * f.start.y + d * 0.5) / step, 0}
-		inv = transform_multiply(transform_inverse(global_transform), to_t)
-		apply_gradient_colors(&p, f.colors, false)
+		return params_linear(f.start, f.end, f.colors, global_transform)
 	case Paint_Radial_Gradient:
-		t := transform_translation(f.center.x, f.center.y)
-		inv = transform_inverse(transform_multiply(t, global_transform))
-		if f.focal != {} || f.in_radius > f.out_radius {
-			p.focal = true
-			p.radii = {f.out_radius, f.in_radius}
-			p.focal_at = f.focal
-		} else {
-			// t = (|q| - in) / (out - in), the width at least 1e-6 units.
-			width := max(f.out_radius - f.in_radius, 1e-6)
-			p.radial = true
-			p.radii = {(f.in_radius + f.out_radius) * 0.5 - width * 0.5, width}
-		}
-		apply_gradient_colors(&p, f.colors, false)
+		return params_radial(f.center, f.in_radius, f.out_radius, f.focal, f.colors, global_transform)
 	case Paint_Conic_Gradient:
-		t := transform_translation(f.center.x, f.center.y)
-		inv = transform_inverse(transform_multiply(t, global_transform))
-		apply_gradient_colors(&p, f.colors, true)
+		return params_conic(f.center, f.colors, global_transform)
 	}
+	return default_params()
+}
+
+@(private)
+params_color :: proc "contextless" (color: Color) -> Params {
+	p := default_params()
+	pm := color_to_array(premultiplied(color))
+	p.inner_col = pm
+	p.outer_col = pm
+	p.shader_type = .Fill_Color
+	p.paint_mat = TRANSFORM_IDENTITY
+	return p
+}
+
+// An image spanning `size` with its top-left at `at`, turned by `angle`
+// about it, tinted (straight alpha), under `global`.
+@(private)
+params_image :: proc(images: ^Image_Store, id: Image_Id, at, size: Vec2, angle: f32, tint: Color, global: Transform2D) -> Params {
+	p := default_params()
+	info, ok := image_store_info(images, id)
+	if !ok {
+		return p
+	}
+	p.extent = size
+	pm := color_to_array(premultiplied(tint))
+	p.inner_col = pm
+	p.outer_col = pm
+	t := transform_rotation(angle)
+	t[4] += at.x
+	t[5] += at.y
+	t = transform_multiply(t, global)
+	inv: Transform2D
+	if .Flip_Y in info.flags {
+		m := transform_multiply(transform_translation(0, size.y * 0.5), t)
+		m = transform_multiply(transform_scaling(1, -1), m)
+		m = transform_multiply(transform_translation(0, -size.y * 0.5), m)
+		inv = transform_inverse(m)
+	} else {
+		inv = transform_inverse(t)
+	}
+	p.shader_type = .Fill_Image
+	p.tex_type = u8(tex_type_for(info))
+	// Level 0's texels a pixel's step moves by, along x and along y.
+	sx, sy := f32(info.width) / size.x, f32(info.height) / size.y
+	step := max(inv[0] * inv[0] * sx * sx + inv[1] * inv[1] * sy * sy, inv[2] * inv[2] * sx * sx + inv[3] * inv[3] * sy * sy)
+	p.image_lod = 0.5 * math.log2(step) if step > 1 else 0
 	p.paint_mat = inv
+	return p
+}
+
+// t = 0 at `start` and 1 at `end`, along the line between them: (q -
+// start) . dir / d in paint units q. A gradient shorter than 1e-4 units
+// steps across its start along y, its step at least 1e-6 units, so that no
+// division is by 0.
+@(private)
+params_linear :: proc "contextless" (start, end: Vec2, colors: Gradient_Colors, global: Transform2D) -> Params {
+	p := default_params()
+	dx := end.x - start.x
+	dy := end.y - start.y
+	d := math.hypot(dx, dy)
+	if d > 0.0001 {
+		dx /= d
+		dy /= d
+	} else {
+		dx, dy = 0, 1
+	}
+	step := max(d, 1e-6)
+	to_t := Transform2D{dx / step, 0, dy / step, 0, 0.5 - (dx * start.x + dy * start.y + d * 0.5) / step, 0}
+	p.paint_mat = transform_multiply(transform_inverse(global), to_t)
+	apply_gradient_colors(&p, colors, false)
+	return p
+}
+
+// About `center`: a two-point gradient when `focal` is off it or the inner
+// radius passes the outer, else t = (|q| - in) / (out - in), the width at
+// least 1e-6 units.
+@(private)
+params_radial :: proc "contextless" (center: Vec2, in_radius, out_radius: f32, focal: Vec2, colors: Gradient_Colors, global: Transform2D) -> Params {
+	p := default_params()
+	p.paint_mat = transform_inverse(transform_multiply(transform_translation(center.x, center.y), global))
+	if focal != {} || in_radius > out_radius {
+		p.focal = true
+		p.radii = {out_radius, in_radius}
+		p.focal_at = focal
+	} else {
+		width := max(out_radius - in_radius, 1e-6)
+		p.radial = true
+		p.radii = {(in_radius + out_radius) * 0.5 - width * 0.5, width}
+	}
+	apply_gradient_colors(&p, colors, false)
+	return p
+}
+
+@(private)
+params_conic :: proc "contextless" (center: Vec2, colors: Gradient_Colors, global: Transform2D) -> Params {
+	p := default_params()
+	p.paint_mat = transform_inverse(transform_multiply(transform_translation(center.x, center.y), global))
+	apply_gradient_colors(&p, colors, true)
 	return p
 }
 

@@ -125,16 +125,77 @@ Scene_Paint_Row :: struct {
 }
 
 // Scene paint `id`'s row: made once in each mode a record draws it in, in
-// drawing coordinates (the Scene's transform onto the base, no draw's
-// transform between), then named by every draw of it.
+// drawing coordinates (the Scene's transform onto the base), from the
+// Scene paint itself, then named by every draw of it.
 @(private)
 scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_Id) -> Scene_Paint_Row {
 	e := &r.paint_rows[id - 1]
 	if e.mode != r.mode {
-		p := scene_canvas_paint(r, s, id, TRANSFORM_IDENTITY)
-		e^ = {rec_paint_row(c, p, TRANSFORM_IDENTITY), r.mode, flavor_opaque(p)}
+		p, image, opaque := scene_paint_params(r, c, s, id)
+		params_image_read(c, &p)
+		e^ = {{add_paint(c, p), image, true}, r.mode, opaque}
 	}
 	return e^
+}
+
+// Scene paint `id`'s row fields in the current mode, the image its draws
+// sample (an image, a tile, a gradient's ramp) and whether its colours are
+// all opaque. The shape pass paints white; an uncoloured cell's paints are
+// white too, an image keeping its alpha (a stencil).
+@(private = "file")
+scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Recorder, s: ^Scene, id: Paint_Id) -> (p: Params, image: Image_Id, opaque: bool) {
+	space :: proc "contextless" (r: ^Scene_Renderer, s: ^Scene, t: Transform_Id) -> Transform2D {
+		return transform_multiply(s.transforms[t - 1], r.base)
+	}
+	image_row :: proc(r: ^Scene_Renderer, c: ^Recorder, img: Scene_Image_Id, tint: Color, t: Transform2D) -> (Params, Image_Id) {
+		size := r.sizes[img - 1]
+		id := r.images[img - 1]
+		return params_image(&c.images, id, {}, {f32(size.x), f32(size.y)}, 0, tint, t), id
+	}
+	white := Color{1, 1, 1, 1}
+	if r.shape_pass {
+		return params_color(white), {}, true
+	}
+	if r.white {
+		if ip, is_image := s.paints[id - 1].(Scene_Image_Paint); is_image {
+			p, image = image_row(r, c, ip.image, white, space(r, s, ip.transform))
+			return p, image, false
+		}
+		return params_color(white), {}, true
+	}
+	switch v in s.paints[id - 1] {
+	case Scene_Solid:
+		color := scene_color(v.color)
+		return params_color(color), {}, color.a >= 1
+	case Scene_Linear:
+		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
+		p = params_linear(v.start, v.end, colors, space(r, s, v.transform))
+		p.spread = u8(v.spread) | transmute(u8)v.clip << 2
+		return p, gradient_ramp(c, colors), gradient_opaque(colors)
+	case Scene_Radial:
+		// The circles as the Scene has them: a focal circle outside the
+		// outer one makes a cone (PDF); SVG's move of the focal point onto
+		// the edge is its importer's, made before the Scene.
+		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
+		p = params_radial(v.center, v.focal_r, v.radius, v.focal - v.center, colors, space(r, s, v.transform))
+		p.spread = u8(v.spread) | transmute(u8)v.clip << 2
+		return p, gradient_ramp(c, colors), gradient_opaque(colors)
+	case Scene_Conic:
+		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
+		// The start angle: turned about the centre in paint space.
+		turn := transform_multiply(transform_multiply(transform_translation(-v.center.x, -v.center.y), transform_rotation(v.angle)), transform_translation(v.center.x, v.center.y))
+		return params_conic(v.center, colors, transform_multiply(turn, space(r, s, v.transform))), gradient_ramp(c, colors), gradient_opaque(colors)
+	case Scene_Image_Paint:
+		p, image = image_row(r, c, v.image, scene_color(v.tint), space(r, s, v.transform))
+		return p, image, false
+	case Scene_Pattern_Paint:
+		// The tile repeating, from its pixels to where it's painted; an
+		// uncoloured cell's coverage tinted.
+		t := r.tiles[v.pattern - 1]
+		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else white
+		return params_image(&c.images, t.image, {}, {f32(t.size.x), f32(t.size.y)}, 0, tint, transform_multiply(t.to_space, r.base)), t.image, false
+	}
+	return params_color({}), {}, false
 }
 
 // Starts a mode whose paints differ from the current one's; returns the

@@ -1024,10 +1024,12 @@ when it goes.
   `^Recorder` through it (state, images, programs, `screenshot`): with the
   drawing calls gone the Recorder is the package's own and those take a
   `^Canvas`.
-- `scene_canvas_paint` and `rec_paint_row` from a canvas `Paint`: a Scene
-  paint turned into a canvas paint to make its row. Rows are made from the
-  `Scene_Paint` itself.
-- `Params` packing on the canvas side: `Frame.paints` holds packed rows.
+- `scene_canvas_paint`, a Scene paint turned into a canvas paint, now
+  only for the recorder calls that take one (markers, a glyph run's tint
+  and its bounds' fill: step 6.2), and `rec_paint_row` and
+  `params_from_paint`, which make rows from canvas paints, for the layer
+  stack's own draws (step 6.3). A Scene paint's row is made from the
+  `Scene_Paint` itself (`scene_paint_params`, by kind as `params_*`).
 - The software backend's pattern matching for its direct cases
   (`sw_match_blit_image`, `sw_fill_solid`'s checks), read from the Scene's
   paints and transforms instead.
@@ -1049,7 +1051,9 @@ when it goes.
   Scene itself; its per-page shape building. Its decoding of images at
   about the drawn size stays, so a huge scan is never held whole.
 
-**Gone:** the 14-vector paint row (step 4b: 5 vectors, quads' blocks of
+**Gone:** `Params` as the frame's paints and public type (step 6.1:
+`Frame.paints` and `Recorded_Frame.paints` hold packed rows, packed once
+when the row is made), the 14-vector paint row (step 4b: 5 vectors, quads' blocks of
 their own), `Layer_Params.clip_path` and `clip_rule` (v0.1.16),
 `set_composite_blend_func`/`_separate`, box gradients, `rec_*` slots
 (`Paint_Slot` on the Recorder), `scene_record` and `Scene_Renderer` as

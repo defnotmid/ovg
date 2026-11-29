@@ -172,10 +172,7 @@ sdl_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 	}
 	if paint_count > 0 {
 		if rows := ([^][4]f32)(stream_map(b, &b.paint_stream, paint_count)); rows != nil {
-			paints := ([^][5][4]f32)(rows)
-			for params, i in frame.paints {
-				paints[i] = vg.pack_paint_row(params)
-			}
+			copy(([^][5][4]f32)(rows)[:len(frame.paints)], frame.paints)
 			copy(rows[len(frame.paints) * 5:paint_count], b.quads[:])
 			stream_commit(b, &b.paint_stream, copy_pass, paint_count * size_of([4]f32))
 		} else {
