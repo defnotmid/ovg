@@ -98,12 +98,13 @@ Software_Backend :: struct {
 	groups:        [dynamic]Sw_Group,
 	group_of:      [dynamic]i32,
 	group_grid:    Group_Grid_Scratch,
-	// A run's fills' pieces in drawing coordinates, built before its bands
-	// (sw_build_pieces) for sw_coverage: each piece monotone in y, and per
-	// instance (piece_at: its first row in piece_rows, max(u32) for none),
-	// the pieces each band it reaches reads: band piece_band0 + j's are
-	// piece_list[piece_rows[at + j]:piece_rows[at + j + 1]].
-	pieces:        [dynamic]Sw_Piece,
+	// Which of a run's fills' pieces each band reads, listed before its
+	// bands (sw_build_pieces) for sw_coverage: per instance (piece_at: its
+	// first row in piece_rows, max(u32) for none), band piece_band0 + j's
+	// are piece_list[piece_rows[at + j]:piece_rows[at + j + 1]], each the
+	// word offset of a piece in the instance's words. A band maps the
+	// pieces it reads to drawing coordinates as it accumulates them, so the
+	// run holds no copy of its shapes' pieces.
 	piece_at:      [dynamic]u32,
 	piece_band0:   [dynamic]i32,
 	// The grids of fills recorded as pieces alone (cv.pieces_append) that the
@@ -208,7 +209,6 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b.groups = make([dynamic]Sw_Group, allocator)
 	b.group_of = make([dynamic]i32, allocator)
 	b.group_grid = {make([dynamic]Bounds, allocator), make([dynamic][4]i32, allocator), make([dynamic]u32, allocator)}
-	b.pieces = make([dynamic]Sw_Piece, allocator)
 	b.piece_at = make([dynamic]u32, allocator)
 	b.piece_band0 = make([dynamic]i32, allocator)
 	b.grid_at = make([dynamic]Range, allocator)
@@ -279,7 +279,6 @@ software_backend_destroy :: proc(b: ^Software_Backend) {
 	delete(b.groups)
 	delete(b.group_of)
 	group_grid_scratch_destroy(&b.group_grid)
-	delete(b.pieces)
 	delete(b.piece_at)
 	delete(b.piece_band0)
 	delete(b.grid_at)
@@ -1129,20 +1128,22 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 			if px[0] >= px[2] || px[1] >= px[3] {
 				continue
 			}
-			if sw_fill_solid(lanes, &r, b, run.images, cmd, it.inst, inst, px, band) {
+			words := instance_words(inst, frame.shape_words)
+			if sw_fill_solid(lanes, &r, b, run.images, cmd, it.inst, inst, words, px, band) {
 				continue
 			}
-			words := instance_words(inst, frame.shape_words)
 			if sw_blit_image(b, run.images, cmd, &r, it.inst, inst, words, px) {
 				continue
 			}
+			// The shader reads a grid built for it, where there is one.
+			shader_words := words
 			if g := b.grid_at[it.inst]; g.count > 0 {
-				words = b.grid_words[g.start:][:g.count]
+				shader_words = b.grid_words[g.start:][:g.count]
 			}
 			unit := Sw_Unit.Shape_Box if inst.transform[1] == 0 && inst.transform[2] == 0 else .Shape
 			uv, data := shader_instance_inputs(inst, 0)
 			data.w = it.inst
-			buffers := [5][]u32{paints, words, nil, states, slice.reinterpret([]u32, b.motion_rows[:])}
+			buffers := [5][]u32{paints, shader_words, nil, states, slice.reinterpret([]u32, b.motion_rows[:])}
 			prog := b.programs[unit][motion]
 			to_rc := transform_inverse(inst.transform)
 			uniforms := sw_shape_uniforms(prog, to_rc, uv, data, inst.state)
@@ -1150,7 +1151,7 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 			// shaded where it covers: at coverage 1, scaled by the pixel's (the
 			// paint's colour and motion are linear in it). An aliased fill's
 			// partly covered quads take the shader's winding test.
-			if !sw_coverage(lanes, b, it.inst, inst, px, band) {
+			if !sw_coverage(lanes, b, it.inst, inst, words, px, band) {
 				sw_shade_rect(lanes, &r, prog, px, uniforms[:], buffers[:], textures[:])
 				continue
 			}
@@ -1894,22 +1895,13 @@ sw_ceil :: #force_inline proc "contextless" (x: f32) -> i32 {
 	return i + 1 if f32(i) < x else i
 }
 
-// The pixel rows whose footprints reach a piece's rows.
-@(private = "file")
-sw_piece_rows :: #force_inline proc "contextless" (p: Sw_Piece) -> (y0, y1: i32) {
-	ya, yb := p.c.y, p.a.y + p.b.y + p.c.y
-	return sw_floor(min(ya, yb) - SW_EPS), sw_ceil(max(ya, yb) + SW_EPS)
-}
-
-// The run's fills' pieces for sw_coverage, once a run instead of once a
-// band: each instance's pieces mapped to drawing coordinates and split
-// where y turns (`pieces`), then listed by the bands whose rows their
-// footprints reach, counted and then placed (`piece_rows`, `piece_list`).
+// The run's fills' pieces for sw_coverage, listed once a run by the bands
+// whose rows their footprints reach (the box of their points in drawing
+// coordinates), counted and then placed (`piece_rows`, `piece_list`).
 @(private = "file")
 sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 	b := run.b
 	frame := run.frame
-	clear(&b.pieces)
 	clear(&b.piece_rows)
 	clear(&b.piece_list)
 	clear(&b.grid_words)
@@ -1954,8 +1946,9 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 			if !needs_pieces {
 				continue
 			}
-			first := len(b.pieces)
-			sw_append_pieces(&b.pieces, inst, words)
+			t := inst.transform
+			first := int(words[6])
+			end := first + 6 * sw_piece_count(words)
 			band0 := int(y0 - run.origin.y) / SW_BAND_ROWS
 			band1 := int(y1 - 1 - run.origin.y) / SW_BAND_ROWS
 			nb := band1 - band0 + 1
@@ -1980,8 +1973,13 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 						rows[j] = rows[j - 1]
 					}
 				}
-				for p, k in b.pieces[first:] {
-					py0, py1 := sw_piece_rows(p)
+				for w := first; w < end; w += 6 {
+					f := slice.reinterpret([]f32, words[w:w + 6])
+					fy0 := t[1] * f[0] + t[3] * f[1] + t[5]
+					fy1 := t[1] * f[2] + t[3] * f[3] + t[5]
+					fy2 := t[1] * f[4] + t[3] * f[5] + t[5]
+					py0 := sw_floor(min(fy0, fy1, fy2) - SW_EPS)
+					py1 := sw_ceil(max(fy0, fy1, fy2) + SW_EPS)
 					if py1 <= y0 || py0 >= y1 {
 						continue
 					}
@@ -1989,7 +1987,7 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 					j1 := (min(int(py1), int(y1)) - 1 - int(run.origin.y)) / SW_BAND_ROWS - band0
 					for j in max(j0, 0) ..= min(j1, nb - 1) {
 						if fill {
-							b.piece_list[rows[j + 1]] = u32(first + k)
+							b.piece_list[rows[j + 1]] = u32(w)
 							rows[j + 1] += 1
 						} else {
 							rows[j + 1] += 1
@@ -2016,61 +2014,59 @@ sw_piece_count :: proc "contextless" (words: []u32) -> int {
 // coordinates, split where y turns into pieces on [0, 1]. Nearly-flat curves
 // collapse to straight segments (a == 0) so accumulation skips solving roots.
 @(private = "file")
-sw_append_pieces :: proc(pieces: ^$T, inst: Shape_Instance, words: []u32) {
-	t := inst.transform
+sw_append_pieces :: proc(pieces: ^Sw_Piece_Grid, inst: Shape_Instance, words: []u32) {
 	first := int(words[6])
 	for at := first; at < first + 6 * sw_piece_count(words); at += 6 {
-		f := slice.reinterpret([]f32, words[at:at + 6])
-		p1 := transform_point(t, f[0], f[1])
-		p2 := transform_point(t, f[2], f[3])
-		p3 := transform_point(t, f[4], f[5])
-		a := p1 - 2 * p2 + p3
-		// Max chord deviation of P(t) = a t^2 + b t + c on [0, 1] is |a|/4.
-		if max(abs(a.x), abs(a.y)) <= 1.0 / 256 {
-			if p1.y != p3.y {
-				sw_piece_out(pieces, Sw_Piece{{}, p3 - p1, p1})
-			}
-			continue
-		}
-		b := 2 * (p2 - p1)
-		if a.y != 0 {
-			if s := -b.y / (2 * a.y); s > 0 && s < 1 {
-				q0 := p1 + s * (p2 - p1)
-				q1 := p2 + s * (p3 - p2)
-				pm := q0 + s * (q1 - q0)
-				// Both halves keep exact y-monotonicity at the split point.
-				q0.y = pm.y
-				q1.y = pm.y
-				if p1.y != pm.y {
-					sw_piece_out(pieces, Sw_Piece{p1 - 2 * q0 + pm, 2 * (q0 - p1), p1})
-				}
-				if pm.y != p3.y {
-					sw_piece_out(pieces, Sw_Piece{pm - 2 * q1 + p3, 2 * (q1 - pm), pm})
-				}
-				continue
-			}
-		}
-		if p1.y != p3.y {
-			sw_piece_out(pieces, Sw_Piece{a, b, p1})
-		}
+		sw_piece_emit(pieces, inst.transform, words, at)
 	}
 }
 
-// Where sw_append_pieces puts each piece: a list, or straight into a grid's
-// accumulation (a glyph table entry's).
+// The piece at word `at` of `words` under `t`, as sw_append_pieces maps
+// each.
+@(private = "file")
+sw_piece_emit :: #force_inline proc(pieces: ^Sw_Piece_Grid, t: Transform2D, words: []u32, at: int) {
+	f := slice.reinterpret([]f32, words[at:at + 6])
+	p1 := transform_point(t, f[0], f[1])
+	p2 := transform_point(t, f[2], f[3])
+	p3 := transform_point(t, f[4], f[5])
+	a := p1 - 2 * p2 + p3
+	// Max chord deviation of P(t) = a t^2 + b t + c on [0, 1] is |a|/4.
+	if max(abs(a.x), abs(a.y)) <= 1.0 / 256 {
+		if p1.y != p3.y {
+			sw_piece_accumulate(pieces, Sw_Piece{{}, p3 - p1, p1})
+		}
+		return
+	}
+	b := 2 * (p2 - p1)
+	if a.y != 0 {
+		if s := -b.y / (2 * a.y); s > 0 && s < 1 {
+			q0 := p1 + s * (p2 - p1)
+			q1 := p2 + s * (p3 - p2)
+			pm := q0 + s * (q1 - q0)
+			// Both halves keep exact y-monotonicity at the split point.
+			q0.y = pm.y
+			q1.y = pm.y
+			if p1.y != pm.y {
+				sw_piece_accumulate(pieces, Sw_Piece{p1 - 2 * q0 + pm, 2 * (q0 - p1), p1})
+			}
+			if pm.y != p3.y {
+				sw_piece_accumulate(pieces, Sw_Piece{pm - 2 * q1 + p3, 2 * (q1 - pm), pm})
+			}
+			return
+		}
+	}
+	if p1.y != p3.y {
+		sw_piece_accumulate(pieces, Sw_Piece{a, b, p1})
+	}
+}
+
+// Where sw_append_pieces accumulates each piece: a band's grid, or a glyph
+// table entry's.
 @(private = "file")
 Sw_Piece_Grid :: struct {
 	cov:            []f32,
 	gx, gy:         f32,
 	w, h, stride:   int,
-}
-
-@(private = "file")
-sw_piece_out :: proc{sw_piece_append, sw_piece_accumulate}
-
-@(private = "file")
-sw_piece_append :: #force_inline proc(pieces: ^[dynamic]Sw_Piece, p: Sw_Piece) {
-	append(pieces, p)
 }
 
 @(private = "file")
@@ -2178,12 +2174,12 @@ sw_accumulate_line :: #force_inline proc "contextless" (cov: []f32, x0, y0, dx, 
 // `w x h` starting at drawing coordinates `(gx, gy)`, with `stride` floats per
 // row (`stride >= w + 1`).
 @(private = "file")
-sw_accumulate_pieces :: proc(L: ^Sw_Lanes, b: ^Software_Backend, list: []u32, gx, gy: i32, w, h, stride: int) {
+sw_accumulate_pieces :: proc(L: ^Sw_Lanes, words: []u32, t: Transform2D, list: []u32, gx, gy: i32, w, h, stride: int) {
 	resize(&L.cov, stride * h)
 	slice.zero(L.cov[:])
-	fgx, fgy := f32(gx), f32(gy)
-	for k in list {
-		sw_accumulate_piece(L.cov[:], b.pieces[k], fgx, fgy, w, h, stride)
+	g := Sw_Piece_Grid{L.cov[:], f32(gx), f32(gy), w, h, stride}
+	for at in list {
+		sw_piece_emit(&g, t, words, int(at))
 	}
 }
 
@@ -2763,7 +2759,7 @@ sw_can_fill_solid :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Comma
 // spans and fills interior full-coverage spans without running the shader or
 // building 2x2 quad lists. False when the instance must fall back.
 @(private = "file")
-sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^Image_Store, cmd: Command, i: u32, inst: Shape_Instance, px: [4]i32, band: int) -> bool {
+sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^Image_Store, cmd: Command, i: u32, inst: Shape_Instance, words: []u32, px: [4]i32, band: int) -> bool {
 	if b.no_fast_paths || r.target.format != .RGBA8 || r.target.pixels == nil {
 		return false
 	}
@@ -2833,7 +2829,7 @@ sw_fill_solid :: proc(L: ^Sw_Lanes, r: ^Raster, b: ^Software_Backend, images: ^I
 	} else {
 		at := int(b.piece_at[i]) + band - int(b.piece_band0[i])
 		list := b.piece_list[b.piece_rows[at]:b.piece_rows[at + 1]]
-		sw_accumulate_pieces(L, b, list, x0, y0, w, h, stride)
+		sw_accumulate_pieces(L, words, inst.transform, list, x0, y0, w, h, stride)
 	}
 
 	// Base premultiplied color times the opacity, scaled by
@@ -3244,7 +3240,7 @@ sw_solve_monotone :: proc "contextless" (a, b, c, sa, sb, ya, yb, v: f32) -> f32
 // working out nothing, when the instance has no pieces (sw_build_pieces) or
 // the band more pieces than quads.
 @(private = "file")
-sw_coverage :: proc(L: ^Sw_Lanes, b: ^Software_Backend, i: u32, inst: Shape_Instance, px: [4]i32, band: int) -> bool {
+sw_coverage :: proc(L: ^Sw_Lanes, b: ^Software_Backend, i: u32, inst: Shape_Instance, words: []u32, px: [4]i32, band: int) -> bool {
 	clear(&L.edge)
 	clear(&L.inside)
 	if b.piece_at[i] == max(u32) {
@@ -3262,7 +3258,7 @@ sw_coverage :: proc(L: ^Sw_Lanes, b: ^Software_Backend, i: u32, inst: Shape_Inst
 	w, h := 2 * nqx, 2 * nqy
 	// One more column: a piece's rise past the last cell.
 	stride := w + 1
-	sw_accumulate_pieces(L, b, list, qx0, qy0, w, h, stride)
+	sw_accumulate_pieces(L, words, inst.transform, list, qx0, qy0, w, h, stride)
 	even_odd := inst.rule == .Even_Odd
 	for row in 0 ..< h {
 		acc := L.cov[row * stride:][:stride]
