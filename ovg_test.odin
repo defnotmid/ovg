@@ -965,6 +965,41 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 8, 12), [4]u8{0, 0, 0, 255})
 }
 
+// An inverted mask (a track matte's) is read as its layer composites, as
+// alpha or luminance masks are: no pass of its own over the canvas. It was
+// a transfer table (255 - v) once, which made two canvas-sized images and
+// a filter pass per matte per frame.
+@(test)
+test_inverted_mask_no_pass :: proc(t: ^testing.T) {
+	s: Sw
+	sw_open(&s, 64, 64)
+	defer sw_close(&s)
+	c := &s.canvas
+	p: Path
+	defer path_destroy(&p)
+	layer_push(c, {opacity = 1, mask_alpha = true, mask_invert = true})
+	path_rect(&p, 0, 0, 64, 64)
+	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
+	layer_mask_begin(c)
+	path_reset(&p)
+	path_rect(&p, 0, 0, 32, 64)
+	fill_path(c, &p, paint_color(WHITE))
+	layer_mask_end(c)
+	layer_pop(c)
+	canvas_prepare(c)
+	passes := 0
+	for cmd in c.commands {
+		if _, filter := cmd.type.(Cmd_Filter_Image); filter {
+			passes += 1
+		}
+	}
+	testing.expect_value(t, passes, 0)
+	flush(c)
+	// The left half is masked out, the right half shows.
+	testing.expect_value(t, px(&s, 16, 32), [4]u8{0, 0, 0, 0})
+	testing.expect_value(t, px(&s, 48, 32), [4]u8{255, 0, 0, 255})
+}
+
 // A backdrop blur and a blend layer drawn into a render target (a UI's
 // frame image: oui's and onimite's frosted panels, an SVG's
 // mix-blend-mode) read that image: the draws after them land in it, and

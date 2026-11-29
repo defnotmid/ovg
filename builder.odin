@@ -997,16 +997,7 @@ layer_mask_begin :: proc(c: ^Canvas) {
 		return
 	}
 	layer := &b.opens[n - 1]
-	m := Scene_Mask{read = .Alpha if layer.mask_alpha else .Luminance_Pdf if layer.mask_luminance == .Pdf else .Luminance}
-	if layer.mask_invert {
-		// What the mask covers comes out: its value reversed.
-		lut: [256]u8
-		for i in 0 ..< 256 {
-			lut[i] = u8(255 - i)
-		}
-		append(&b.scene.luts, lut)
-		m.lut = Lut_Id(len(b.scene.luts))
-	}
+	m := Scene_Mask{read = .Alpha if layer.mask_alpha else .Luminance_Pdf if layer.mask_luminance == .Pdf else .Luminance, invert = layer.mask_invert}
 	append(&b.scene.masks, m)
 	id := Mask_Id(len(b.scene.masks))
 	push := &b_seg(b, layer.seg)[layer.at].(Layer_Push)

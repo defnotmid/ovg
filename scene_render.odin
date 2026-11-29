@@ -1137,6 +1137,7 @@ scene_mask_params :: proc "contextless" (s: ^Scene, m: Mask_Id, params: ^Layer_P
 	if m == 0 {
 		return
 	}
+	params.mask_invert = s.masks[m - 1].invert
 	read := s.masks[m - 1].read
 	if s.masks[m - 1].lut != 0 {
 		read = .Alpha

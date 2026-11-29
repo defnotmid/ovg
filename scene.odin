@@ -408,11 +408,15 @@ Scene_Mask_Read :: enum u8 {
 // A draw range outside `main` rendered once into a mask, read by every
 // draw and layer that names it. A luminance mask's group is composited
 // over `backdrop` first (PDF's /BC); `lut` maps the value (PDF's /TR).
+// An inverted mask shows its reader where the mask's value is 0 and hides
+// it where it is 1 (an inverted track matte), read as the reader
+// composites, with no pass of its own.
 Scene_Mask :: struct {
 	draws:    Range,
 	read:     Scene_Mask_Read,
 	backdrop: [4]f32,
 	lut:      Lut_Id,
+	invert:   bool,
 }
 
 // A draw range outside `main` drawn per lattice cell: the cell's transform,
