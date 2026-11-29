@@ -74,7 +74,7 @@ packages:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.0), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.1), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.0), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.14) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.0), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.1), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.0), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.16) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.4); Vulkan 1.3 or Metal 3 at runtime |
 | `ovg/sdlgpu` (GPU backend on SDL_GPU) | `ovg`, `vendor:sdl3`; SDL 3 at runtime (the system library on Linux/macOS, the bundled DLL on Windows) |
