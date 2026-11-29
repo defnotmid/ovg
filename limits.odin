@@ -118,11 +118,6 @@ budget_init :: proc "contextless" (b: ^Budget, limits: ^Limits = nil) {
 	b^ = {limits = limits^ if limits != nil else DEFAULT_LIMITS}
 }
 
-// Starts the running totals over, keeping the limits and what was hit.
-budget_reset :: proc "contextless" (b: ^Budget) {
-	b.used = {}
-}
-
 // Counts `n` more of a `Total` limit; false (and recorded) when that would
 // pass the limit, and nothing is counted.
 budget_take :: #force_inline proc "contextless" (b: ^Budget, l: Limit, n := 1) -> bool {

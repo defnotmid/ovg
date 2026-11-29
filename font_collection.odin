@@ -160,13 +160,6 @@ font_collection_glyph :: proc(c: ^Font_Collection, r: rune, primary: Face_Id) ->
 	return face, Glyph_Index(g)
 }
 
-// The first colour (COLR) face with a glyph for `r`: added faces, then the
-// emoji face; Face_Id{} and 0 when none has one.
-font_collection_emoji_glyph :: proc(c: ^Font_Collection, r: rune) -> (Face_Id, Glyph_Index) {
-	face, g := fc.collection_emoji_glyph(&c.collection, r)
-	return face, Glyph_Index(g)
-}
-
 // The drawing fonts of the face ids made since the last call.
 @(private = "file")
 collection_fonts :: proc(c: ^Font_Collection) {

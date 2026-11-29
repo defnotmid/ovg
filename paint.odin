@@ -157,14 +157,6 @@ Paint :: struct {
 	transform:  Transform2D,
 }
 
-// The transform a paint is evaluated with: its own, then `canvas`.
-paint_space :: proc "contextless" (p: Paint, canvas: Transform2D) -> Transform2D {
-	if p.transform == {} {
-		return canvas
-	}
-	return transform_multiply(p.transform, canvas)
-}
-
 paint_from_flavor :: proc "contextless" (flavor: Paint_Flavor) -> Paint {
 	return {flavor = flavor, anti_alias = true, stroke = DEFAULT_STROKE}
 }
@@ -232,17 +224,4 @@ flavor_mul_alpha :: proc "contextless" (f: ^Paint_Flavor, a: f32) {
 	case Paint_Conic_Gradient:
 		gradient_colors_mul_alpha(&v.colors, a)
 	}
-}
-
-@(private)
-flavor_gradient_colors :: proc "contextless" (f: ^Paint_Flavor) -> ^Gradient_Colors {
-	#partial switch &v in f {
-	case Paint_Linear_Gradient:
-		return &v.colors
-	case Paint_Radial_Gradient:
-		return &v.colors
-	case Paint_Conic_Gradient:
-		return &v.colors
-	}
-	return nil
 }

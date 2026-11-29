@@ -61,7 +61,6 @@ Recorder :: struct {
 	scratch:               Shape_Scratch,
 	// The glyphs a text draw call built into `shape_words`, for a font that
 	// keeps no shapes (frame_glyph); each call clears it.
-	frame_glyphs:          [dynamic]Frame_Glyph,
 	images:                Image_Store,
 	programs:              Slot_Map(Backend_Program),
 	gradients:             Gradient_Store,
@@ -110,7 +109,6 @@ canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator
 		bytes           = make([dynamic]u8, allocator),
 		filters         = make([dynamic]Image_Filter, allocator),
 		runs            = make([dynamic]Program_Run, allocator),
-		frame_glyphs    = make([dynamic]Frame_Glyph, allocator),
 		clips           = make([dynamic]Clip_Record, allocator),
 		clip_body       = make([dynamic]Command, allocator),
 		clip_pool       = make([dynamic]Clip_Image, allocator),
@@ -153,7 +151,6 @@ canvas_destroy :: proc(c: ^Canvas) {
 	delete(c.shapes)
 	delete(c.shape_words)
 	delete(c.motions)
-	delete(c.frame_glyphs)
 	delete(c.clips)
 	path_destroy(&c.clip_contours)
 	delete(c.clip_body)
@@ -244,14 +241,6 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 	state(c).composite_operation = composite_state_from_op(op)
 	state(c).operation = op
 	paint_rows_stale(c)
-}
-
-// Directs subsequent drawing to `target` (`nil` = screen), whose top-left
-// pixel is at `origin` in drawing coordinates. With motion blur the screen
-// keeps the frame's velocity; an image keeps none.
-@(private)
-rec_set_render_target :: proc(c: ^Canvas, target: Render_Target, origin := [2]i32{}) {
-	render_target_set(c, target, origin, target == nil)
 }
 
 // set_render_target, an image keeping a velocity twin with `velocity` (a
@@ -799,12 +788,6 @@ draw_state_make :: proc(c: ^Canvas, alpha: f32) -> (row: u32, rect: Maybe(Rect))
 	}
 	append(&c.draw_states, d)
 	return u32(n), rect
-}
-
-// Device bounds of a shape under `t` (shape units to drawing coordinates),
-// grown by the pixel its edge coverage reaches.
-shape_device_bounds :: proc "contextless" (s: ^Shape, t: Transform2D) -> Bounds {
-	return device_bounds(s.bounds, t, 1)
 }
 
 // The bounds shape words' header holds, in shape units (Shape.bounds).

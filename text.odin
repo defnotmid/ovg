@@ -5,7 +5,6 @@ import "core:math"
 import "core:mem"
 import "core:sync"
 
-import cv "deps:ocurves"
 import fc "deps:oglyph/collection"
 import ft "deps:oglyph/font"
 
@@ -275,50 +274,6 @@ Frame_Glyph :: struct {
 	words:  Range,
 	local:  Transform2D,
 	bounds: Bounds,
-}
-
-// Glyph `g` of `f`, a font that keeps no shapes, as words of the frame:
-// those the call built for it already (Canvas.frame_glyphs, cleared by
-// the call), else built now, without grid search, with the glyph's
-// contours when `outline` (hairlines). False when it has no outline.
-@(private)
-frame_glyph :: proc(c: ^Canvas, f: ^Font, g: Glyph_Index, outline: bool) -> (Frame_Glyph, bool) {
-	for fg in c.frame_glyphs {
-		if fg.glyph == g {
-			return fg, fg.words.count > 0
-		}
-	}
-	fg := Frame_Glyph{glyph = g}
-	b := &c.scratch.builder
-	shape_builder_reset(b)
-	b.outline = outline
-	// Glyphs' default (font_glyph_shape's): 1/4096 of each cubic's size.
-	b.tol = 0
-	fs := font_shapes(f)
-	sync.mutex_lock(&fs.lock)
-	added := shape_add_glyph(b, f, g, &fs.outline)
-	sync.mutex_unlock(&fs.lock)
-	if added {
-		start := len(c.shape_words)
-		origin: [2]f32
-		extent: f32
-		ok: bool
-		// A hairline reads the outline only a grid keeps; a fill, the
-		// pieces.
-		if outline {
-			origin, extent, ok = cv.build_append(b, &c.shape_words, search = false)
-		} else {
-			origin, extent, ok = cv.pieces_append(b, &c.shape_words)
-		}
-		if ok {
-			words := c.shape_words[start:]
-			fg.words = {u32(start), u32(len(words))}
-			fg.local = {extent, 0, 0, extent, origin.x, origin.y}
-			fg.bounds = words_bounds(words)
-		}
-	}
-	append(&c.frame_glyphs, fg)
-	return fg, fg.words.count > 0
 }
 
 

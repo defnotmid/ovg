@@ -467,9 +467,6 @@ Document :: struct {
 	warnings:      [dynamic]string,
 	// The parse options' limits, which bound each draw too.
 	limits:        vg.Limits,
-	// Some layer blends with its backdrop: begin the layer stack with a
-	// root layer when drawing onto the screen.
-	uses_blend:    bool,
 	// Owns the strings.
 	arena:         ^virtual.Arena,
 	allocator:     mem.Allocator,
@@ -902,7 +899,6 @@ parse_layer :: proc(p: ^Parser, lo: json.Object) -> (l: Layer) {
 	switch {
 	case bm > 0 && bm <= int(max(vg.Blend_Mode)):
 		l.blend = vg.Blend_Mode(bm)
-		doc.uses_blend = true
 	case bm > int(max(vg.Blend_Mode)):
 		warn(p, "blend mode %d (add / hard mix) is drawn as normal", bm)
 	}

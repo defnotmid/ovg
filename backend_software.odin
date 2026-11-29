@@ -319,11 +319,6 @@ software_backend :: proc(b: ^Software_Backend) -> Backend {
 	}
 }
 
-// The screen contents (RGBA8, premultiplied, top-down).
-software_backend_pixels :: proc(b: ^Software_Backend) -> Image_Source {
-	return image_source_rgba(b.pixels, b.width, b.height)
-}
-
 // Image `id`'s pixels on canvas `c`'s software backend, in place, as stored
 // (RGBA8 premultiplied when drawn into), as of the last flush: valid until
 // the image is next updated, reallocated, removed or drawn into. False on

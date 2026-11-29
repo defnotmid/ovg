@@ -399,12 +399,6 @@ Image_Filter :: union {
 	Bloom_Add,
 }
 
-// Filters run as two passes through an intermediate image (besides blurs).
-filter_two_pass :: proc "contextless" (f: Image_Filter) -> bool {
-	_, ok := f.(Morphology)
-	return ok
-}
-
 // The second input of a two-input filter (zero for one-input filters).
 // Only Blend, Composite and Displacement_Map need it the source's size.
 filter_backdrop :: proc "contextless" (f: Image_Filter) -> Image_Id {

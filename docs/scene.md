@@ -1042,9 +1042,8 @@ when it goes.
   `Recorded_Frame`), `Player` and `Shared_Images`: a Scene is the frame
   handed to another thread. onimite's frame recording and feedback
   simulation move first.
-- In odpdf: render.odin's conversion of its display list into canvas
-  calls, which its Scene adapter deletes (on a side branch until oui, which
-  its viewer builds on, moves off the layer stack calls); its display list
+- In odpdf: ~~render.odin's conversion of its display list into canvas
+  calls~~ (its Scene adapter builds a Scene and calls `draw_scene`); its display list
   (`interp.Display`), on odpdf's own ledger, once the interpreter builds the
   Scene itself; its per-page shape building. Its decoding of images at
   about the drawn size stays, so a huge scan is never held whole.

@@ -473,10 +473,8 @@ svg.layout(&doc, &fonts, &text)
 defer svg.layout_destroy(&text)
 r: svg.Renderer                        // one per document and canvas
 svg.renderer_bind(&r, &c, &doc)        // the document's images on this canvas
-vg.layer_stack_begin(&ls, &c, w, h, nil, doc.uses_blend)
-ovs := [?]svg.Override{{id = "wing", transform = vg.transform_rotation(a)}, {id = "sun", fill = vg.RED}}
-svg.draw(&c, &ls, &r, &doc, &text, vg.transform_scaling(w / doc.width, h / doc.height), ovs[:])
-vg.layer_stack_end(&ls, &c)
+ovs := [?]svg.Override{{id = "wing", transform = vg.transform_rotation(a)}, {id = "sun", fill = vg.Color{1, 0, 0, 1}}}
+svg.draw(&c, &r, &doc, &text, vg.transform_scaling(w / doc.width, h / doc.height), ovs[:])
 ```
 
 - Parsing resolves `<defs>`, `<use>` (elements, symbols, nested svg),
@@ -626,9 +624,7 @@ doc, err := lottie.parse(data, {load_file = my_loader})   // image assets that a
 defer lottie.destroy(&doc)
 r: lottie.Renderer                     // one per document and canvas
 lottie.renderer_bind(&r, &c, &doc)     // the document's image assets on this canvas
-vg.layer_stack_begin(&ls, &c, w, h, nil, doc.uses_blend)
-lottie.draw(&c, &ls, &r, &doc, lottie.frame_at(&doc, seconds), vg.transform_scaling(w / doc.width, h / doc.height))
-vg.layer_stack_end(&ls, &c)
+lottie.draw(&c, &r, &doc, lottie.frame_at(&doc, seconds), vg.transform_scaling(w / doc.width, h / doc.height))
 ```
 
 - Layers: precomp (time remap, stretch, start time; clipped to its size),
@@ -941,7 +937,7 @@ every part follows:
   time however small: a Lottie repeater's 49 fading copies (720p, RADV) took
   1.09 ms, now 0.14 ms (M4 8.4 -> 0.6 ms).
 - **Offscreen images can keep more than 8 bits**
-  (`layer_image_begin(ls, c, w, h, .RGBA16F)`): what is drawn into one is
+  (`layer_image_begin(c, w, h, .RGBA16F)`): what is drawn into one is
   stored as an RGBA8 image would store it (premultiplied, sRGB-encoded) in
   half floats, so a faint gradient keeps the levels an 8-bit texel rounds
   away (a low-alpha flare bands once the sRGB curve spreads each 8-bit
@@ -953,14 +949,14 @@ every part follows:
   (`.Lighter`, or blend factors that add), and stay: a GPU's blend unit
   clamps a unorm target's source and result but nothing on a float
   target, and the software backend blends the same way.
-- **Backdrop blur** (`layer_backdrop_blur(ls, c, path, sigma)`, CSS
+- **Backdrop blur** (`layer_backdrop_blur(c, path, sigma)`, CSS
   backdrop-filter: blur()): in draw order, what the target holds under the
   path is copied out (grown by the blur's reach, into a pooled image),
   blurred (edges repeated at the target's), and the path filled with it,
   its edge by exact coverage; a translucent panel drawn next sits on frosted
-  glass. It reads the target, so drawing to the screen takes a root layer
-  (`layer_stack_begin(..., root_layer = true)`); inside a pushed layer it
-  draws nothing.
+  glass. It reads the target, so a frame that draws one onto the screen
+  draws in a root layer, which the frame works out itself; inside a pushed
+  layer it draws nothing.
 - **Images are top-down on both backends**, including images rendered into
   (oplat puts y = 0 at the top of every target), so a render target can be
   used as an image paint without `Flip_Y`.

@@ -296,9 +296,9 @@ path_rule :: proc(w: ^Path_Walk, rule: vg.Fill_Rule) {
 }
 
 // Draws `doc` into its `width x height` coordinate system, mapped by
-// `transform` before the canvas's current transform. Effects need the
-// layer stack begun for the frame (`layer_stack_begin`, with a root layer
-// when `doc.uses_blend` and the target is the screen).
+// `transform` before the canvas's current transform. Effects (groups,
+// masks, filters, blending) are recorded with the frame, which works out
+// the layers they need itself.
 draw :: proc(c: ^vg.Canvas, r: ^Renderer, doc: ^Document, text: ^Layout, transform := vg.TRANSFORM_IDENTITY, overrides: []Override = nil) {
 	// What this puts on the temp allocator goes when it returns.
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()

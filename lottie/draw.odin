@@ -131,10 +131,9 @@ renderer_unbind :: proc(r: ^Renderer, c: ^vg.Canvas) {
 
 // Draws `doc` at `frame` (comp frames: `frame_at` maps seconds)
 // into its `width x height` coordinate system, mapped by `transform`
-// before the canvas's current transform. Masks, mattes and blending need
-// the layer stack begun for the frame (`layer_stack_begin`, with a root
-// layer when `doc.uses_blend` and the target is the screen). Nothing is
-// clipped to the composition's bounds. `overrides` change layers by name
+// before the canvas's current transform. Masks, mattes and blending are
+// recorded with the frame, which works out the layers they need itself.
+// Nothing is clipped to the composition's bounds. `overrides` change layers by name
 // (the last one for a name wins).
 draw :: proc(c: ^vg.Canvas, r: ^Renderer, doc: ^Document, frame: f32, transform := vg.TRANSFORM_IDENTITY, overrides: []Override = nil) {
 	if len(doc.comps) == 0 {
@@ -413,12 +412,6 @@ transform_matrix :: proc(doc: ^Document, idx: i32, t: f32) -> (m: vg.Transform2D
 	m[4] += p.x
 	m[5] += p.y
 	return
-}
-
-// A layer's matrix at comp frame `frame`, through its parents.
-layer_matrix :: proc(doc: ^Document, li: i32, frame: f32) -> vg.Transform2D {
-	d := Draw{doc = doc}
-	return layer_matrix_overridden(&d, li, frame)
 }
 
 // The same with the override transforms of the layer and its parents.

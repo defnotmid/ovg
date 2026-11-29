@@ -172,8 +172,6 @@ Layer_Stack :: struct {
 	// and noise. Uploads happen before the frame's commands run, so each
 	// is used once per frame.
 	uploads:   [dynamic]Pooled_Layer,
-	// CPU pixels for uploads, reused across frames.
-	upload_pixels: [dynamic]u8,
 	// feTurbulence lattice images by seed (`layer_turbulence_lattice`),
 	// kept across frames.
 	lattices:  [dynamic]Lattice_Image,
@@ -189,7 +187,7 @@ Layer_Stack :: struct {
 	format:    Pixel_Format,
 	// The window of the layer being popped; its effects work at its size.
 	window:    Layer_Window,
-	// Counts `layer_stack_begin` calls.
+	// Counts `rec_layer_stack_begin` calls (frames).
 	frame:     u32,
 	// Counts `layer_release` calls.
 	releases:  u32,
@@ -200,7 +198,7 @@ Layer_Stack :: struct {
 	filter_last:    [dynamic]int,
 }
 
-// Pooled images and tiles unused for this many frames (layer_stack_begin
+// Pooled images and tiles unused for this many frames (rec_layer_stack_begin
 // calls) are freed: a layer missing for a frame or two finds its image
 // again, and a window that moves and resizes leaves no trail of sizes.
 @(private = "file")
@@ -245,7 +243,6 @@ layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 		delete_image(c, t.id)
 	}
 	delete(ls.uploads)
-	delete(ls.upload_pixels)
 	for l in ls.lattices {
 		delete_image(c, l.id)
 	}
@@ -437,11 +434,6 @@ layer_offscreen_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	top := ls.targets[len(ls.targets) - 1]
 	ls.width, ls.height, ls.format = top.outer.x, top.outer.y, top.outer_format
 	layer_target_end(ls, c)
-}
-
-@(private)
-layer_depth :: proc(ls: ^Layer_Stack) -> int {
-	return len(ls.frames)
 }
 
 // Redirects drawing into a new layer until the matching `layer_pop`.
@@ -1059,9 +1051,9 @@ layer_bloom_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id, thres
 // transform) with a Gaussian of `sigma` (current units) and fills `p` with
 // it, in draw order: the backdrop of a translucent panel drawn next (CSS
 // backdrop-filter: blur()). Past the target's edges the blur repeats them.
-// The target must hold its pixels: the root layer (`layer_stack_begin`
-// with `root_layer` to draw to the screen) or an offscreen image, with no
-// layer pushed; otherwise nothing is drawn. The fill takes the current
+// The target must hold its pixels: the root layer (`rec_layer_stack_begin`
+// with `root_layer`, which a frame drawing one onto the screen takes) or an
+// offscreen image, with no layer pushed; otherwise nothing is drawn. The fill takes the current
 // scissor, global alpha and blend.
 @(private)
 rec_layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Canvas, p: ^Path, sigma: f32) {

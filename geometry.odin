@@ -31,11 +31,6 @@ angle :: #force_inline proc "contextless" (v: Vec2) -> f32 {
 	return math.atan2(v.y, v.x)
 }
 
-// `bx * v.x + by * v.y`.
-with_basis :: #force_inline proc "contextless" (v, bx, by: Vec2) -> Vec2 {
-	return bx * v.x + by * v.y
-}
-
 // Normalizes `v` in place and returns its previous length. Vectors shorter
 // than 1e-6 are left untouched.
 normalize :: proc "contextless" (v: ^Vec2) -> f32 {
@@ -150,10 +145,6 @@ transform_average_scale :: proc "contextless" (t: Transform2D) -> f32 {
 	return (sx + sy) * 0.5
 }
 
-transform_is_pure_translation :: proc "contextless" (t: Transform2D, epsilon: f32) -> bool {
-	return abs(t[0] - 1) < epsilon && abs(t[1]) < epsilon && abs(t[2]) < epsilon && abs(t[3] - 1) < epsilon
-}
-
 // Column-major mat3 padded to three vec4 columns, as uploaded to shaders.
 transform_to_mat3x4 :: proc "contextless" (t: Transform2D) -> [12]f32 {
 	return {t[0], t[1], 0, 0, t[2], t[3], 0, 0, t[4], t[5], 1, 0}
@@ -175,16 +166,8 @@ rect_intersect :: proc "contextless" (a, b: Rect) -> Rect {
 	return {minx, miny, max(0, maxx - minx), max(0, maxy - miny)}
 }
 
-rect_contains_rect :: proc "contextless" (a, b: Rect) -> bool {
-	return rect_is_empty(b) || (a.x <= b.x && b.x + b.w <= a.x + a.w && a.y <= b.y && b.y + b.h <= a.y + a.h)
-}
-
 Bounds :: struct {
 	minx, miny, maxx, maxy: f32,
 }
 
 EMPTY_BOUNDS :: Bounds{1e6, 1e6, -1e6, -1e6}
-
-bounds_contains :: proc "contextless" (b: Bounds, x, y: f32) -> bool {
-	return x >= b.minx && x <= b.maxx && y >= b.miny && y <= b.maxy
-}

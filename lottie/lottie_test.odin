@@ -107,7 +107,6 @@ test_lottie_parse_tables :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.layers[2].matte_layer, 1)
 	testing.expect_value(t, d.layers[3].kind, Layer_Kind.Other)
 	testing.expect_value(t, d.layers[3].blend, vg.Blend_Mode.Multiply)
-	testing.expect(t, d.uses_blend)
 	testing.expect_value(t, d.layers[4].color, vg.Color{0, 1, 0, 1})
 	// The group's children are contiguous, after the layer's items.
 	sh := d.layers[2].shapes

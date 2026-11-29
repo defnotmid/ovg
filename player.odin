@@ -146,10 +146,6 @@ player_update_image :: proc(p: ^Player, id: Image_Id, src: Image_Source, x, y: u
 	return image_store_update(&p.images, id, src, x, y)
 }
 
-player_image_info :: proc(p: ^Player, id: Image_Id) -> (Image_Info, bool) {
-	return image_store_info(&p.images, id)
-}
-
 // Renders the frame as `flush` would have on the recording canvas. The
 // frame is left as it was: it may be rendered again.
 player_render :: proc(p: ^Player, f: ^Recorded_Frame, output: Render_Output = 0) {

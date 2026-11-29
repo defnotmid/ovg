@@ -75,10 +75,6 @@ component_transfer_lut :: proc "contextless" (funcs: [4]Transfer_Function, value
 @(private = "file")
 TURB_B :: 0x100
 @(private = "file")
-TURB_BM :: 0xff
-@(private = "file")
-TURB_PERLIN_N :: 0x1000
-@(private = "file")
 RAND_M :: 2147483647
 @(private = "file")
 RAND_A :: 16807

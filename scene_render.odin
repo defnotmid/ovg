@@ -895,68 +895,6 @@ scene_path_into :: proc(s: ^Scene, id: Path_Id, out: ^Path, t := TRANSFORM_IDENT
 	}
 }
 
-// A Scene paint as a canvas paint for a draw under `draw` (its geometry's
-// transform to the device): the paint's own transform, then back into the
-// draw's space.
-@(private = "file")
-scene_canvas_paint :: proc(r: ^Scene_Renderer, s: ^Scene, id: Paint_Id, draw: Transform2D) -> Paint {
-	into :: proc(r: ^Scene_Renderer, s: ^Scene, t: Transform_Id, draw: Transform2D) -> Transform2D {
-		return transform_multiply(transform_multiply(s.transforms[t - 1], r.base), transform_inverse(draw))
-	}
-	p: Paint
-	if r.shape_pass {
-		return paint_color({1, 1, 1, 1})
-	}
-	if r.white {
-		// Inside an uncoloured cell: coverage only, in white; a stencil
-		// image (Alpha8) keeps its alpha.
-		if ip, is_image := s.paints[id - 1].(Scene_Image_Paint); is_image {
-			size := r.sizes[ip.image - 1]
-			p = paint_image_tint(r.images[ip.image - 1], 0, 0, f32(size.x), f32(size.y), 0, {1, 1, 1, 1})
-			p.transform = into(r, s, ip.transform, draw)
-			return p
-		}
-		return paint_color({1, 1, 1, 1})
-	}
-	switch v in s.paints[id - 1] {
-	case Scene_Solid:
-		p = paint_color(scene_color(v.color))
-	case Scene_Linear:
-		p = paint_linear_gradient_stops(v.start.x, v.start.y, v.end.x, v.end.y, s.stops[v.stops.start:][:v.stops.count])
-		p.spread = v.spread
-		p.gradient_clip = v.clip
-		p.transform = into(r, s, v.transform, draw)
-	case Scene_Radial:
-		// The circles as the Scene has them: a focal circle outside the
-		// outer one makes a cone (PDF); SVG's move of the focal point onto
-		// the edge is its importer's, made before the Scene.
-		p = paint_from_flavor(Paint_Radial_Gradient{center = {v.center.x, v.center.y}, in_radius = v.focal_r, out_radius = v.radius, colors = gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count]), focal = {v.focal.x - v.center.x, v.focal.y - v.center.y}})
-		p.spread = v.spread
-		p.gradient_clip = v.clip
-		p.transform = into(r, s, v.transform, draw)
-	case Scene_Conic:
-		p = paint_conic_gradient_stops(v.center.x, v.center.y, s.stops[v.stops.start:][:v.stops.count])
-		// The start angle: turned about the centre in paint space.
-		turn := transform_multiply(transform_multiply(transform_translation(-v.center.x, -v.center.y), transform_rotation(v.angle)), transform_translation(v.center.x, v.center.y))
-		p.transform = transform_multiply(turn, into(r, s, v.transform, draw))
-	case Scene_Image_Paint:
-		size := r.sizes[v.image - 1]
-		p = paint_image_tint(r.images[v.image - 1], 0, 0, f32(size.x), f32(size.y), 0, scene_color(v.tint))
-		p.transform = into(r, s, v.transform, draw)
-	case Scene_Pattern_Paint:
-		// The tile repeating, from its pixels to the device, then into the
-		// draw's space; an uncoloured cell's coverage tinted.
-		t := r.tiles[v.pattern - 1]
-		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else Color{1, 1, 1, 1}
-		p = paint_image_tint(t.image, 0, 0, f32(t.size.x), f32(t.size.y), 0, tint)
-		p.transform = transform_multiply(transform_multiply(t.to_space, r.base), transform_inverse(draw))
-	}
-	if p.transform == TRANSFORM_IDENTITY {
-		p.transform = {}
-	}
-	return p
-}
-
 // Draws range `rg` of `s.draws` in order.
 @(private = "file")
 scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, rg: Range) {

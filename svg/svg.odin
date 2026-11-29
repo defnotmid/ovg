@@ -331,9 +331,6 @@ Document :: struct {
 	warnings:      [dynamic]string,
 	// The parse options' limits, which bound each draw too.
 	limits:        vg.Limits,
-	// Some node blends with its backdrop (mix-blend-mode): the layer stack
-	// must start with a root layer when drawing onto the screen.
-	uses_blend:    bool,
 	// Owns the strings.
 	arena:         ^virtual.Arena,
 	allocator:     mem.Allocator,
@@ -1737,9 +1734,6 @@ node_effects :: proc(p: ^Parser, n: i32, el: u32, st: ^Computed, clip_ok := true
 	}
 	node.opacity = st.opacity
 	node.blend = st.blend
-	if st.blend != .Normal {
-		doc.uses_blend = true
-	}
 	if st.isolate {
 		node.flags += {.Isolate}
 	}
