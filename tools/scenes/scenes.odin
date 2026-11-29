@@ -200,8 +200,11 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 	r.panel_out, _ = vg.create_image_empty(c, 80, 80, .RGBA8, {.Premultiplied})
 	vert, _, vert_ok := oksl.compile(oksl.LAYER_VERTEX_GLSL, {profile = .Glsl, stage = .Vertex, no_cpu = true, dxbc = true})
 	frag, _, frag_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl, dxbc = true})
-	assert(vert_ok && frag_ok && frag.block_size == size_of(Program_Params))
+	// The gpu backend's: oplat's layout, its uniforms behind a pointer.
+	gpu_frag, _, gpu_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl, layout = .Oplat, no_cpu = true})
+	assert(vert_ok && frag_ok && gpu_ok && frag.block_size == size_of(Program_Params))
 	defer oksl.destroy(vert)
+	defer oksl.destroy(gpu_frag)
 	r.program_cpu.frag = frag
 	r.program, _ = vg.create_program(
 		c,
@@ -216,6 +219,10 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 			frag_dxbc_entry = oksl.DXBC_ENTRY,
 			vert_dxbc = vert.dxbc,
 			vert_dxbc_entry = oksl.DXBC_ENTRY,
+			gpu_spirv = mem.slice_to_bytes(gpu_frag.spirv),
+			gpu_spirv_entry = oksl.SPIRV_ENTRY,
+			gpu_msl = transmute([]u8)gpu_frag.msl,
+			gpu_msl_entry = oksl.MSL_ENTRY,
 			uniform_size = size_of(Program_Params),
 			num_samplers = frag.num_samplers,
 			cpu = program_cpu,

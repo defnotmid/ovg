@@ -1,0 +1,923 @@
+// oplat's gpu/ backend for ovg: Vulkan 1.3 on Linux and Windows, Metal 3 on
+// macOS, with ovg's shaders compiled by oksl at `init` in gpu/'s layout
+// (shaders/gpu.glsl).
+//
+// gpu/ tracks nothing, so this backend owns what a driver API would do for
+// it. A frame's tables live in a frame slot's memory: one CPU-written slab,
+// filled in place, which the slot keeps until the GPU has finished the frame
+// that read it. Image uploads wait in the same memory and are copied at the
+// head of the next frame (or before a read). Every boundary between passes,
+// copies and host work is a barrier. Textures and slabs let go of wait on
+// the slot whose frame last could have used them.
+package ovg_gpu
+
+import "base:runtime"
+import "core:math"
+import "core:mem"
+import "core:slice"
+import "core:strings"
+
+import cv "deps:ocurves"
+import "deps:oksl"
+import gpu "deps:oplat/gpu"
+import vg ".."
+
+// The fragment shaders (vg.Shader_Unit), each with its motion-blur variant
+// where it has one (render.odin).
+Frag :: vg.Shader_Unit
+
+// Motion blur (vg.canvas_motion_blur): a frame's velocity, in pixels (the
+// shutter's middle minus its opening), and nearness (larger is nearer), as
+// `velocity_textures` gives them; and the twins of the targets drawn with
+// motion, each pixel (a * velocity, a * nearness, a) by coverage.
+VELOCITY_FORMAT :: gpu.Format.RG16_Float
+NEARNESS_FORMAT :: gpu.Format.R16_Float
+TWIN_FORMAT :: gpu.Format.RGBA16_Float
+
+MAX_FRAMES_IN_FLIGHT :: 4
+
+// A texture backing one canvas image (`Backend_Image.user`).
+Image :: struct {
+	texture:  gpu.Texture,
+	format:   gpu.Format,
+	width:    u32,
+	height:   u32,
+	flags:    vg.Image_Flags,
+	// Its mip levels, level 0 included (vg.image_level_count).
+	levels:   u32,
+	// The caller's texture (image_borrow_texture), never destroyed here.
+	borrowed: bool,
+}
+
+// A backend-owned texture kept across frames, with the frame it was last
+// used in.
+Cached_Texture :: struct {
+	image:     Image,
+	last_used: u64,
+}
+
+// A caller-owned texture to render the screen into, passed to `vg.flush`
+// with `output`: a surface's image the host acquired, say. With `recorder`
+// set the frame is recorded into it and the host submits it, before the
+// frame after next; otherwise the backend records and submits its own.
+// The backend keeps `recorder`'s address until then, so it is a recorder
+// that stays put (not a local of the flush's caller).
+Output :: struct {
+	texture:  gpu.Texture,
+	format:   gpu.Format,
+	width:    u32,
+	height:   u32,
+	recorder: ^gpu.Recorder,
+}
+
+output :: proc(o: ^Output) -> vg.Render_Output {
+	return vg.Render_Output(uintptr(o))
+}
+
+// A frame's memory: its recorder, the point its last submit reached, and
+// one CPU-written slab holding the uploads staged since that frame and then
+// the next frame's tables (render.odin), grown to the largest so far.
+// Taken again (slot_next) once the GPU is done with it, when what it
+// retired is freed too.
+Frame_Slot :: struct {
+	recorder:  gpu.Recorder,
+	ready:     bool,
+	point:     gpu.Timeline,
+	// A frame recorded into a host's recorder: that recorder and its point
+	// before, so the slot's point is the host's next submit.
+	host:      ^gpu.Recorder,
+	host_was:  gpu.Timeline,
+	slab:      gpu.Slab,
+	size:      int,
+	staged:    int,
+	// Uploads staged into the slab, and new textures to clear, recorded at
+	// the next frame's head (or a read's).
+	uploads:   [dynamic]Upload,
+	clears:    [dynamic]Clear,
+	retired:   [dynamic]Retired,
+}
+
+// A staged copy into a texture level, from the slot's slab at `from`.
+Upload :: struct {
+	from:    int,
+	texture: gpu.Texture,
+	region:  gpu.Texture_Region,
+}
+
+Clear :: struct {
+	texture: gpu.Texture,
+	levels:  u32,
+}
+
+// A texture or a slab let go of, freed when its slot comes round again and
+// the device's newest submit when it was let go of is done: a texture of
+// a device shared between threads may be sampled by another's work.
+Retired :: struct {
+	texture: gpu.Texture,
+	slab:    gpu.Slab,
+	after:   gpu.Timeline,
+}
+
+Gpu_Backend :: struct {
+	allocator:        mem.Allocator,
+	device:           ^gpu.Device,
+	owns_device:      bool,
+	// Each unit's vertex and fragment code, [1] its motion variant, and the
+	// vertex shader of custom programs.
+	shaders:          [Frag][2]Unit_Shaders,
+	program_vert:     gpu.Shader,
+	shapes:           Shape_Store,
+	screen_width:     u32,
+	screen_height:    u32,
+	// Default screen target, rendered into when `flush` gets no output.
+	offscreen:        ^Image,
+	// The texture the last frame rendered its screen into (for screenshot).
+	last_screen:      Image,
+	// The frame slots (slot_count of them in use) and the current one.
+	slots:            [MAX_FRAMES_IN_FLIGHT + 1]Frame_Slot,
+	slot_count:       int,
+	slot:             int,
+	// Readback memory (read_texture), grown to the largest read.
+	readback:         gpu.Slab,
+	readback_size:    int,
+	// Motion blur: the twins of the frame's twinned targets (`twin_of`), and
+	// the velocity and nearness of the last frame drawn with motion
+	// (`velocity_textures`).
+	twins:            [dynamic]Cached_Texture,
+	twin_of:          [dynamic]Twin_Of,
+	velocity:         ^Image,
+	nearness:         ^Image,
+	motion_frame:     bool,
+	// The intermediates of image filters (`scratch_image`); unused ones are
+	// freed after a while.
+	scratch:          [dynamic]Cached_Texture,
+	// Counts `render` calls.
+	frame:            u64,
+	// Frames `render` may leave running on the GPU when it returns (0, the
+	// default: it waits for each frame; at most MAX_FRAMES_IN_FLIGHT - 1).
+	frames_in_flight: int,
+	pipelines:        map[Pipeline_Key]gpu.Graphics_Pipeline,
+	// The planned frame (render.odin): the quads the backend adds, their
+	// blocks (vec4s after the frame's paint rows), and the rows that draw
+	// them all.
+	quad_rows:        [dynamic]Quad_Row,
+	quads:            [dynamic][4]f32,
+	rows:             [dynamic]Row,
+	// Each frame shape instance's shape, as a word offset in `shapes`, and
+	// its scissor's pixels (target pixels x0, y0, x1, y1).
+	shape_offsets:    [dynamic]u32,
+	shape_clips:      [dynamic][4]f32,
+	// The frame's own words as the shader reads them (store_place).
+	frame_words:      [dynamic]u32,
+	frame_at:         [dynamic]u32,
+	frame_order:      [dynamic][2]u32,
+	grid_builder:     cv.Builder,
+	// The frame's group records, after its instances, and their grids.
+	groups:           [dynamic]vg.Shader_Instance,
+	group_words:      [dynamic]u32,
+	group_grid:       vg.Group_Grid_Scratch,
+	// What the last `render` recorded.
+	stats:            Frame_Stats,
+}
+
+// A unit's code for the device: its vertex shader's and its own, compiled
+// together so their push blocks agree.
+Unit_Shaders :: struct {
+	vertex, fragment: gpu.Shader,
+}
+
+// A frame's twinned target: its texture, and its twin's index in `twins`.
+Twin_Of :: struct {
+	target: gpu.Texture,
+	twin:   int,
+}
+
+// Counts of the GPU work one frame recorded.
+Frame_Stats :: struct {
+	draws:              int,
+	pipeline_binds:     int,
+	render_passes:      int,
+	barriers:           int,
+	// Shape instances drawn, words of shapes uploaded to the store, whether
+	// the store started over in a fresh slab (1) this frame, and whether it
+	// grew into a larger one, keeping what it held (1).
+	shape_instances:    int,
+	shape_upload_words: int,
+	shape_restarts:     int,
+	shape_grows:        int,
+}
+
+// Prepares the backend on `device`, or on a device of its own when nil. On
+// failure what was made is released: `destroy` is not needed.
+init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.allocator) -> (err: vg.Error) {
+	b^ = {
+		allocator     = allocator,
+		device        = device,
+		scratch       = make([dynamic]Cached_Texture, allocator),
+		pipelines     = make(map[Pipeline_Key]gpu.Graphics_Pipeline, allocator),
+		quad_rows     = make([dynamic]Quad_Row, allocator),
+		quads         = make([dynamic][4]f32, allocator),
+		rows          = make([dynamic]Row, allocator),
+		shape_offsets = make([dynamic]u32, allocator),
+		shape_clips   = make([dynamic][4]f32, allocator),
+		frame_words   = make([dynamic]u32, allocator),
+		frame_at      = make([dynamic]u32, allocator),
+		frame_order   = make([dynamic][2]u32, allocator),
+		grid_builder  = {curves = make([dynamic]cv.Curve, allocator)},
+		groups        = make([dynamic]vg.Shader_Instance, allocator),
+		group_words   = make([dynamic]u32, allocator),
+		twins         = make([dynamic]Cached_Texture, allocator),
+		twin_of       = make([dynamic]Twin_Of, allocator),
+	}
+	defer if err != nil {
+		destroy(b)
+	}
+	if b.device == nil {
+		b.device = new(gpu.Device, allocator)
+		b.owns_device = true
+		if gpu.device_init(b.device, {}, allocator) != .None {
+			free(b.device, allocator)
+			b.device, b.owns_device = nil, false
+			return .General
+		}
+	}
+	shaders_init(b) or_return
+	store_init(b)
+	for &s in b.slots {
+		s.uploads = make([dynamic]Upload, allocator)
+		s.clears = make([dynamic]Clear, allocator)
+		s.retired = make([dynamic]Retired, allocator)
+	}
+	b.slot_count = 2
+	return nil
+}
+
+destroy :: proc(b: ^Gpu_Backend) {
+	d := b.device
+	if d != nil {
+		// Every frame submitted, a host's too, without reading a host's
+		// recorder, which may be gone.
+		_ = gpu.wait(d, gpu.submitted(d))
+		for _, p in b.pipelines {
+			gpu.pipeline_destroy(d, p)
+		}
+		for t in b.scratch {
+			gpu.texture_destroy(d, t.image.texture)
+		}
+		for t in b.twins {
+			gpu.texture_destroy(d, t.image.texture)
+		}
+		image_destroy(b, b.velocity)
+		image_destroy(b, b.nearness)
+		image_destroy(b, b.offscreen)
+		store_destroy(b)
+		for &s in b.slots {
+			free_retired(b, &s)
+			if s.slab != 0 {
+				gpu.slab_destroy(d, s.slab)
+			}
+			if s.ready {
+				gpu.recorder_destroy(&s.recorder)
+			}
+		}
+		if b.readback != 0 {
+			gpu.slab_destroy(d, b.readback)
+		}
+	}
+	for &s in b.slots {
+		delete(s.uploads)
+		delete(s.clears)
+		delete(s.retired)
+	}
+	for &variants in b.shaders {
+		for &u in variants {
+			shader_free(b, &u.vertex)
+			shader_free(b, &u.fragment)
+		}
+	}
+	shader_free(b, &b.program_vert)
+	delete(b.pipelines)
+	delete(b.scratch)
+	delete(b.twins)
+	delete(b.twin_of)
+	delete(b.quad_rows)
+	delete(b.quads)
+	delete(b.rows)
+	delete(b.shape_offsets)
+	delete(b.shape_clips)
+	delete(b.frame_words)
+	delete(b.frame_at)
+	delete(b.frame_order)
+	cv.builder_destroy(&b.grid_builder)
+	delete(b.groups)
+	delete(b.group_words)
+	vg.group_grid_scratch_destroy(&b.group_grid)
+	if b.owns_device {
+		gpu.device_destroy(d)
+		free(d, b.allocator)
+	}
+	b^ = {}
+}
+
+backend :: proc(b: ^Gpu_Backend) -> vg.Backend {
+	return {
+		data = b,
+		set_size = gpu_set_size,
+		render = gpu_render,
+		alloc_image = gpu_alloc_image,
+		update_image = gpu_update_image,
+		delete_image = gpu_delete_image,
+		screenshot = gpu_screenshot,
+		read_image = gpu_read_image,
+		create_program = gpu_create_program,
+		delete_program = gpu_delete_program,
+	}
+}
+
+// A custom program (`Backend_Program.user`): its fragment shader and one
+// pipeline per (target format, opaque).
+Program :: struct {
+	frag:         gpu.Shader,
+	uniform_size: int,
+	num_samplers: int,
+	pipelines:    [dynamic]Program_Pipeline,
+}
+
+Program_Pipeline :: struct {
+	format:   gpu.Format,
+	opaque:   bool,
+	pipeline: gpu.Graphics_Pipeline,
+}
+
+@(private = "file")
+gpu_create_program :: proc(data: rawptr, desc: vg.Program_Desc) -> (vg.Backend_Program, vg.Error) {
+	b := (^Gpu_Backend)(data)
+	if len(desc.gpu_spirv) == 0 && len(desc.gpu_msl) == 0 {
+		return {}, .Unsupported_Operation
+	}
+	p := new(Program, b.allocator)
+	p^ = {
+		frag = {
+			spirv = slice.clone(desc.gpu_spirv, b.allocator),
+			spirv_entry = strings.clone(string(desc.gpu_spirv_entry) if desc.gpu_spirv_entry != nil else "main", b.allocator),
+			msl = string(slice.clone(desc.gpu_msl, b.allocator)),
+			msl_entry = strings.clone(string(desc.gpu_msl_entry) if desc.gpu_msl_entry != nil else "main", b.allocator),
+		},
+		uniform_size = desc.uniform_size,
+		num_samplers = desc.num_samplers,
+		pipelines = make([dynamic]Program_Pipeline, b.allocator),
+	}
+	return {user = p}, nil
+}
+
+@(private = "file")
+gpu_delete_program :: proc(data: rawptr, program: vg.Backend_Program) {
+	b := (^Gpu_Backend)(data)
+	p := (^Program)(program.user)
+	if p == nil {
+		return
+	}
+	// Frames in flight may still draw with them.
+	_ = gpu.wait(b.device, gpu.submitted(b.device))
+	for pp in p.pipelines {
+		gpu.pipeline_destroy(b.device, pp.pipeline)
+	}
+	delete(p.pipelines)
+	// A program's entry names are its own copies (the units' are oksl's).
+	delete(p.frag.spirv_entry, b.allocator)
+	delete(p.frag.msl_entry, b.allocator)
+	shader_free(b, &p.frag)
+	free(p, b.allocator)
+}
+
+// The texture behind a canvas image, for compositing it in host code; 0 if
+// the id is unknown. A texture the backend lets go of waits for the frames
+// this backend submitted; one a host samples in work of its own is the
+// host's to order.
+image_texture :: proc(c: ^vg.Canvas, id: vg.Image_Id) -> gpu.Texture {
+	return image_store_texture(&c.images, id)
+}
+
+// The texture behind an image of a store: a canvas's or a player's
+// (`vg.Player.images`), e.g. the one a `vg.run_external` callback gets.
+image_store_texture :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> gpu.Texture {
+	entry := vg.image_store_get(images, id)
+	if entry == nil || entry.image.user == nil {
+		return 0
+	}
+	return (^Image)(entry.image.user).texture
+}
+
+// An image of canvas `c` (on this backend) that draws `texture`, which stays
+// the caller's: removing the image (vg.delete_image) leaves the texture, and
+// the texture must outlive the frames that draw the image. Given an image
+// this made before (`id`), it points that image at `texture` instead, with
+// no allocation, so an image can follow a texture that changes from frame
+// to frame (another renderer's output). The texture is sampled as `format`
+// with `flags`.
+image_borrow_texture :: proc(c: ^vg.Canvas, id: vg.Image_Id, texture: gpu.Texture, width, height: u32, format: vg.Pixel_Format, flags: vg.Image_Flags = {}) -> vg.Image_Id {
+	b := (^Gpu_Backend)(c.backend.data)
+	info := vg.Image_Info{flags, width, height, format}
+	img := Image {
+		texture  = texture,
+		format   = texture_format(format),
+		width    = width,
+		height   = height,
+		flags    = flags,
+		levels   = 1,
+		borrowed = true,
+	}
+	if entry := vg.image_store_get(&c.images, id); entry != nil && entry.image.user != nil && (^Image)(entry.image.user).borrowed {
+		(^Image)(entry.image.user)^ = img
+		vg.image_set_info(c, id, info)
+		return id
+	}
+	p := new(Image, b.allocator)
+	p^ = img
+	return vg.image_store_add(&c.images, info, {user = p})
+}
+
+// The default screen texture of the last frame flushed without an output.
+offscreen_texture :: proc(b: ^Gpu_Backend) -> gpu.Texture {
+	return b.offscreen.texture if b.offscreen != nil else 0
+}
+
+// Motion blur (vg.canvas_motion_blur): the last frame's velocity
+// (VELOCITY_FORMAT: pixels, the shutter's middle minus its opening) and
+// nearness (NEARNESS_FORMAT, larger is nearer) at each screen pixel, each
+// the draws' over the pixel by their coverage over still, farthest ground,
+// as o3d's record_motion_blur takes them. They are written at Color_Output:
+// work reading them, in the frame's recorder after the flush or a later
+// one, follows a barrier from Color_Output. 0 after a frame without.
+velocity_textures :: proc(b: ^Gpu_Backend) -> (velocity, nearness: gpu.Texture) {
+	if !b.motion_frame || b.velocity == nil || b.nearness == nil {
+		return 0, 0
+	}
+	return b.velocity.texture, b.nearness.texture
+}
+
+@(private = "file")
+gpu_set_size :: proc(data: rawptr, width, height: u32, dpi: f32) {
+	b := (^Gpu_Backend)(data)
+	b.screen_width, b.screen_height = width, height
+}
+
+// ---- frame slots ----------------------------------------------------------------------
+
+// The slot the next frame and uploads go into, its recorder made on first
+// use.
+@(private)
+slot_current :: proc(b: ^Gpu_Backend) -> ^Frame_Slot {
+	s := &b.slots[b.slot]
+	if !s.ready {
+		if gpu.recorder_init(b.device, &s.recorder) != .None {
+			return nil
+		}
+		s.ready = true
+	}
+	return s
+}
+
+// After a frame in the current slot: the next slot, once the GPU is done
+// with the frame that last used it, its retired textures and slabs freed.
+// The slot count follows `frames_in_flight`, changed only once every slot
+// is done.
+@(private)
+slot_next :: proc(b: ^Gpu_Backend) {
+	want := clamp(b.frames_in_flight, 0, MAX_FRAMES_IN_FLIGHT - 1) + 2
+	if want != b.slot_count {
+		for &s in b.slots[:b.slot_count] {
+			slot_done(b, &s)
+		}
+		b.slot_count = want
+	}
+	b.slot = (b.slot + 1) % b.slot_count
+	slot_done(b, &b.slots[b.slot])
+}
+
+// Waits for the slot's last frame, frees what it retired and empties its
+// staging.
+@(private = "file")
+slot_done :: proc(b: ^Gpu_Backend, s: ^Frame_Slot) {
+	if s.host != nil {
+		// The host's submit of the frame it was recorded into.
+		assert(s.host.point != s.host_was, "a host submits the recorder an ovg frame went into before the frame after next")
+		s.point, s.host = s.host.point, nil
+	}
+	_ = gpu.wait(b.device, s.point)
+	free_retired(b, s)
+	s.staged = 0
+	clear(&s.uploads)
+	clear(&s.clears)
+}
+
+@(private = "file")
+free_retired :: proc(b: ^Gpu_Backend, s: ^Frame_Slot) {
+	for r in s.retired {
+		_ = gpu.wait(b.device, r.after)
+		if r.texture != 0 {
+			gpu.texture_destroy(b.device, r.texture)
+		}
+		if r.slab != 0 {
+			gpu.slab_destroy(b.device, r.slab)
+		}
+	}
+	clear(&s.retired)
+}
+
+// Lets go of a texture or slab once the frames that may use it are done:
+// those already submitted, on any thread, and the current slot's.
+@(private)
+retire :: proc(b: ^Gpu_Backend, r: Retired) {
+	if r.texture == 0 && r.slab == 0 {
+		return
+	}
+	r := r
+	r.after = gpu.submitted(b.device)
+	append(&b.slots[b.slot].retired, r)
+}
+
+// Makes the slot's slab hold `size` bytes, keeping its first `keep`; false
+// when the device can't. The slot's frame is done (slot_next), so the old
+// slab goes at once.
+@(private)
+slot_reserve :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, size, keep: int) -> bool {
+	if size <= s.size {
+		return true
+	}
+	n := math.next_power_of_two(max(size, 1 << 20))
+	slab, err := gpu.slab_create(b.device, .Cpu_Write, n)
+	if err != .None {
+		return false
+	}
+	if s.slab != 0 {
+		copy(gpu.slab_cpu(b.device, slab)[:keep], gpu.slab_cpu(b.device, s.slab)[:keep])
+		gpu.slab_destroy(b.device, s.slab)
+	}
+	s.slab, s.size = slab, n
+	return true
+}
+
+// `size` bytes of the current slot's memory for an upload, aligned to 16:
+// its offset there; -1 when the device can't make it.
+@(private)
+stage :: proc(b: ^Gpu_Backend, size: int) -> int {
+	s := slot_current(b)
+	if s == nil {
+		return -1
+	}
+	at := mem.align_forward_int(s.staged, 16)
+	if !slot_reserve(b, s, at + size, s.staged) {
+		return -1
+	}
+	s.staged = at + size
+	return at
+}
+
+// Records the current slot's clears and staged uploads into `r`: the new
+// textures cleared, then the copies, each group after a barrier from what
+// came before (earlier frames sampling a texture an upload replaces), and
+// a copy into a texture an earlier copy of the group wrote after one too.
+@(private)
+record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
+	ALL :: gpu.Stages{.Color_Output, .Vertex, .Fragment, .Copy}
+	gpu.barrier(r, ALL, ALL)
+	b.stats.barriers += 1
+	for c in s.clears {
+		for l in 0 ..< c.levels {
+			gpu.pass_begin(r, {colors = {0 = {texture = c.texture, level = l, load = .Clear, store = .Store}}})
+			gpu.pass_end(r)
+		}
+	}
+	if len(s.uploads) == 0 {
+		return
+	}
+	if len(s.clears) > 0 {
+		gpu.barrier(r, ALL, ALL)
+		b.stats.barriers += 1
+	}
+	base := gpu.slab_gpu(b.device, s.slab)
+	since := 0
+	for u, i in s.uploads {
+		// Updates of one texture land in order: one after another that
+		// wrote it waits for it.
+		for v in s.uploads[since:i] {
+			if v.texture == u.texture {
+				gpu.barrier(r, {.Copy}, {.Copy})
+				b.stats.barriers += 1
+				since = i
+				break
+			}
+		}
+		gpu.copy_buffer_to_texture(r, base + gpu.Gpu_Ptr(u.from), u.texture, u.region)
+	}
+}
+
+// ---- images ---------------------------------------------------------------------------
+
+// A texture drawn into and sampled, or with `sampled_only` sampled alone
+// where the device can't draw into its format (R16_Unorm on some Vulkan
+// devices).
+@(private)
+create_texture :: proc(b: ^Gpu_Backend, w, h: u32, format: gpu.Format, levels: u32 = 1, sampled_only := false) -> (^Image, vg.Error) {
+	usage := gpu.Texture_Usage{.Sampled} if sampled_only else {.Sampled, .Color_Target}
+	tex, err := gpu.texture_create(b.device, {width = max(w, 1), height = max(h, 1), format = format, usage = usage, levels = levels})
+	if err != .None {
+		return nil, .Out_Of_Memory if err == .Out_Of_Memory else .Unsupported_Format if err == .Missing_Feature else .General
+	}
+	img := new(Image, b.allocator)
+	img^ = {texture = tex, format = format, width = w, height = h, levels = levels}
+	return img, nil
+}
+
+// Frees the image's struct, its texture retired (a borrowed one is the
+// caller's).
+@(private)
+image_destroy :: proc(b: ^Gpu_Backend, img: ^Image) {
+	if img == nil {
+		return
+	}
+	if !img.borrowed {
+		retire(b, {texture = img.texture})
+	}
+	free(img, b.allocator)
+}
+
+// The texture format storing `f`.
+texture_format :: proc "contextless" (f: vg.Pixel_Format) -> gpu.Format {
+	switch f {
+	case .Gray8:
+		return .R8_Unorm
+	case .Gray16:
+		return .R16_Unorm
+	case .RGBA16F:
+		return .RGBA16_Float
+	case .RGBA8:
+	}
+	return .RGBA8_Unorm
+}
+
+@(private = "file")
+gpu_alloc_image :: proc(data: rawptr, info: vg.Image_Info) -> (vg.Backend_Image, vg.Error) {
+	b := (^Gpu_Backend)(data)
+	format, levels := texture_format(info.format), u32(vg.image_level_count(info))
+	img, err := create_texture(b, info.width, info.height, format, levels)
+	drawn := err == nil
+	if err == .Unsupported_Format {
+		img, err = create_texture(b, info.width, info.height, format, levels, sampled_only = true)
+	}
+	if err != nil {
+		return {}, err
+	}
+	img.flags = info.flags
+	// New textures are undefined, and partly updated images sample their
+	// untouched texels: every level is cleared at the next frame's head,
+	// or written with zeros where the format isn't drawn into.
+	s := slot_current(b)
+	if s == nil {
+		image_destroy(b, img)
+		return {}, .General
+	}
+	if drawn {
+		append(&s.clears, Clear{img.texture, img.levels})
+		return {user = img}, nil
+	}
+	size := vg.image_chain_bytes({info.flags, max(info.width, 1), max(info.height, 1), info.format})
+	at := stage(b, size)
+	if at < 0 {
+		image_destroy(b, img)
+		return {}, .Out_Of_Memory
+	}
+	mem.zero_slice(gpu.slab_cpu(b.device, s.slab)[at:][:size])
+	lw, lh := max(info.width, 1), max(info.height, 1)
+	for l in 0 ..< img.levels {
+		append(&s.uploads, Upload{at, img.texture, {level = l, width = lw, height = lh}})
+		at += int(lw * lh * gpu.FORMAT_SIZE[format])
+		lw, lh = max(lw >> 1, 1), max(lh >> 1, 1)
+	}
+	return {user = img}, nil
+}
+
+@(private = "file")
+gpu_update_image :: proc(data: rawptr, image: ^vg.Backend_Image, info: vg.Image_Info, src: vg.Image_Source, x, y: u32) -> vg.Error {
+	b := (^Gpu_Backend)(data)
+	img := (^Image)(image.user)
+	bpp := vg.bytes_per_pixel(info.format)
+	stride := vg.image_source_stride(src)
+	row := src.width * bpp
+	if img.levels > 1 {
+		// The whole image (image_store_update allows no less): its levels
+		// built as the software backend builds them, in heap memory (they
+		// read the level before; the slab is write-combined), then staged.
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		chain := make([]u8, vg.image_chain_bytes(info), context.temp_allocator)
+		for r in 0 ..< src.height {
+			copy(chain[r * row:][:row], src.data[r * stride:][:row])
+		}
+		vg.image_levels_build(info, chain)
+		at := stage(b, len(chain))
+		if at < 0 {
+			return .Out_Of_Memory
+		}
+		s := &b.slots[b.slot]
+		copy(gpu.slab_cpu(b.device, s.slab)[at:][:len(chain)], chain)
+		offset := at
+		lw, lh := src.width, src.height
+		for l in 0 ..< img.levels {
+			append(&s.uploads, Upload{offset, img.texture, {level = l, width = lw, height = lh}})
+			offset += int(lw * lh * gpu.FORMAT_SIZE[img.format])
+			lw, lh = max(lw >> 1, 1), max(lh >> 1, 1)
+		}
+		return nil
+	}
+	at := stage(b, int(row * src.height))
+	if at < 0 {
+		return .Out_Of_Memory
+	}
+	s := &b.slots[b.slot]
+	out := gpu.slab_cpu(b.device, s.slab)[at:]
+	for r in 0 ..< src.height {
+		copy(out[r * row:][:row], src.data[r * stride:][:row])
+	}
+	append(&s.uploads, Upload{at, img.texture, {x = x, y = y, width = src.width, height = src.height}})
+	return nil
+}
+
+@(private = "file")
+gpu_delete_image :: proc(data: rawptr, image: vg.Backend_Image, id: vg.Image_Id) {
+	b := (^Gpu_Backend)(data)
+	img := (^Image)(image.user)
+	if img == nil {
+		return
+	}
+	// A clear or upload staged for it goes with it.
+	s := &b.slots[b.slot]
+	for i := 0; i < len(s.clears); {
+		if s.clears[i].texture == img.texture {
+			ordered_remove(&s.clears, i)
+			continue
+		}
+		i += 1
+	}
+	for i := 0; i < len(s.uploads); {
+		if s.uploads[i].texture == img.texture {
+			ordered_remove(&s.uploads, i)
+			continue
+		}
+		i += 1
+	}
+	image_destroy(b, img)
+}
+
+// Copies a texture back to the CPU as RGBA8, top-down (half-float
+// textures: as stored), after the uploads staged so far: one submit of the
+// current slot's recorder, waited for.
+read_texture :: proc(b: ^Gpu_Backend, img: Image, allocator := context.allocator) -> (pixels: []u8, err: vg.Error) {
+	bpp := gpu.FORMAT_SIZE[img.format]
+	size := int(img.width * img.height * bpp)
+	if size == 0 {
+		// A 0 x 0 image (its texture is 1 x 1).
+		return nil, nil
+	}
+	if size > b.readback_size {
+		if b.readback != 0 {
+			gpu.slab_destroy(b.device, b.readback)
+			b.readback, b.readback_size = 0, 0
+		}
+		slab, serr := gpu.slab_create(b.device, .Cpu_Read, math.next_power_of_two(size))
+		if serr != .None {
+			return nil, .Out_Of_Memory
+		}
+		b.readback, b.readback_size = slab, math.next_power_of_two(size)
+	}
+	s := slot_current(b)
+	if s == nil {
+		return nil, .General
+	}
+	// The slot's last frame is done (slot_next), so its recorder can begin.
+	r := &s.recorder
+	gpu.begin(r)
+	record_staged(b, s, r)
+	gpu.barrier(r, {.Color_Output, .Copy}, {.Copy})
+	gpu.copy_texture_to_buffer(r, img.texture, gpu.slab_gpu(b.device, b.readback))
+	gpu.barrier(r, {.Copy}, {.Host})
+	s.point = gpu.submit(r)
+	_ = gpu.wait(b.device, s.point)
+	s.staged = 0
+	clear(&s.uploads)
+	clear(&s.clears)
+
+	mapped := gpu.slab_cpu(b.device, b.readback)
+	alloc_err: mem.Allocator_Error
+	pixels, alloc_err = make([]u8, int(img.width * img.height * max(bpp, 4)), allocator)
+	if alloc_err != nil {
+		return nil, .Out_Of_Memory
+	}
+	n := int(img.width * img.height)
+	#partial switch img.format {
+	case .R8_Unorm:
+		for i in 0 ..< n {
+			v := mapped[i]
+			pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2], pixels[i * 4 + 3] = v, v, v, 255
+		}
+	case .BGRA8_Unorm:
+		for i in 0 ..< n {
+			pixels[i * 4 + 0] = mapped[i * 4 + 2]
+			pixels[i * 4 + 1] = mapped[i * 4 + 1]
+			pixels[i * 4 + 2] = mapped[i * 4 + 0]
+			pixels[i * 4 + 3] = mapped[i * 4 + 3]
+		}
+	case:
+		copy(pixels, mapped[:size])
+	}
+	return pixels, nil
+}
+
+@(private = "file")
+gpu_read_image :: proc(data: rawptr, image: vg.Backend_Image, info: vg.Image_Info, allocator: mem.Allocator) -> ([]u8, vg.Error) {
+	b := (^Gpu_Backend)(data)
+	img := (^Image)(image.user)
+	if .Transient in info.flags {
+		return nil, .Unsupported_Operation
+	}
+	if img == nil || (info.format != .RGBA8 && info.format != .RGBA16F) {
+		return nil, .Unsupported_Format
+	}
+	return read_texture(b, img^, allocator)
+}
+
+@(private = "file")
+gpu_screenshot :: proc(data: rawptr, allocator: mem.Allocator) -> (vg.Screenshot, vg.Error) {
+	b := (^Gpu_Backend)(data)
+	if b.last_screen.texture == 0 {
+		return {}, .Unsupported_Operation
+	}
+	pixels, err := read_texture(b, b.last_screen, allocator)
+	if err != nil {
+		return {}, err
+	}
+	return {pixels, b.last_screen.width, b.last_screen.height}, nil
+}
+
+// ---- shaders --------------------------------------------------------------------------
+
+// Compiles every fragment unit (and its motion variant) with the vertex
+// shader that draws it, in gpu/'s layout, keeping the device's code for
+// pipelines made as frames need them.
+@(private = "file")
+shaders_init :: proc(b: ^Gpu_Backend) -> vg.Error {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	for src, u in vg.SHADER_SOURCES {
+		for k in 0 ..< (2 if src.motion else 1) {
+			vp, fp := vg.shader_gpu_preludes(u, k == 1, context.temp_allocator)
+			p, _, ok := oksl.compile_pipeline({vertex = vg.shader_vertex(u), fragment = src.source, vertex_prelude = vp, fragment_prelude = fp}, {layout = .Oplat, no_cpu = true})
+			if !ok {
+				oksl.destroy_pipeline(p)
+				return .Shader_Compile
+			}
+			b.shaders[u][k] = {shader_keep(b, p.vertex), shader_keep(b, p.fragment)}
+			oksl.destroy_pipeline(p)
+		}
+	}
+	m, _, ok := oksl.compile(PROGRAM_VERT, {profile = .Glsl, stage = .Vertex, layout = .Oplat, no_cpu = true})
+	defer oksl.destroy(m)
+	if !ok {
+		return .Shader_Compile
+	}
+	b.program_vert = shader_keep(b, m)
+	return nil
+}
+
+// Custom programs' vertex shader: two triangles over the whole target, uv
+// 0..1 from its top-left at location 0 (program.odin), with no push block
+// of its own (the fragment's reads none of it).
+@(private = "file")
+PROGRAM_VERT :: `
+layout(location = 0) out vec2 uv;
+
+void main() {
+    // Two triangles: (0,0) (1,0) (1,1), (0,0) (1,1) (0,1).
+    uint k = uint(gl_VertexID) % 6u;
+    bool cx = k == 1u || k == 2u || k == 4u;
+    bool cy = k == 2u || k == 4u || k == 5u;
+    uv = vec2(cx ? 1.0 : 0.0, cy ? 1.0 : 0.0);
+    gl_Position = vec4(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 0.0, 1.0);
+}
+`
+
+@(private = "file")
+shader_keep :: proc(b: ^Gpu_Backend, m: ^oksl.Module) -> gpu.Shader {
+	return {
+		spirv       = slice.clone(mem.slice_to_bytes(m.spirv), b.allocator),
+		spirv_entry = oksl.SPIRV_ENTRY,
+		msl         = string(slice.clone(transmute([]u8)m.msl, b.allocator)),
+		msl_entry   = oksl.MSL_ENTRY,
+	}
+}
+
+@(private = "file")
+shader_free :: proc(b: ^Gpu_Backend, s: ^gpu.Shader) {
+	delete(s.spirv, b.allocator)
+	delete(s.msl, b.allocator)
+	s^ = {}
+}

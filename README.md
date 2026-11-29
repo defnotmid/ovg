@@ -57,8 +57,10 @@ Added in ovg:
   handles as markers, filled and outlined in one call (`draw_markers`),
   each pixel's coverage in closed form (see Shapes below).
 
-Two backends: a software rasterizer and an SDL_GPU backend (SDL3's GPU API:
-Vulkan on Linux and Windows, Metal on macOS, Direct3D 12 on Windows). Fonts are
+A software rasterizer and GPU backends: one on oplat's `gpu/` (Vulkan 1.3
+on Linux and Windows, Metal 3 on macOS), and the SDL_GPU backend (SDL3's GPU
+API: Vulkan, Metal, Direct3D 12 on Windows), which goes once its users move
+to oplat. Fonts are
 read and text shaped by [oglyph](https://github.com/defnotmid/oglyph), shapes'
 coverage and path booleans computed by
 [ocurves](https://github.com/defnotmid/ocurves), images decoded and PNGs
@@ -71,9 +73,10 @@ packages:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.0), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.1), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.0), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.5) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.0), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.1), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.0), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.10) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
-| `ovg/sdlgpu` (GPU backend) | `ovg`, `vendor:sdl3`; SDL 3 at runtime (the system library on Linux/macOS, the bundled DLL on Windows) |
+| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` (oplat, not yet tagged: its main); Vulkan 1.3 or Metal 3 at runtime |
+| `ovg/sdlgpu` (GPU backend on SDL_GPU) | `ovg`, `vendor:sdl3`; SDL 3 at runtime (the system library on Linux/macOS, the bundled DLL on Windows) |
 | `ovg/sdlsoft` (the software backend in a window) | `ovg`, `vendor:sdl3`; SDL 3 at runtime, and no GPU device |
 
 ## Use
@@ -108,6 +111,53 @@ vg.stroke_path(&c, &p, stroke)
 vg.flush(&c)
 image.write_png("out.png", sw.pixels, int(sw.width), int(sw.height))
 ```
+
+### oplat's gpu/
+
+```odin
+import vgg "ovg/gpu"
+
+g: vgg.Gpu_Backend
+vgg.init(&g)                    // a device of its own (or pass the host's ^gpu.Device)
+c: vg.Canvas
+vg.canvas_init(&c, vgg.backend(&g))
+// ... draw ...
+vg.flush(&c)                    // renders into the backend's offscreen texture
+shot, _ := vg.screenshot(&c)    // RGBA8, top-down
+```
+
+- `gpu/` tracks nothing, so the backend owns what a driver API would. Each
+  frame's tables (paint rows and quad blocks, states, shape instances,
+  motions, quads, program uniforms) are sized once and written in place
+  into a frame slot's memory: one CPU-written slab, grown to the largest
+  frame, which the slot keeps until the GPU is done with that frame. Draws
+  pull their quads and instances by `gl_VertexID`, and each draw's push
+  block (shaders/gpu.glsl) points at the tables, the shape store and the
+  draw's two textures. A barrier orders each pass, copy or host callback
+  after work that wrote.
+- `vg.flush(&c, vgg.output(&o))` renders the screen into a texture of the
+  caller's (`vgg.Output`: texture, format, size), a surface image the host
+  acquired, say. With `o.recorder` set, the frame is recorded into that
+  `^gpu.Recorder` and the host submits it, before ovg's frame after next.
+  Otherwise the backend submits its own and waits, unless
+  `g.frames_in_flight` (at most 3) lets that many frames keep running.
+- `update_image` stages the texels in the current slot; they are copied at
+  the next frame's head, or before a `read_image` or screenshot, so a read
+  right after an update sees it. New images are cleared there too.
+- `vgg.image_texture(&c, id)` is the `gpu.Texture` behind a canvas image,
+  `vgg.image_borrow_texture` an image drawing a texture the caller keeps,
+  and `vgg.velocity_textures` motion blur's velocity and nearness, written
+  at `Color_Output` (a reader follows a barrier from it). Textures and slabs
+  the backend lets go of wait for its frames and for the device's newest
+  submit when let go of, so a device shared between threads needs no table.
+- Custom programs take a fragment shader compiled with oksl's `.Oplat`
+  layout (`Program_Desc.gpu_spirv`, `gpu_msl`; program.odin), drawn with the
+  backend's own vertex shader. A `run_external` callback gets the frame's
+  `^gpu.Recorder`, outside any pass, with a barrier before and after it.
+- `tools/gpu_parity` holds it to the software backend (and the truth scenes
+  to their exact answers); `OVG_GPU_DEBUG=1` runs it on a validating
+  device. It passes on Linux (RADV, with Vulkan's synchronization
+  validation) and macOS (Apple M4, with Metal's API and shader validation).
 
 ### SDL_GPU
 

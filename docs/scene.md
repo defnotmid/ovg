@@ -1023,6 +1023,16 @@ when it goes.
 
 **Second ways (go when their callers have moved):**
 
+- The SDL_GPU backend (`sdlgpu/`, `tools/sdlgpu_parity`) beside the gpu/
+  one (`gpu/`, oplat's `gpu/`): it goes when onimite and the design app
+  draw on oplat. With it go `Program_Desc`'s SDL fields (vertex and
+  fragment SPIR-V, MSL and DXBC), `SHADER_BUFFERS`, `SHADER_SAMPLERS` and
+  `shader_bindings_ok`, and the vertex shaders' SDL halves (their vertex
+  input and uniforms, shape.vert's `first`). The shaders' other SDL-layout
+  declarations (`#ifndef OPLAT`: loose samplers, storage buffers) stay
+  while the software backend compiles its CPU programs in that layout,
+  until it moves to `.Oplat` too (oksl's CPU takes push bytes and spans).
+
 - `Paint_Slot` and `paint_gen`'s slot use: sharing a paint across canvas
   calls. A caller that shares paints builds a Scene (`draw_scene`), which
   names each paint once. `paint_gen` stays only if the state row cache
