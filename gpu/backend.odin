@@ -6,8 +6,10 @@
 // it. A frame's tables live in a frame slot's memory: one CPU-written slab,
 // filled in place, which the slot keeps until the GPU has finished the frame
 // that read it. Image uploads wait in the same memory and are copied at the
-// head of the next frame (or before a read). Every boundary between passes,
-// copies and host work is a barrier. Textures and slabs let go of wait on
+// head of the next frame (or before a read). A pass, copy or program waits
+// behind a barrier when it touches a texture work since the last one
+// wrote (or writes one it read); host work, before and after, always does.
+// Textures and slabs let go of wait on
 // the slot whose frame last could have used them.
 package ovg_gpu
 
@@ -163,6 +165,11 @@ Gpu_Backend :: struct {
 	quad_rows:        [dynamic]Quad_Row,
 	quads:            [dynamic][4]f32,
 	rows:             [dynamic]Row,
+	// Recording's hazards (render.odin): the textures written and read
+	// since the last barrier, and a pass's reads.
+	written:          [dynamic]gpu.Texture,
+	read:             [dynamic]gpu.Texture,
+	pass_reads:       [dynamic]gpu.Texture,
 	// Each frame shape instance's shape, as a word offset in `shapes`, and
 	// its scissor's pixels (target pixels x0, y0, x1, y1).
 	shape_offsets:    [dynamic]u32,
@@ -228,6 +235,9 @@ init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.al
 		group_words   = make([dynamic]u32, allocator),
 		twins         = make([dynamic]Cached_Texture, allocator),
 		twin_of       = make([dynamic]Twin_Of, allocator),
+		written       = make([dynamic]gpu.Texture, allocator),
+		read          = make([dynamic]gpu.Texture, allocator),
+		pass_reads    = make([dynamic]gpu.Texture, allocator),
 	}
 	defer if err != nil {
 		destroy(b)
@@ -303,6 +313,9 @@ destroy :: proc(b: ^Gpu_Backend) {
 	delete(b.quad_rows)
 	delete(b.quads)
 	delete(b.rows)
+	delete(b.written)
+	delete(b.read)
+	delete(b.pass_reads)
 	delete(b.shape_offsets)
 	delete(b.shape_clips)
 	delete(b.frame_words)

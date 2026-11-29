@@ -3,6 +3,7 @@ package ovg_gpu
 import "base:runtime"
 import "core:math"
 import "core:mem"
+import "core:slice"
 
 import gpu "deps:oplat/gpu"
 import vg ".."
@@ -668,9 +669,12 @@ Recording :: struct {
 	tables:    Tables,
 	shapes:    gpu.Gpu_Ptr,
 	in_pass:   bool,
-	// Work recorded since the last barrier: the next pass, copy or host
-	// work waits for it (ovg's passes never read their own targets).
-	dirty:     bool,
+	// Work this can't see came last (the frame's head: earlier frames,
+	// the staged uploads and the store's copies; or a host's work): the
+	// next pass, copy or program waits for all of it.
+	unknown:   bool,
+	// The pending row's index in the backend's rows.
+	pending_at: int,
 	// The open pass's targets, origin and view (target size, origin).
 	target:    gpu.Texture,
 	second:    gpu.Texture,
@@ -692,9 +696,11 @@ record_rows :: proc(b: ^Gpu_Backend, r: ^gpu.Recorder, images: ^vg.Image_Store, 
 		r      = r,
 		tables = tables,
 		shapes = gpu.slab_gpu(b.device, b.shapes.slab) if b.shapes.slab != 0 else 0,
-		dirty  = true,
+		unknown = true,
 	}
-	for row in b.rows {
+	clear(&b.written)
+	clear(&b.read)
+	for row, i in b.rows {
 		switch row.kind {
 		case .Draw, .Shapes:
 			if rec.gathering && continues(rec.pending, row) {
@@ -702,39 +708,81 @@ record_rows :: proc(b: ^Gpu_Backend, r: ^gpu.Recorder, images: ^vg.Image_Store, 
 				continue
 			}
 			flush(&rec)
-			rec.pending, rec.gathering = row, true
+			rec.pending, rec.gathering, rec.pending_at = row, true, i
 		case .Copy:
 			flush(&rec)
 			end_pass(&rec)
-			order(&rec)
+			order(&rec, {row.textures[0].texture}, {row.target.texture})
 			gpu.copy_texture_to_texture(r, row.textures[0].texture, row.target.texture)
-			rec.dirty = true
 		case .Program:
 			flush(&rec)
 			end_pass(&rec)
-			order(&rec)
 			run_program(&rec, row)
-			rec.dirty = true
 		case .External:
 			flush(&rec)
 			end_pass(&rec)
-			order(&rec)
+			// It may read or write anything, and what it does is unknown.
+			if rec.unknown || len(b.written) > 0 || len(b.read) > 0 {
+				barrier(&rec)
+			}
 			row.external.fn(row.external.user, r, images)
-			rec.dirty = true
+			rec.unknown = true
 		}
 	}
 	flush(&rec)
 	end_pass(&rec)
 }
 
-// A barrier after the work since the last one.
+// Orders work reading `reads` and writing `writes` (0s skipped) after the
+// work before it: a barrier when it reads a texture written since the last
+// one, writes one read or written since, or follows unknown work. Work
+// that touches none of those runs without one, so sibling layers, masks
+// and tiles drawn into textures of their own needn't wait for each other.
 @(private = "file")
-order :: proc(rec: ^Recording) {
-	if rec.dirty {
-		gpu.barrier(rec.r, ALL_STAGES, ALL_STAGES)
-		rec.b.stats.barriers += 1
-		rec.dirty = false
+order :: proc(rec: ^Recording, reads, writes: []gpu.Texture) {
+	b := rec.b
+	hazard := rec.unknown
+	for t in reads {
+		hazard ||= t != 0 && slice.contains(b.written[:], t)
 	}
+	for t in writes {
+		hazard ||= t != 0 && (slice.contains(b.written[:], t) || slice.contains(b.read[:], t))
+	}
+	if hazard {
+		barrier(rec)
+	}
+	for t in reads {
+		if t != 0 && !slice.contains(b.read[:], t) {
+			append(&b.read, t)
+		}
+	}
+	for t in writes {
+		if t != 0 && !slice.contains(b.written[:], t) {
+			append(&b.written, t)
+		}
+	}
+}
+
+@(private = "file")
+barrier :: proc(rec: ^Recording) {
+	gpu.barrier(rec.r, ALL_STAGES, ALL_STAGES)
+	rec.b.stats.barriers += 1
+	rec.unknown = false
+	clear(&rec.b.written)
+	clear(&rec.b.read)
+}
+
+// The rows from `first` drawn in one pass with it (flush's rule).
+@(private = "file")
+same_pass :: proc(first, row: Row) -> bool {
+	return(
+		(row.kind == .Draw || row.kind == .Shapes) &&
+		!first.own_pass &&
+		!row.own_pass &&
+		row.target.texture == first.target.texture &&
+		row.second.texture == first.second.texture &&
+		row.origin == first.origin \
+	)
 }
 
 // `row` draws right after `pending` with the same state, so one draw call
@@ -766,7 +814,7 @@ flush :: proc(rec: ^Recording) {
 	if row.own_pass || rec.target != row.target.texture || rec.second != row.second.texture || rec.origin != row.origin {
 		end_pass(rec)
 	}
-	begin_pass(rec, row.target, row.second, row.origin)
+	begin_pass(rec, rec.pending_at)
 	pipeline := get_pipeline(rec.b, row.key)
 	if pipeline == 0 {
 		return
@@ -795,14 +843,28 @@ flush :: proc(rec: ^Recording) {
 	}
 }
 
-// Starts a render pass on `target` (and `second`) if none is open, after a
-// barrier from the work before.
+// Starts the render pass of the rows from `first` if none is open, ordered
+// after the work before by what its draws read and write.
 @(private = "file")
-begin_pass :: proc(rec: ^Recording, target, second: Image, origin: [2]i32) {
+begin_pass :: proc(rec: ^Recording, first: int) {
 	if rec.in_pass {
 		return
 	}
-	order(rec)
+	b := rec.b
+	head := b.rows[first]
+	target, second, origin := head.target, head.second, head.origin
+	clear(&b.pass_reads)
+	for row, j in b.rows[first:] {
+		if j > 0 && !same_pass(head, row) {
+			break
+		}
+		for t in row.textures {
+			if t.texture != 0 && !slice.contains(b.pass_reads[:], t.texture) {
+				append(&b.pass_reads, t.texture)
+			}
+		}
+	}
+	order(rec, b.pass_reads[:], {target.texture, second.texture})
 	pass := gpu.Pass{}
 	pass.colors[0] = {texture = target.texture, load = .Load, store = .Store}
 	pass.colors[1] = {texture = second.texture, load = .Load, store = .Store}
@@ -821,7 +883,6 @@ end_pass :: proc(rec: ^Recording) {
 	if rec.in_pass {
 		gpu.pass_end(rec.r)
 		rec.in_pass = false
-		rec.dirty = true
 		rec.target, rec.second = 0, 0
 	}
 }
@@ -843,10 +904,14 @@ run_program :: proc(rec: ^Recording, row: Row) {
 	if p.uniform_size > 0 {
 		(^gpu.Gpu_Ptr)(&push[0])^ = rec.tables.bytes + gpu.Gpu_Ptr(c.uniforms.start)
 	}
+	reads: [vg.PROGRAM_MAX_CHANNELS]gpu.Texture
 	for i in 0 ..< p.num_samplers {
 		img := lookup_image(rec.images, c.channels[i]) if vg.image_id_valid(c.channels[i]) else nil
-		(^Binding)(&push[8 + 8 * i])^ = texture_binding(img)
+		binding := texture_binding(img)
+		(^Binding)(&push[8 + 8 * i])^ = binding
+		reads[i] = binding.texture
 	}
+	order(rec, reads[:p.num_samplers], {row.target.texture})
 	gpu.pass_begin(rec.r, {colors = {0 = {texture = row.target.texture, load = .Clear, store = .Store, clear = {0, 0, 0, 1 if opaque else 0}}}})
 	gpu.draw(rec.r, pipeline, &push, 6)
 	gpu.pass_end(rec.r)

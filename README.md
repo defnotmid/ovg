@@ -65,9 +65,10 @@ read and text shaped by [oglyph](https://github.com/defnotmid/oglyph), shapes'
 coverage and path booleans computed by
 [ocurves](https://github.com/defnotmid/ocurves), images decoded and PNGs
 written by [oicut](https://github.com/defnotmid/oicut), the shaders compiled
-by [oksl](https://github.com/defnotmid/oksl) (all Odin, MIT), read
+by [oksl](https://github.com/defnotmid/oksl), and the GPU reached through
+[oplat](https://github.com/defnotmid/oplat)'s `gpu/` (all Odin, MIT), read
 through the `deps` collection: clone them next to ovg and build with
-`-collection:deps=..` (the directory holding all five). ovg builds with Odin
+`-collection:deps=..` (the directory holding all six). ovg builds with Odin
 dev-2026-11a, as CI does. The other dependencies are Odin's own `vendor`
 packages:
 
@@ -75,7 +76,7 @@ packages:
 | --- | --- |
 | `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.0), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.1), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.0), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.10) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
-| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` (oplat, not yet tagged: its main); Vulkan 1.3 or Metal 3 at runtime |
+| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.2); Vulkan 1.3 or Metal 3 at runtime |
 | `ovg/sdlgpu` (GPU backend on SDL_GPU) | `ovg`, `vendor:sdl3`; SDL 3 at runtime (the system library on Linux/macOS, the bundled DLL on Windows) |
 | `ovg/sdlsoft` (the software backend in a window) | `ovg`, `vendor:sdl3`; SDL 3 at runtime, and no GPU device |
 
@@ -133,8 +134,11 @@ shot, _ := vg.screenshot(&c)    // RGBA8, top-down
   frame, which the slot keeps until the GPU is done with that frame. Draws
   pull their quads and instances by `gl_VertexID`, and each draw's push
   block (shaders/gpu.glsl) points at the tables, the shape store and the
-  draw's two textures. A barrier orders each pass, copy or host callback
-  after work that wrote.
+  draw's two textures. ovg orders its own work: a pass, copy or program
+  waits behind a barrier only when it reads a texture written since the
+  last one or writes one read or written since, and a host callback is
+  ordered before and after; independent passes (sibling layers, masks,
+  tiles) run without one between them.
 - `vg.flush(&c, vgg.output(&o))` renders the screen into a texture of the
   caller's (`vgg.Output`: texture, format, size), a surface image the host
   acquired, say. With `o.recorder` set, the frame is recorded into that
