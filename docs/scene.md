@@ -485,7 +485,7 @@ earlier output of ovg or against another renderer:
 - clips: rectangle, path and run, nested, against the product of their
   exact coverages.
 
-Parity between the backends (`tools/sdlgpu_parity`) is a second check on
+Parity between the backends (`tools/gpu_parity`) is a second check on
 top, not the reference. Where ovg differs from a reference renderer (resvg,
 a PDF juror) and the specification decides, ovg follows the specification
 and the difference is documented, not matched with a path of its own.
@@ -906,7 +906,7 @@ the bench, memory included.
 
 ## Backends
 
-**GPU (SDL_GPU).** Compiling a Scene builds:
+**GPU.** Compiling a Scene builds:
 
 - paths into ocurves grids, grouped by index, so a path drawn 5,000 times
   is built once (today's frame glyphs, generalised), and kept shapes as
@@ -991,7 +991,7 @@ blends would have added to them, for 1 to 2 ms a page. Along the way:
   quarter of the time.
 
 **Parity.** Both backends run the same paint shaders; the CPU's coverage is
-exact areas and the GPU's is grids, held together by `tools/sdlgpu_parity`
+exact areas and the GPU's is grids, held together by `tools/gpu_parity`
 within its tolerance.
 
 ## What stays, at first
@@ -1001,7 +1001,7 @@ within its tolerance.
   filter's input is a layer image, and today's filter code runs on it.
   Programs and externals target images, as today.
 - **Fonts and text layout**, oglyph, ocurves' booleans, and path utilities.
-- **The SDL_GPU backend's shaders and planner**, which now read the Scene's
+- **The GPU backend's shaders and planner**, which now read the Scene's
   compiled form.
 
 ## What goes: the removal ledger
@@ -1023,15 +1023,16 @@ when it goes.
 
 **Second ways (go when their callers have moved):**
 
-- The SDL_GPU backend (`sdlgpu/`, `tools/sdlgpu_parity`) beside the gpu/
-  one (`gpu/`, oplat's `gpu/`): it goes when onimite and the design app
-  draw on oplat. With it go `Program_Desc`'s SDL fields (vertex and
-  fragment SPIR-V, MSL and DXBC), `SHADER_BUFFERS`, `SHADER_SAMPLERS` and
-  `shader_bindings_ok`, and the vertex shaders' SDL halves (their vertex
-  input and uniforms, shape.vert's `first`). The shaders' other SDL-layout
-  declarations (`#ifndef OPLAT`: loose samplers, storage buffers) stay
-  while the software backend compiles its CPU programs in that layout,
-  until it moves to `.Oplat` too (oksl's CPU takes push bytes and spans).
+- ~~The SDL_GPU backend (`sdlgpu/`, `tools/sdlgpu_parity`) and the SDL
+  window (`sdlsoft/`, `tools/sdlsoft_demo`) beside gpu/~~: removed in
+  v0.1.21, with `Program_Desc`'s SDL fields (vertex and fragment SPIR-V,
+  MSL and DXBC; its gpu fields are now `spirv` and `msl`),
+  `SHADER_BUFFERS`, `SHADER_SAMPLERS` and `shader_bindings_ok` (the binding
+  order is test_shaders_compile's check now), and the vertex shaders' SDL
+  halves. The shaders' default-layout declarations (`#ifndef OPLAT`: loose
+  samplers, storage buffers) stay while the software backend compiles its
+  CPU programs in that layout, until it moves to `.Oplat` too (oksl's CPU
+  takes push bytes and spans).
 
 - `Paint_Slot` and `paint_gen`'s slot use: sharing a paint across canvas
   calls. A caller that shares paints builds a Scene (`draw_scene`), which

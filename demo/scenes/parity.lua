@@ -1,6 +1,6 @@
 -- One scene in two halves, labelled with the two backends, and the parity
 -- ovg measures between them. Both halves of this video come from one
--- render; the numbers are tools/sdlgpu_parity's (facts.lua).
+-- render; the numbers are tools/gpu_parity's (facts.lua).
 
 local beat = require("beat")
 local ui = require("ui")
@@ -32,8 +32,8 @@ local function render(f, lb)
   end
   local l = snap(lb - 0.5)
   group({ opacity = prog(lb, 0.5, 0.7) }, function()
-    ui.chip(960 - 40 - (1 - l) * 40 - text_width { "SDL_GPU · Vulkan", font = ui.MONO, size = 30 } - 42, 150,
-      "SDL_GPU · Vulkan", ui.A, ui.BG, 30)
+    ui.chip(960 - 40 - (1 - l) * 40 - text_width { "GPU · Vulkan", font = ui.MONO, size = 30 } - 42, 150,
+      "GPU · Vulkan", ui.A, ui.BG, 30)
     ui.chip(1000 + (1 - l) * 40, 150, "software rasterizer", ui.B, ui.BG, 30)
   end)
   if lb >= T.PARITY_POPS[1] then
@@ -46,9 +46,9 @@ local function render(f, lb)
   end
   if lb >= T.PARITY_POPS[2] then
     group({ opacity = prog(lb, T.PARITY_POPS[2], T.PARITY_POPS[2] + 0.2) }, function()
-      text { "parity checks match · mean difference under 0.1 / 255 · " .. facts.PARITY_GPU, x = 960, y = 920, align = "center",
+      text { "parity checks pass · mean difference under 0.1 / 255 · " .. facts.PARITY_GPU, x = 960, y = 920, align = "center",
         font = ui.SANS, size = 34, fill = ui.TEXT }
-      text { "ovg README · tools/sdlgpu_parity · the software backend is the GPU's pixel reference", x = 960,
+      text { "ovg README · tools/gpu_parity · the software backend is the GPU's pixel reference", x = 960,
         y = 964, align = "center", font = ui.MONO, size = 20, fill = ui.DIM }
     end)
   end

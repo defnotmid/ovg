@@ -30,7 +30,7 @@ struct Shape_Instance {
 // velocity is velocity.xy * p.x + velocity.zw * p.y + offset.xy, and
 // offset.z its nearness (0: it writes no motion). Row for row with the
 // frame's instances; declared and bound for the motion variants only, so a
-// still variant reflects (and SDL_GPU binds) three storage buffers.
+// still variant reflects three storage buffers here.
 #ifdef MOTION
 struct Shape_Motion {
     vec4 velocity;

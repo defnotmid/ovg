@@ -458,8 +458,8 @@ Shape_Motion :: struct {
 	nearness: f32,
 }
 
-// Backend-specific output for `render`; the SDL_GPU backend reads it as a
-// pointer to its `Output` (0 = its own offscreen screen texture).
+// Backend-specific output for `render`; ovg/gpu reads it as a pointer to
+// its `Output` (`output`; 0 = its own offscreen screen texture).
 Render_Output :: distinct u64
 
 Screenshot :: struct {

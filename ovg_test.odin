@@ -1003,7 +1003,7 @@ test_inverted_mask_no_pass :: proc(t: ^testing.T) {
 // A backdrop blur and a blend layer drawn into a render target (a UI's
 // frame image: oui's and onimite's frosted panels, an SVG's
 // mix-blend-mode) read that image: the draws after them land in it, and
-// nothing goes to the screen, which may have no texture (SDL_GPU output).
+// nothing goes to the screen, which may have no texture (a caller's Output).
 @(test)
 test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 	s: Sw

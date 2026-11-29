@@ -136,7 +136,7 @@ test_program_unsupported :: proc(t: ^testing.T) {
 	canvas_init(&c, software_backend(&b))
 	defer canvas_destroy(&c)
 	// No CPU program: the software backend can't run it.
-	_, err := create_program(&c, {frag_spirv = {1, 2, 3, 4}})
+	_, err := create_program(&c, {spirv = {1, 2, 3, 4}})
 	testing.expect_value(t, err, Error.Unsupported_Operation)
 }
 

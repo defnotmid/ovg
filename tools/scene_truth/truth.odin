@@ -1,6 +1,6 @@
 // Scenes with known answers: each case builds a Scene and says how far a
 // render of it is from exact truth (coverage as exact areas, composites
-// and masks as their formulas), in 8-bit levels. tools/sdlgpu_parity runs
+// and masks as their formulas), in 8-bit levels. tools/gpu_parity runs
 // every case on both backends; ovg's own tests check the software backend
 // against the same truths.
 package scene_truth

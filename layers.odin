@@ -219,7 +219,7 @@ LAYER_MAX_EXACT_SIGMA :: 6
 // them, for the layer to draw as a group (layer_group) rather than in a
 // pass of its own. A group's pixel composites its instances one after
 // another, so its cost grows with their curves, where a pass's cost is
-// the pass. Measured on the SDL_GPU backend: N shapes of K vertices at
+// the pass. Measured on the GPU before the move to oplat: N shapes of K vertices at
 // opacity 0.35, grouped against offscreen, cross over between 478 K and
 // 680 K words on RADV whatever K; on an M4 grouping still wins to 2 M
 // words, and both lose from 800 K with K = 2048. A map's layer of 336

@@ -1,17 +1,19 @@
 // What every fragment shader of ovg's backends shares, in GLSL ES 3.0 as
 // oksl compiles it: the paints and the paint's colour. Each backend
 // compiles each unit with this ahead of it (oksl's Options.prelude): the
-// SDL_GPU backend for the GPU, the software backend for oksl's CPU program.
+// gpu backend under oplat's layout (OPLAT), the software backend for oksl's
+// CPU program in oksl's default layout.
 //
 // A shape draw's paint is a row of `paints`, five vec4 (ovg.Params packed
 // by ovg.pack_paint_row), so draws with different paints share one draw
 // call. A quad unit (QUAD_UNIT: clears, filters, the motion passes) reads
 // its block instead: on the GPU the vec4s of `paints` from its index on,
-// after the frame's rows; on the CPU a uniform. SDL_GPU binds a fragment
-// shader's samplers, then its storage buffers, in declaration order:
-// `tex`, `glyphtex`, then `paints` and the shape units' buffers
-// (shapes.glsl). Under oplat's gpu/ layout (OPLAT) they are fields of the
-// unit's push block `ovg_push` instead (gpu.glsl): the macros below name either.
+// after the frame's rows; on the CPU a uniform. In the default layout a
+// unit's samplers and storage buffers are loose, and the software backend
+// binds them in declaration order: `tex`, `glyphtex`, then `paints` and the
+// shape units' buffers (shapes.glsl). Under oplat's layout (OPLAT) they are
+// fields of the unit's push block `ovg_push` instead (gpu.glsl): the macros
+// below name either.
 
 const int FILL_GRADIENT = 0;
 const int FILL_IMAGE = 1;

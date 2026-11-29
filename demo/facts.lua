@@ -4,11 +4,11 @@
 local M = {}
 
 -- "The software backend is the pixel reference for the GPU backend":
--- tools/sdlgpu_parity on an RX 9070 XT (Vulkan, RADV), 2026-10-26: 35 / 35
--- checks match, the mean difference under 0.1 / 255 in each (at most
--- 0.066; most within one or two 8-bit steps; a few edge pixels of text
--- effects, SVG and filters differ more).
-M.PARITY = "35 / 35"
+-- tools/gpu_parity on an RX 9070 XT (Vulkan, RADV), 2026-11-29: 85 / 85
+-- checks pass, the mean difference under 0.1 / 255 in each scene (at most
+-- 0.096; most within one or two 8-bit steps; a few edge pixels of blends,
+-- filters and text effects differ more).
+M.PARITY = "85 / 85"
 M.PARITY_GPU = "RX 9070 XT · Vulkan (RADV)"
 
 -- "SVG import": tools/svg_suite, the curated resvg subset all passing, and

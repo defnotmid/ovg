@@ -371,16 +371,16 @@ Program_Pipeline :: struct {
 @(private = "file")
 gpu_create_program :: proc(data: rawptr, desc: vg.Program_Desc) -> (vg.Backend_Program, vg.Error) {
 	b := (^Gpu_Backend)(data)
-	if len(desc.gpu_spirv) == 0 && len(desc.gpu_msl) == 0 {
+	if len(desc.spirv) == 0 && len(desc.msl) == 0 {
 		return {}, .Unsupported_Operation
 	}
 	p := new(Program, b.allocator)
 	p^ = {
 		frag = {
-			spirv = slice.clone(desc.gpu_spirv, b.allocator),
-			spirv_entry = strings.clone(string(desc.gpu_spirv_entry) if desc.gpu_spirv_entry != nil else "main", b.allocator),
-			msl = string(slice.clone(desc.gpu_msl, b.allocator)),
-			msl_entry = strings.clone(string(desc.gpu_msl_entry) if desc.gpu_msl_entry != nil else "main", b.allocator),
+			spirv = slice.clone(desc.spirv, b.allocator),
+			spirv_entry = strings.clone(string(desc.spirv_entry) if desc.spirv_entry != nil else "main", b.allocator),
+			msl = string(slice.clone(desc.msl, b.allocator)),
+			msl_entry = strings.clone(string(desc.msl_entry) if desc.msl_entry != nil else "main", b.allocator),
 		},
 		uniform_size = desc.uniform_size,
 		num_samplers = desc.num_samplers,

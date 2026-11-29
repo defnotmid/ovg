@@ -57,11 +57,8 @@ Added in ovg:
   handles as markers, filled and outlined in one call (`draw_markers`),
   each pixel's coverage in closed form (see Shapes below).
 
-A software rasterizer and GPU backends: one on oplat's `gpu/` (Vulkan 1.3
-on Linux and Windows, Metal 3 on macOS), and the SDL_GPU backend (SDL3's GPU
-API: Vulkan, Metal, Direct3D 12 on Windows), which goes once its users move
-to oplat. Fonts are
-read and text shaped by [oglyph](https://github.com/defnotmid/oglyph), shapes'
+A software rasterizer and a GPU backend on oplat's `gpu/` (Vulkan 1.3 on
+Linux and Windows, Metal 3 on macOS). Fonts are read and text shaped by [oglyph](https://github.com/defnotmid/oglyph), shapes'
 coverage and path booleans computed by
 [ocurves](https://github.com/defnotmid/ocurves), images decoded and PNGs
 written by [oicut](https://github.com/defnotmid/oicut), the shaders compiled
@@ -69,16 +66,13 @@ by [oksl](https://github.com/defnotmid/oksl), and the GPU reached through
 [oplat](https://github.com/defnotmid/oplat)'s `gpu/` (all Odin, MIT), read
 through the `deps` collection: clone them next to ovg and build with
 `-collection:deps=..` (the directory holding all six). ovg builds with Odin
-dev-2026-11a, as CI does. The other dependencies are Odin's own `vendor`
-packages:
+dev-2026-11a, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
 | `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.0), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.1), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.0), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.16) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.7); Vulkan 1.3 or Metal 3 at runtime |
-| `ovg/sdlgpu` (GPU backend on SDL_GPU) | `ovg`, `vendor:sdl3`; SDL 3 at runtime (the system library on Linux/macOS, the bundled DLL on Windows) |
-| `ovg/sdlsoft` (the software backend in a window) | `ovg`, `vendor:sdl3`; SDL 3 at runtime, and no GPU device |
 
 ## Use
 
@@ -87,11 +81,12 @@ git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.0 https://github.com/defnotmid/oglyph
 git clone -b v0.1.1 https://github.com/defnotmid/ocurves
 git clone -b v0.1.0 https://github.com/defnotmid/oicut
-git clone -b v0.1.5 https://github.com/defnotmid/oksl
+git clone -b v0.1.16 https://github.com/defnotmid/oksl
+git clone -b v0.1.7 https://github.com/defnotmid/oplat   # for ovg/gpu
 ```
 
 ```odin
-import vg "deps:ovg"   // -collection:deps=.. (the directory holding ovg, oglyph, ocurves, oicut and oksl)
+import vg "deps:ovg"   // -collection:deps=.. (the directory holding ovg and its dependencies)
 import image "deps:oicut/image"
 
 sw: vg.Software_Backend
@@ -151,7 +146,31 @@ shot, _ := vg.screenshot(&c)    // RGBA8, top-down
   `vgg.read_texture`.
 - `update_image` stages the texels in the current slot; they are copied at
   the next frame's head, or before a `read_image` or screenshot, so a read
-  right after an update sees it. New images are cleared there too.
+  right after an update sees it. New images are cleared there too, so a
+  partly updated image samples transparent texels where it was never
+  written.
+- Gray8 images are stored as R8, Gray16 as R16, RGBA16F as
+  `RGBA16_Float`. An image with `Generate_Mipmaps` gets a texture of that
+  many levels, uploaded from the same CPU builder as the software
+  backend's (`image_levels_build`), and samplers blend between levels.
+- Shapes a caller keeps (`Shape`, found by its id) upload once into the
+  backend's shape store, a GPU-only slab, and are drawn from it every
+  frame; a frame's new words (new shapes, paths filled this frame, group
+  grids) go up in one copy. Nothing is freed shape by shape: a store a
+  frame outgrows is copied on the GPU into one four times what it needs,
+  and one past what the shaders index starts over with that frame's
+  shapes. `g.stats` counts a frame's shape instances, the words it
+  uploaded, and whether the store grew or started over.
+- Shape draws aren't scissored by draw: each instance carries its
+  scissor's pixels, and the vertex shader marks those whose quad reaches
+  out of them, whose pixels then test them, so shapes under different
+  scissors draw in one call.
+- Pipelines are made once per blend, target format, fragment shader
+  (quads, filters, shapes, box shapes, groups, groups of markers, and
+  motion blur's composite and resolve) and second target (a velocity
+  twin's, or the resolve's nearness). There is no depth or stencil buffer.
+  Filter intermediates and velocity twins are kept per image shape and
+  released after 2 frames unused.
 - `vgg.image_texture(&c, id)` is the `gpu.Texture` behind a canvas image,
   `vgg.image_borrow_texture` an image drawing a texture the caller keeps,
   and `vgg.velocity_textures` motion blur's velocity and nearness, written
@@ -159,7 +178,7 @@ shot, _ := vg.screenshot(&c)    // RGBA8, top-down
   the backend lets go of wait for its frames and for the device's newest
   submit when let go of, so a device shared between threads needs no table.
 - Custom programs take a fragment shader compiled with oksl's `.Oplat`
-  layout (`Program_Desc.gpu_spirv`, `gpu_msl`; program.odin), drawn with the
+  layout (`Program_Desc.spirv`, `msl`; program.odin), drawn with the
   backend's own vertex shader. A `run_external` callback gets the frame's
   `^gpu.Recorder`, outside any pass, with a barrier before and after it.
 - `tools/gpu_parity` holds it to the software backend (and the truth scenes
@@ -167,155 +186,15 @@ shot, _ := vg.screenshot(&c)    // RGBA8, top-down
   device. It passes on Linux (RADV, with Vulkan's synchronization
   validation) and macOS (Apple M4, with Metal's API and shader validation).
 
-### SDL_GPU
-
-```odin
-import vgsdl "ovg/sdlgpu"
-
-gpu: vgsdl.SDL_Backend
-vgsdl.init(&gpu)                // own headless device (or pass the host's)
-c: vg.Canvas
-vg.canvas_init(&c, vgsdl.backend(&gpu))
-// ... draw ...
-vg.flush(&c)                    // renders into the backend's offscreen texture
-shot, _ := vg.screenshot(&c)    // RGBA8, top-down
-```
-
-- `init(&gpu, device)` borrows the host's `^sdl.GPUDevice` (e.g. the one its
-  window renders with). With no device it initializes SDL video, falling back
-  to the `offscreen` video driver when there is no display, and creates a
-  headless device accepting SPIR-V, MSL or DXBC. `SDL_GPU_DRIVER` picks
-  SDL's driver.
-- `vg.flush(&c, vgsdl.output(&o))` renders the screen into a caller texture
-  (`vgsdl.Output`: texture, format, size). With `o.command_buffer` set, the
-  frame is recorded into that command buffer and the caller submits it; that
-  is required for swapchain textures, which belong to the command buffer that
-  acquired them. Otherwise the backend submits and waits.
-- `vgsdl.image_texture(&c, id)` is the `^sdl.GPUTexture` behind a canvas image,
-  and `vgsdl.offscreen_texture(&gpu)` is the default screen texture, for
-  compositing in host UI code. `vgsdl.read_texture` copies a texture back.
-  `vgsdl.image_borrow_texture(&c, id, texture, w, h, format)` is the other
-  way round: an image that draws a texture the caller keeps (another
-  renderer's output), never released with the image; given its id again it
-  points the image at a new texture without allocating, frame after frame.
-- Each `flush` records one command buffer (its streams uploaded in a copy
-  pass: vertices, paints, shape instances and shape words; then a render
-  pass per target run) and waits on a fence, unless
-  `gpu.frames_in_flight` (at most 3) lets that many frames keep running while
-  the next is recorded; reading a frame back waits for its own copy. Image
-  uploads use their own command buffers, submitted before the frame's. An
-  `update_image` of the same size as the image's last goes through transfer
-  buffers the image keeps, as many as such updates had in flight at once (3 to
-  4 at 2 frames in flight), until it is deleted or updated at another size; an
-  image filled once keeps none.
-  Filter intermediates and the buffers a frame needs are
-  created before its command buffer is recorded: SDL_GPU submits a command
-  buffer when it creates a texture, a submit may defragment memory (moving
-  textures), and a texture the frame had already bound then lost the draws
-  made into it (rare, history-dependent pixel errors on RADV).
-- A device shared between threads needs a `Retired` table: `vgsdl.init(&gpu,
-  device, retired = &table)`. On SDL's Vulkan driver a texture or buffer
-  released on one thread while another presents can be written after it is
-  freed (a presenting submit may defragment memory, or on a device with no
-  claimed window, any submit). With a table the backend's releases wait in it,
-  from any thread, until `retired_release` gives them back, called between
-  presents on the thread that presents, even when it skips a present, since
-  nothing else frees them. The caller's own objects go in with `retire_texture`
-  and `retire_buffer`. Transfer buffers stay out: SDL makes them dedicated
-  allocations, which a defrag never moves, so queuing them would only hold
-  memory. Without a table everything is released at once, as a device used from
-  one thread can be.
-- Redundant state is skipped within a render pass: uniforms, samplers and
-  scissor are set only when they change.
-- Shape draws aren't scissored by draw: each instance carries its
-  scissor's pixels, and the vertex shader marks those whose quad reaches
-  out of them, whose pixels then test them, so shapes under different
-  scissors draw in one call.
-- Shapes a caller keeps (`Shape`, found by its id) upload once into the
-  backend's shape store and are drawn from it every frame; a frame's new
-  words (new shapes, paths filled this frame, group grids) go up in one
-  copy. Nothing is freed shape by shape: when a frame's shapes don't fit,
-  the store starts over in a buffer four times their size. `gpu.stats`
-  counts a frame's shape instances, the words it uploaded and whether the
-  store started over (`shape_restarts`).
-- Pipelines are cached by blend factors, target format, fragment shader
-  (quads, shapes, box shapes, groups, hairlines, groups of markers, and
-  motion blur's composite and resolve) and second target (a velocity
-  twin's, or the resolve's nearness). There is no depth or stencil buffer. Blur
-  intermediates and velocity twins are kept per image shape and released
-  after 2 frames unused.
-- Gray8 images are stored as R8, Gray16 as R16, RGBA16F as
-  `R16G16B16A16_FLOAT`. An image with `Generate_Mipmaps` gets a texture of
-  that many levels, uploaded from the same CPU builder as the software
-  backend's (`image_levels_build`), and samplers blend between levels.
-- Tested on Linux (Vulkan, RADV) and macOS (Metal, Apple M4: tests and
-  `tools/sdlgpu_parity` pass) and on Windows 11 (Direct3D 12 under WARP:
-  `tools/sdlgpu_parity` passes headless; Vulkan and a window on Windows are
-  untested).
-- New images are cleared to transparent: SDL_GPU leaves texture contents
-  undefined (garbage on Metal), and a partly updated image samples texels
-  it never wrote.
-- On Windows the backend runs on Vulkan or Direct3D 12: it takes SPIR-V
-  where the device does, else MSL, else DXBC (Shader Model 5.1, from oksl),
-  and fails with `.Unsupported_Operation` on a device that takes none.
-  WARP, Windows' software adapter, renders far slower than ovg's software
-  backend, so pick hardware or the software backend. Direct3D counts a
-  draw's `SV_VertexID` from 0, so `shape.vert` reads the draw's first
-  instance row from a uniform (`first`), pushed when a draw's start
-  changes, on every driver.
-
-### A window without a GPU
-
-`ovg/sdlsoft` shows the software backend's screen in an SDL window through
-SDL's window surface, the window's framebuffer in main memory, so a window
-needs no GPU device. The frames are the same as the GPU backend's (one
-frame format), so an app can draw on SDL_GPU where there is a real GPU and
-fall back to this, from the same drawing code.
-
-```odin
-import "ovg/sdlsoft"
-
-sw: vg.Software_Backend
-vg.software_backend_init(&sw)
-sw.pool = &pool.work_pool       // oicut's Work_Pool: row bands on every core
-c: vg.Canvas
-vg.canvas_init(&c, vg.software_backend(&sw))
-pr: sdlsoft.Presenter
-sdlsoft.presenter_init(&pr, window)
-// each frame
-w, h := sdlsoft.window_pixels(window)
-vg.set_size(&c, w, h)
-// ... draw ...
-vg.flush(&c)
-sdlsoft.present(&pr, &sw)       // false when SDL gives no surface (sdl.GetError)
-```
-
-- A window shown this way is not claimed for an SDL_GPU device: SDL lets a
-  window have a surface or a GPU swapchain, not both.
-- The screen is premultiplied; where it isn't opaque the window shows it
-  over black.
-- On a machine whose only SDL_GPU device is WARP (Direct3D 12 on the CPU),
-  this is the faster way by far. On a 4-core Windows 11 VM,
-  `tools/sdlsoft_demo` (a 1280x800 frame of 300 panels, 100 outlines and 40
-  lines of text, redrawn every frame) runs at 135-250 fps (render 2.8-4.9
-  ms, present 0.5-1.0 ms), where an app's comparable frame through SDL_GPU on
-  WARP took about 830 ms. On Linux with 24 threads it runs at about 188 fps.
-- `sdlsoft.present_pixels(&pr, src)` presents any RGBA8 pixels, such as an
-  image a frame was drawn into whole: `vg.software_backend_image(&c, id)` is
-  an image's pixels in place on the software backend, as of the last flush.
-- `odin test sdlsoft` checks a frame and an image reach the window pixel for
-  pixel on SDL's `offscreen` video driver; it skips where that driver makes
-  no window (macOS, without an EGL library).
-
 ### Shaders
 
 The shaders are GLSL ES 3.0 in `shaders/`, compiled by
-[oksl](https://github.com/defnotmid/oksl) when the backend starts (`init`,
-about 4 ms for all of them) to the device's SPIR-V (Vulkan), MSL (Metal) or
-DXBC (Direct3D 12):
-nothing is compiled ahead of time and no shader toolchain is needed.
-`shaders.odin` lists the units: `quad.vert` and `shape.vert` (instances
-pulled from a storage buffer by `gl_VertexID`, six vertices an instance),
+[oksl](https://github.com/defnotmid/oksl) when a backend starts: for gpu/
+under oplat's layout to SPIR-V (Vulkan) or MSL (Metal), and for the
+software backend to oksl's CPU programs. Nothing is compiled ahead of time
+and no shader toolchain is needed. `shaders.odin` lists the units:
+`quad.vert` and `shape.vert` (quads and instances pulled from the unit's
+push block by `gl_VertexID`, six vertices each; `shaders/gpu.glsl`),
 and the fragment units `main.frag` (clears, image copies), `filter.frag`,
 `shape.frag` (with `SHAPE_BOX` for instances without rotation or skew),
 `group.frag`, `markers.frag` and `velocity.frag`, each compiled after
@@ -323,12 +202,13 @@ and the fragment units `main.frag` (clears, image copies), `filter.frag`,
 ocurves' `curves.glsl` (its `curves.GLSL`, from the same package as the
 words it reads) and `shapes.glsl`. Each fragment unit but the filters' and
 the motion passes' has a `MOTION` variant writing a second target (a
-velocity twin). SDL_GPU has no specialization constants, so the shader type
-and glyph mode come from the paint row and are branched on at runtime, as in
-femtovg. A unit's samplers and storage buffers are checked at compile
-against the order the renderer binds them (`shader_bindings_ok`), and
-`test_shaders_compile` compiles every unit for SPIR-V, MSL, DXBC and oksl's
-CPU program, linked with its vertex shader, without a GPU.
+velocity twin). The shader type and glyph mode come from the paint row and
+are branched on at runtime, as in femtovg, so one pipeline draws every
+paint. `test_shaders_compile_gpu` compiles every unit under oplat's layout
+for SPIR-V and MSL, linked with its vertex shader, and
+`test_shaders_compile` every unit the software backend shades for oksl's
+CPU program, its samplers and buffers in the order that backend binds
+them, without a GPU.
 
 ### Recording on other threads
 
@@ -344,7 +224,7 @@ rec: vg.Recorded_Frame
 vg.canvas_take(&rc, &rec)           // like flush: the frame moves into rec
 
 p: vg.Player                        // on the backend's thread, one per recording canvas
-vg.player_init(&p, vgsdl.backend(&gpu), &shared)
+vg.player_init(&p, vgg.backend(&g), &shared)
 vg.player_apply(&p, &rec)           // image allocations, uploads, frees, programs
 vg.player_render(&p, &rec)          // what flush would have rendered
 ```
@@ -374,7 +254,7 @@ vg.set_motion(&c, vg.transform_multiply(vg.transform_inverse(mid), open))
 // ... draw it ...
 vg.flush(&c)
 v, n := vg.software_backend_velocity(&sw)       // [][2]f32, []f32
-vt, nt := vgsdl.velocity_textures(&gpu)          // R16G16_FLOAT, R16_FLOAT
+vt, nt := vgg.velocity_textures(&g)              // RG16_Float, R16_Float
 ```
 
 - `set_motion(c, opened)` maps a point's place at the middle of the shutter
@@ -391,8 +271,8 @@ vt, nt := vgsdl.velocity_textures(&gpu)          // R16G16_FLOAT, R16_FLOAT
   drew. Programs and external work write no motion.
 - The screen and each layer's content keep a velocity twin, (a * velocity,
   a * nearness, a) per pixel: `[4]f32` in the software backend,
-  `R16G16B16A16_FLOAT` on the GPU, whose shape shaders write it as a second
-  target. `tools/sdlgpu_parity` draws every scene again with motion blur:
+  `RGBA16_Float` on the GPU, whose shape shaders write it as a second
+  target. `tools/gpu_parity` draws every scene again with motion blur:
   its pixels don't change, and the velocity and nearness match the software
   backend's (`motion_test.odin` checks them against each draw's motion).
 - Cost: off, nothing more is recorded, allocated or drawn (the software
@@ -402,7 +282,7 @@ vt, nt := vgsdl.velocity_textures(&gpu)          // R16G16_FLOAT, R16_FLOAT
 ## Filters and paint extras
 
 SVG filter primitives and paint options, implemented once in
-`shaders/filter.frag`, which both backends run: SDL_GPU on the GPU, the
+`shaders/filter.frag`, which both backends run: gpu/ on the GPU, the
 software backend on oksl's CPU program, each pass's paint from the same
 `filter_plan`.
 
@@ -560,8 +440,7 @@ for run in layout.runs {
   fill rows (outline, transform, solid or gradient) and its outlines cached,
   so a warm glyph draws without parsing or allocating. A line of 20 Noto
   emoji (321 fills) builds in 0.41 ms at 64 px and 0.87 ms at 512 px
-  (layout, shapes, commands; Ryzen 9 9900X3D, `-o:speed`); the SDL_GPU
-  frame with readback takes 1.7 ms at 64 px.
+  (layout, shapes, commands; Ryzen 9 9900X3D, `-o:speed`).
 
 ## SVG import
 
@@ -829,9 +708,8 @@ flush, like `filter_image`.
 
 ```odin
 prog, err := vg.create_program(&c, {
-	frag_spirv = spirv, frag_msl = msl, frag_msl_entry = "main0",
-	vert_spirv = vert_spv, vert_msl = vert_msl, vert_msl_entry = "vs_main",
-	frag_dxbc = dxbc, frag_dxbc_entry = "main", vert_dxbc = vert_dxbc, vert_dxbc_entry = "main",  // Direct3D 12
+	spirv = spirv, spirv_entry = oksl.SPIRV_ENTRY,   // oksl's .Oplat layout, for gpu/
+	msl = msl, msl_entry = oksl.MSL_ENTRY,
 	uniform_size = size_of(Params), num_samplers = 1,
 	cpu = my_cpu_shader, cpu_user = &state,   // software backend
 })
@@ -845,16 +723,13 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   (Shadertoy). Uniform bytes are copied into the frame (`Frame.bytes`,
   16-byte aligned). Channel `n` samples `channels[n]`; unbound channels read
   transparent black, and a channel may not be the target.
-- SDL_GPU: the program gets its own render pass and one quad,
-  with one pipeline cached per (target format, opaque). Bindings follow
-  SDL_GPU's convention, as oksl emits them:
-  - Vertex input: position in target pixels at location 0, uv (0..1 from the
-    top-left) at location 1.
-  - Vertex uniform: the target size as a vec4 (set 1).
-  - Fragment: uv at location 0, channel samplers at set 2 (binding n), the
-    uniform block at set 3.
-  - Sampler filtering and wrap follow each channel image's `Nearest` /
-    `Repeat_X` / `Repeat_Y` flags.
+- gpu/: the program gets its own pass and one quad drawn by the backend's
+  vertex shader, with one pipeline per (target format, opaque). Under
+  oksl's `.Oplat` layout the fragment shader's loose uniforms and channels
+  are its push block: a pointer to the uniform block (Odin's struct
+  layout), then each channel's texture and sampler handles. It reads uv
+  (0..1 from the top-left) at location 0. Sampler filtering and wrap
+  follow each channel image's `Nearest` / `Repeat_X` / `Repeat_Y` flags.
 - `read_image` copies an image's texels back as stored (RGBA16F: four f16
   per pixel), as of the last flush; `update_image` takes the same layout.
 - Software: calls `cpu(user, uniforms, w, h, out, stride, format, sampler)`
@@ -873,11 +748,11 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   `fn(user, gpu, images)` sees what earlier commands made, and later draws
   see its output (a 3D render into a canvas image that samples this frame's
   video frame, say). `images` is the store the frame's images live in (the
-  canvas's, or the player's when a recording plays). On SDL_GPU `gpu` is the
-  frame's `^sdl.GPUCommandBuffer`, outside any pass; `fn` records into it
-  (closing the passes it opens) without submitting it or creating
-  textures, and `vgsdl.image_store_texture(images, id)` gives an image's
-  texture. The software backend calls `fn` with `gpu = nil`; it reads and
+  canvas's, or the player's when a recording plays). On gpu/ `gpu` is the
+  frame's `^gpu.Recorder`, outside any pass; `fn` records into it without
+  submitting it and orders its own work with barriers (ovg puts one before
+  and after it), and `vgg.image_store_texture(images, id)` gives an
+  image's texture. The software backend calls `fn` with `gpu = nil`; it reads and
   writes an image's pixels through `image_store_get(images, id)`. ovg
   doesn't track the images `fn` touches (layers neither bound nor redirect
   it). On a recording canvas `user` must outlive the frame's playback;
@@ -978,8 +853,8 @@ every part follows:
   quarter of the curves of the last one, so a shape gains at most a third
   of its words and a simple one none. Each draw takes the coarsest copy
   within 1/8 px of the shape at the most its transform stretches any way
-  (`shape_level`), its fill and its hairline alike, and the SDL_GPU store
-  places only the copies drawn; shapes built for one frame (`fill_path`,
+  (`shape_level`), its fill and its hairline alike, and the GPU's shape
+  store places only the copies drawn; shapes built for one frame (`fill_path`,
   `stroke_path`, a layout's variable-font glyphs) keep none. Neighbouring
   shapes stay joined within what their antialiased edges already leave.
   A map application's map of 17,758 urban areas (RX 9070 XT, 1280 x 800):
@@ -1017,10 +892,13 @@ every part follows:
   bound to oksl as images, which it filters by the GPU's rule (RADV's), and
   it uses the top-left fill rule. Only clears, blending into the target and
   the velocity resolve (a copy out of the screen's twin) are its own Odin.
-  `tools/sdlgpu_parity` renders the scenes in `tools/scenes` on both backends
-  and diffs them; on an RX 9070 XT (Vulkan, RADV) all 35 checks match, with
-  a mean difference under 0.1 / 255 in each: most pixels within one or two
-  8-bit steps, a few edge pixels of text, emoji and filters further apart.
+  `tools/gpu_parity` renders the scenes in `tools/scenes` on both backends
+  and diffs them, again with motion blur, and the truth scenes
+  (`tools/scene_truth`) against their exact answers; on an RX 9070 XT
+  (Vulkan, RADV) and an Apple M4 (Metal) all 85 checks pass, with a mean
+  difference under 0.1 / 255 in each scene: most pixels within one or two
+  8-bit steps, a few edge pixels of blends, filters and text effects
+  further apart.
 - **The software backend draws a frame in row bands** of 16 rows: the
   clears and shape draws between target switches, filters, programs and
   externals are a run, each instance is binned once into the bands it
@@ -1084,7 +962,7 @@ every part follows:
   (`layer_stack_begin(..., root_layer = true)`); inside a pushed layer it
   draws nothing.
 - **Images are top-down on both backends**, including images rendered into
-  (SDL_GPU puts y = 0 at the top of every target), so a render target can be
+  (oplat puts y = 0 at the top of every target), so a render target can be
   used as an image paint without `Flip_Y`.
 - **Paints are plain values.** Multi-stop gradients borrow their stop slice;
   it only has to live for the draw call.
@@ -1285,8 +1163,8 @@ every part follows:
 
 ## Implementation notes
 
-- Software + SDL_GPU backends (femtovg: OpenGL / wgpu) behind a runtime
-  backend interface.
+- Software and GPU (oplat) backends (femtovg: OpenGL / wgpu) behind a
+  runtime backend interface.
 - The software backend matches the GPU shader: the same shape coverage,
   one gradient formula for linear/box/radial (the radial path was off by
   half a feather), no double `Flip_Y`, GPU texel conversions, rounding to 8
@@ -1309,7 +1187,7 @@ every part follows:
 ## Test
 
 ```sh
-# with oglyph, ocurves, oicut and oksl cloned next to ovg (see Use); every build takes -collection:deps=..
+# with ovg's dependencies cloned next to it (see Use); every build takes -collection:deps=..
 # (fonts and shaping are tested in oglyph: odin test font / shape there; shapes' words and booleans in ocurves)
 odin test . -collection:deps=.. -vet -strict-style    # core + software backend
 odin test svg -collection:deps=.. -vet -strict-style  # SVG import: parsing, drawing, hostile files
@@ -1317,11 +1195,9 @@ odin test lottie -collection:deps=.. -vet -strict-style # Lottie import: parsing
 ./tools/svg_suite/run.sh                              # SVG import vs resvg reference PNGs
 ./tools/lottie_suite/run.sh                           # Lottie import vs lottie-web reference PNGs
 odin run tools/bench -collection:deps=.. -o:speed     # CPU time and allocations per warm frame, generated workloads
-odin check sdlgpu -collection:deps=.. -no-entry-point -vet -strict-style  # SDL_GPU backend
-odin test sdlgpu -collection:deps=.. -vet -strict-style  # its release table; needs the SDL3 library, no GPU
-odin run tools/sdlgpu_parity -collection:deps=.. -- out_dir # SDL_GPU vs software, headless
-odin check sdlgpu -collection:deps=.. -no-entry-point -target:darwin_arm64    # macOS / Windows compile
-odin check sdlgpu -collection:deps=.. -no-entry-point -target:windows_amd64
+odin check gpu -collection:deps=.. -no-entry-point -vet -strict-style  # GPU backend (oplat)
+odin check gpu -collection:deps=.. -no-entry-point -target:darwin_arm64   # its macOS compile
+odin run tools/gpu_parity -collection:deps=.. -- out_dir  # GPU vs software and the truth scenes; OVG_GPU_DEBUG=1 validates
 ```
 
 `assets/Vera.ttf` is Bitstream Vera Sans (`LICENSES/Bitstream-Vera.txt`), used

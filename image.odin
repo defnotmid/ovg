@@ -682,7 +682,7 @@ image_store_alloc :: proc(s: ^Image_Store, info: Image_Info) -> (Image_Id, Error
 }
 
 // An image whose backend storage was made outside the store (a backend's
-// own constructor, such as sdlgpu's image_borrow_texture); removing it
+// own constructor, such as ovg/gpu's image_borrow_texture); removing it
 // frees the storage through the backend as any other.
 image_store_add :: proc(s: ^Image_Store, info: Image_Info, image: Backend_Image) -> Image_Id {
 	return {slot_map_insert(&s.entries, Image_Entry{info = info, image = image})}

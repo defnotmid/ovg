@@ -15,20 +15,14 @@ import "deps:oksl"
 // An RGBA16F target keeps the program's values unclamped (feedback buffers
 // read back by later runs).
 //
-// GPU bindings (SDL_GPU, the layout oksl emits): vertex input position in
-// target pixels (location 0) and uv 0..1 from the top-left (location 1),
-// with the target size as a vec4 in the vertex uniform buffer (set 1,
-// binding 0); fragment input uv at location 0; channel n a combined image
-// sampler at set 2, binding n; the uniform block at set 3, binding 0.
-// Sampler filtering and wrapping follow each channel image's flags
-// (Nearest, Repeat_X, Repeat_Y); unbound channels read transparent black.
-//
-// The gpu backend (gpu/, oplat's layout) takes the fragment shader alone
-// (`gpu_spirv`, `gpu_msl`), compiled with oksl's .Oplat layout, whose fixed
-// rule gives its loose uniforms and channels a push block: a pointer to the
+// The GPU backend (gpu/, on oplat) takes the fragment shader alone
+// (`spirv`, `msl`), compiled with oksl's .Oplat layout, whose fixed rule
+// gives its loose uniforms and channels a push block: a pointer to the
 // uniform block (Odin's struct layout), then each channel's texture and
 // sampler handles. It reads uv 0..1 from the top-left at location 0; the
-// backend's own vertex shader covers the target.
+// backend's own vertex shader covers the target. Sampler filtering and
+// wrapping follow each channel image's flags (Nearest, Repeat_X,
+// Repeat_Y); unbound channels read transparent black.
 
 PROGRAM_MAX_CHANNELS :: 4
 
@@ -54,34 +48,21 @@ Program_Sampler :: struct {
 Program_Cpu_Proc :: #type proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: Pixel_Format, sampler: Program_Sampler)
 
 // What a backend needs to run a program. Backends take the parts they
-// understand (SDL_GPU: SPIR-V or MSL; gpu/: the gpu_ fields; software:
-// `cpu`) and copy what they keep, so the blobs only need to live through
-// `create_program`.
+// understand (gpu/: SPIR-V or MSL; software: `cpu`) and copy what they
+// keep, so the blobs only need to live through `create_program`.
 Program_Desc :: struct {
-	// Entry point names; nil means "main".
-	frag_spirv:       []u8,
-	frag_spirv_entry: cstring,
-	frag_msl:         []u8,
-	frag_msl_entry:   cstring,
-	vert_spirv:       []u8,
-	vert_spirv_entry: cstring,
-	vert_msl:         []u8,
-	vert_msl_entry:   cstring,
-	frag_dxbc:        []u8,
-	frag_dxbc_entry:  cstring,
-	vert_dxbc:        []u8,
-	vert_dxbc_entry:  cstring,
-	// The gpu backend's fragment shader (oksl's .Oplat layout, above).
-	gpu_spirv:        []u8,
-	gpu_spirv_entry:  cstring,
-	gpu_msl:          []u8,
-	gpu_msl_entry:    cstring,
+	// The fragment shader in oksl's .Oplat layout (above); entry point
+	// names nil mean "main".
+	spirv:        []u8,
+	spirv_entry:  cstring,
+	msl:          []u8,
+	msl_entry:    cstring,
 	// Size of the fragment uniform block in bytes.
-	uniform_size:     int,
+	uniform_size: int,
 	// Fragment samplers the program declares (channels 0 ..< num_samplers).
-	num_samplers:     int,
-	cpu:              Program_Cpu_Proc,
-	cpu_user:         rawptr,
+	num_samplers: int,
+	cpu:          Program_Cpu_Proc,
+	cpu_user:     rawptr,
 }
 
 // A backend's handle for a registered program.
@@ -211,14 +192,13 @@ rec_run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: 
 }
 
 // Host work run at its place in the frame (`run_external`). `gpu` is the
-// backend's handle for the frame's GPU work (SDL_GPU: the
-// `^sdl.GPUCommandBuffer`, outside any pass; gpu/: the `^gpu.Recorder`,
+// backend's handle for the frame's GPU work (gpu/: the `^gpu.Recorder`,
 // outside any pass, after a barrier from ovg's work); nil on the software
 // backend.
 // `images` is the store the frame's images live in: the canvas's, or the
 // player's when a recorded frame plays (`image_store_info`,
 // `image_store_get(..).image.pixels` on the software backend,
-// `sdlgpu.image_store_texture`).
+// `ovg/gpu.image_store_texture`).
 External_Proc :: #type proc(user: rawptr, gpu: rawptr, images: ^Image_Store)
 
 // Calls `fn(user, gpu, images)`.
@@ -233,11 +213,9 @@ Cmd_Run_External :: struct {
 // and later draws read its output. The images it touches are the host's
 // own business (`images` holds them): ovg
 // neither tracks them nor bounds layers by them, and layer stand-ins don't
-// apply. On SDL_GPU `fn` records into the command buffer it gets (closing
-// any pass it opens) without submitting it or creating textures, which
-// would submit; render targets and passes resume after it. On gpu/ `fn`
-// records into the recorder it gets, without submitting it, and orders its
-// own work with barriers; ovg puts a barrier before it and after it. On a
+// apply. On gpu/ `fn` records into the recorder it gets, without
+// submitting it, and orders its own work with barriers; ovg puts a barrier
+// before it and after it. On a
 // recording canvas `user` must stay valid until the frame is played, and
 // every `player_render` of the frame calls `fn` again.
 @(private)

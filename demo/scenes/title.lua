@@ -64,7 +64,7 @@ local function render(f, lb)
         font = ui.SANS, size = 46, fill = ui.TEXT }
     end)
     if lb >= slam + 2 then
-      local label = "Odin · femtovg lineage · software + SDL_GPU (Vulkan / Metal / D3D12)"
+      local label = "Odin · femtovg lineage · software + GPU (Vulkan / Metal)"
       local w = text_width { label, font = ui.MONO, size = 22 } + 31
       ui.chip(960 - w / 2, 790, label, ui.LINE, ui.A, 22, snap(lb - slam - 2))
     end

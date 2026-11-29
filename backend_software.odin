@@ -81,7 +81,7 @@ Software_Backend :: struct {
 	velocity:  [dynamic][2]f32,
 	nearness:  [dynamic]f32,
 	// The units (shaders.odin) as oksl's CPU programs, [1] each's motion
-	// variant: the shading the SDL_GPU backend's shaders do, from the same
+	// variant: the shading the gpu backend's shaders do, from the same
 	// source. Each is compiled the first time a run draws with it.
 	programs:  [Sw_Unit][2]Sw_Program_Unit,
 	// The frame's paints, draw states and motions as the shaders read them.

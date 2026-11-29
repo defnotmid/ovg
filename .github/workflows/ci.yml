@@ -23,9 +23,8 @@ env:
 #   $GITHUB_WORKSPACE/{ovg,oglyph,ocurves,oicut,oksl,oplat}
 # All are pinned to the tags onimite builds with. The core package with the
 # software backend, svg and lottie are tested (the core's tests compile
-# every shader with oksl); the GPU backends (gpu/ and sdlgpu/) are
-# type-checked only, since hosted runners have no GPU and `odin check`
-# needs no SDL3 library.
+# every shader with oksl); the GPU backend (gpu/) is type-checked only,
+# since hosted runners have no GPU.
 
 jobs:
   test:
@@ -120,21 +119,4 @@ jobs:
           odin check tools/gpu_parity -collection:deps=.. -vet -strict-style
           if [ "$RUNNER_OS" = Linux ]; then
             odin check gpu -collection:deps=.. -no-entry-point -target:darwin_arm64
-          fi
-
-      - name: Check the SDL_GPU backend
-        run: |
-          odin check sdlgpu -collection:deps=.. -no-entry-point -vet -strict-style
-          # The other desktop target's compile (Windows needs an SDK to check).
-          if [ "$RUNNER_OS" = Linux ]; then
-            odin check sdlgpu -collection:deps=.. -no-entry-point -target:darwin_arm64
-          fi
-
-      - name: Check the software window
-        # Its test needs SDL 3's library, which the runners don't have.
-        run: |
-          odin check sdlsoft -collection:deps=.. -no-entry-point -vet -strict-style
-          odin check tools/sdlsoft_demo -collection:deps=.. -vet -strict-style
-          if [ "$RUNNER_OS" = Linux ]; then
-            odin check sdlsoft -collection:deps=.. -no-entry-point -target:darwin_arm64
           fi

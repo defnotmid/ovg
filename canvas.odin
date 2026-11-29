@@ -276,7 +276,7 @@ render_target_set :: proc(c: ^Canvas, target: Render_Target, origin: [2]i32, vel
 
 // Records each frame's velocity and nearness from here on, for a motion
 // blur pass (o3d's): the screen's, which a backend gives with the frame
-// (software_backend_velocity, the SDL_GPU backend's velocity textures).
+// (software_backend_velocity, ovg/gpu's velocity_textures).
 // Switch it between frames.
 canvas_motion_blur :: proc(c: ^Canvas, on: bool) {
 	assert(len(c.shapes) == 0, "motion blur is switched between frames")
@@ -484,7 +484,7 @@ realloc_image :: proc(c: ^Canvas, id: Image_Id, width, height: u32, format: Pixe
 }
 
 // Replaces an existing image's info, for a backend whose image follows
-// another texture (vgsdl.image_borrow_texture): paint rows made from it
+// another texture (ovg/gpu's image_borrow_texture): paint rows made from it
 // stop serving Paint_Slots. False when there is no such image.
 image_set_info :: proc(c: ^Canvas, id: Image_Id, info: Image_Info) -> bool {
 	entry := image_store_get(&c.images, id)
@@ -999,7 +999,7 @@ rec_truncate :: proc(c: ^Canvas, m: Recorder_Mark) {
 // ---- flush ----------------------------------------------------------------------
 
 // Renders the recorded frame and clears it. `output` is backend-specific
-// (for SDL_GPU, an `Output` texture; 0 renders offscreen).
+// (for ovg/gpu, an `Output`; 0 renders offscreen).
 @(private)
 rec_flush :: proc(c: ^Canvas, output: Render_Output = 0) {
 	assert(!c.images.recording, "a recording canvas hands frames over with canvas_take")

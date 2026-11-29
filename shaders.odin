@@ -67,8 +67,8 @@ shader_cpu_defines :: proc "contextless" (u: Shader_Unit) -> string {
 	return "#define SHAPE_FLAT_UNIFORMS\n" if SHADER_SOURCES[u].shapes else "#define QUAD_FLAT_UNIFORMS\n"
 }
 
-// The vertex shaders: quads (position, texture coordinates, paint row) and
-// shape instances (pulled from a storage buffer by gl_VertexID).
+// The gpu backend's vertex shaders: quads and shape instances, pulled from
+// the unit's push block by gl_VertexID (shaders/gpu.glsl).
 SHADER_QUAD_VERT :: #load("shaders/quad.vert", string)
 SHADER_SHAPE_VERT :: #load("shaders/shape.vert", string)
 
@@ -85,13 +85,9 @@ shader_vertex :: proc "contextless" (u: Shader_Unit) -> string {
 	return SHADER_SHAPE_VERT if SHADER_SOURCES[u].shapes else SHADER_QUAD_VERT
 }
 
-// The samplers and storage buffers a fragment unit may read, in the order
-// a backend binds them: a unit reads a prefix of each (shader_bindings_ok).
-SHADER_SAMPLERS :: [2]string{"tex", "glyphtex"}
-SHADER_BUFFERS :: [5]string{"Paints", "Shapes", "Members", "States", "Motions"}
-
-// The prelude oksl compiles unit `u` after (its Options.prelude), with
-// `motion` its motion variant's; in `allocator`.
+// The prelude the software backend compiles unit `u`'s CPU program after
+// (oksl's Options.prelude, its default layout), with `motion` its motion
+// variant's; in `allocator`.
 shader_prelude :: proc(u: Shader_Unit, motion: bool, allocator := context.allocator) -> string {
 	src := SHADER_SOURCES[u]
 	// A quad unit reads its block (common.glsl's Q), a shape unit its paint row.
@@ -106,29 +102,8 @@ shader_prelude :: proc(u: Shader_Unit, motion: bool, allocator := context.alloca
 shader_gpu_preludes :: proc(u: Shader_Unit, motion: bool, allocator := context.allocator) -> (vertex, fragment: string) {
 	src := SHADER_SOURCES[u]
 	quad := "" if src.shapes else "#define QUAD_UNIT\n"
-	vertex = strings.concatenate({"#define OPLAT\n", quad, SHADER_GPU}, allocator)
+	vertex = strings.concatenate({quad, SHADER_GPU}, allocator)
 	parts := [8]string{src.defines, "#define MOTION\n" if motion else "", quad, "#define OPLAT\n", SHADER_GPU, SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
 	fragment = strings.concatenate(parts[:], allocator)
 	return
-}
-
-// Whether a compiled unit's samplers (by name, in channel order) and storage
-// buffers (block names, in binding order) are prefixes of what a backend
-// binds.
-shader_bindings_ok :: proc(samplers: []string, buffers: []string) -> bool {
-	want_samplers, want_buffers := SHADER_SAMPLERS, SHADER_BUFFERS
-	if len(samplers) > len(want_samplers) || len(buffers) > len(want_buffers) {
-		return false
-	}
-	for s, i in samplers {
-		if s != want_samplers[i] {
-			return false
-		}
-	}
-	for b, i in buffers {
-		if b != want_buffers[i] {
-			return false
-		}
-	}
-	return true
 }

@@ -20,12 +20,12 @@ onimite preview demo/video.lua                           # play, hot reload on s
 | 5-6 | Filters | three filter cards (blur; drop shadow; blur → hue rotate → shadow), then three discs whose blend mode changes on every beat |
 | 7-8 | Masks | MASK as a luminance mask over a focal radial gradient and a dot pattern; a spinning star clip path over a reflected focal gradient |
 | 9-10 | Text | ligatures (Instrument Serif "the official flow", ffi and fl marked) and Arabic joining, right to left (Noto Sans Arabic) |
-| 11-12 | Parity | one scene split under "SDL_GPU · Vulkan" and "software rasterizer" labels, with ovg's measured parity |
+| 11-12 | Parity | one scene split under "GPU · Vulkan" and "software rasterizer" labels, with ovg's measured parity |
 | 13-15 | Outro | the wordmark over the soundtrack's spectrum, the lineage nanovg → femtovg → ovg |
 
 Both halves of the parity scene come from the one backend that rendered
 the video; the parity itself is the number ovg measures with
-`tools/sdlgpu_parity`, shown as a fact.
+`tools/gpu_parity`, shown as a fact.
 
 ## Facts on screen
 
@@ -33,7 +33,7 @@ Every number is in `facts.lua` with its source:
 
 | on screen | source |
 | --- | --- |
-| GPU = software 35 / 35: parity checks match, mean difference under 0.1 / 255, RX 9070 XT, Vulkan (RADV) | ovg README, Design: "The software backend is the pixel reference for the GPU backend" (`tools/sdlgpu_parity`, 2026-10-26) |
+| GPU = software 85 / 85: parity checks pass, mean difference under 0.1 / 255, RX 9070 XT, Vulkan (RADV) | ovg README, Design: "The software backend is the pixel reference for the GPU backend" (`tools/gpu_parity`, 2026-11-29) |
 | resvg test suite: 64 / 64 curated, 88.5 % of 1037 files | ovg README, SVG import (`tools/svg_suite`) |
 | a variable font at a new weight: 54 µs, from 357 µs | ovg README, Design: Text layout |
 | one of 16 CSS blend modes | ovg README, Filters and paint extras |
