@@ -1994,6 +1994,11 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 	}
 }
 
+// The software backend reads a grid's pieces as one array from word 6,
+// which FORMAT 1 has and FORMAT 2 (ocurves v0.1.2) doesn't: built against
+// a later ocurves, ovg fails here rather than drawing kept shapes wrong.
+#assert(cv.FORMAT == 1, "ovg reads ocurves' FORMAT 1 grids; pin ocurves v0.1.1")
+
 // How many pieces a shape's words hold (curves.FORMAT).
 @(private = "file")
 sw_piece_count :: proc "contextless" (words: []u32) -> int {
