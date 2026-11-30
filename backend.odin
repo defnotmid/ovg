@@ -96,6 +96,10 @@ Params :: struct {
 	// paint is affine, so it holds at every pixel.
 	extent:      [2]f32,
 	image_lod:   f32,
+	// An image read nearest-neighbour (Image_Flag.Nearest): the shader picks
+	// the texel itself (common.glsl's image_point), so the sampler's own
+	// rounding never chooses it.
+	nearest:     bool,
 }
 
 @(private)
@@ -105,11 +109,12 @@ default_params :: proc "contextless" () -> Params {
 
 // The lanes of a paint row's flags (row 1 .z, an integer exact in an f32):
 // the shader type in bits 0-4, the texture type in 5-6, spread and clip in
-// 7-11, focal 12, radial 13.
+// 7-11, focal 12, radial 13, a nearest image 14.
 PAINT_FLAG_TEX :: 5
 PAINT_FLAG_SPREAD :: 7
 PAINT_FLAG_FOCAL :: 12
 PAINT_FLAG_RADIAL :: 13
+PAINT_FLAG_NEAREST :: 14
 
 // A paint as the shape shaders read it (common.glsl): the matrix's linear
 // part (row 0), its translation, flags and mip level (row 1), the inner
@@ -118,7 +123,7 @@ PAINT_FLAG_RADIAL :: 13
 @(private)
 pack_paint_row :: proc "contextless" (p: Params) -> (out: [5][4]f32) {
 	m := p.paint_mat
-	flags := u32(p.shader_type) | u32(p.tex_type) << PAINT_FLAG_TEX | u32(p.spread) << PAINT_FLAG_SPREAD | u32(p.focal) << PAINT_FLAG_FOCAL | u32(p.radial) << PAINT_FLAG_RADIAL
+	flags := u32(p.shader_type) | u32(p.tex_type) << PAINT_FLAG_TEX | u32(p.spread) << PAINT_FLAG_SPREAD | u32(p.focal) << PAINT_FLAG_FOCAL | u32(p.radial) << PAINT_FLAG_RADIAL | u32(p.nearest) << PAINT_FLAG_NEAREST
 	out[0] = {m[0], m[1], m[2], m[3]}
 	out[1] = {m[4], m[5], f32(flags), p.image_lod}
 	out[2] = p.inner_col

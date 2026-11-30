@@ -902,7 +902,7 @@ every part follows:
   `tools/gpu_parity` renders the scenes in `tools/scenes` on both backends
   and diffs them, again with motion blur, and the truth scenes
   (`tools/scene_truth`) against their exact answers; on an RX 9070 XT
-  (Vulkan, RADV) and an Apple M4 (Metal) all 86 checks pass, with a mean
+  (Vulkan, RADV) and an Apple M4 (Metal) all 88 checks pass, with a mean
   difference under 0.1 / 255 in each scene: most pixels within one or two
   8-bit steps, a few edge pixels of blends, filters and text effects
   further apart.

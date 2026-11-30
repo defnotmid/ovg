@@ -1152,6 +1152,7 @@ params_image :: proc(images: ^Image_Store, id: Image_Id, at, size: Vec2, angle: 
 	}
 	p.shader_type = .Fill_Image
 	p.tex_type = u8(tex_type_for(info))
+	p.nearest = .Nearest in info.flags
 	// Level 0's texels a pixel's step moves by, along x and along y.
 	sx, sy := f32(info.width) / size.x, f32(info.height) / size.y
 	step := max(inv[0] * inv[0] * sx * sx + inv[1] * inv[1] * sy * sy, inv[2] * inv[2] * sx * sx + inv[3] * inv[3] * sy * sy)

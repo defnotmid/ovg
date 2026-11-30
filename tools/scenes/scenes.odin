@@ -102,6 +102,7 @@ ALL := [?]Scene {
 	{"layer_groups", scene_layer_groups},
 	{"backdrop_blur", scene_backdrop_blur},
 	{"layer_image", scene_layer_image},
+	{"pattern_resampled", scene_pattern_resampled},
 	{"svg", scene_svg},
 	{"lottie", scene_lottie},
 	{"lottie_text_fx", scene_lottie_text_fx},

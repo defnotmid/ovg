@@ -346,8 +346,13 @@ layer_backdrop :: proc(ls: ^Layer_Stack, c: ^Canvas, format: Pixel_Format) -> Im
 
 // A repeating tile image (`w x h` pixels) to draw a pattern into: drawing
 // goes to it until `layer_pattern_end`, which returns it for an image paint.
-// Tiles sample nearest-neighbour (as resvg's pattern shader), so tile edges
-// stay sharp. Tiles are pooled with the layers, in the layers' format.
+// Tiles sample nearest-neighbour, so tile edges stay sharp, as PDF and SVG
+// renderers draw them. Where a tile is resampled (a lattice off whole
+// pixels), a pixel centre can land on a texel's edge; both backends pick
+// the same texel there, as the shader picks it (common.glsl's image_point)
+// from a sample point both work out from the pixel's centre
+// (shapes.glsl's shape_clip). Tiles are pooled with the layers, in the
+// layers' format.
 @(private)
 rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32) -> Image_Id {
 	return layer_offscreen_begin(ls, c, &ls.tiles, w, h, ls.format, {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient})

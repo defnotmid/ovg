@@ -151,8 +151,23 @@ float conic_fraction(vec2 fpos) {
 float image_lod() { return P(1).w; }
 
 // An image paint's texture coordinates at fpos: its units over its size.
+// A nearest image's are its texel's centre, the texel picked here: a GPU
+// sampler rounds a coordinate to a few bits under the texel before it
+// picks one, and the CPU picks from the exact product, so a pixel whose
+// coordinate fell on or near a texel's edge got a different texel on each
+// (whole rows of another colour across a resampled pattern tile). The
+// coordinate in texels is rounded to a 256th first, so the two backends'
+// last bits (a GPU may fuse a multiply and an add the CPU rounds apart)
+// land on the same side of an edge: a pixel on an edge takes the texel
+// after it. A texel's centre is that texel on any sampler.
 vec2 image_point(vec2 fpos) {
-    return paint_point(fpos) / P(4).xy;
+    vec2 p = paint_point(fpos) / P(4).xy;
+    if ((paint_flags() & (1 << 14)) != 0) {
+        vec2 n = vec2(textureSize(ovg_push.tex, 0));
+        vec2 t = floor(floor(p * n * 256.0 + 0.5) / 256.0);
+        p = (t + 0.5) / n;
+    }
+    return p;
 }
 
 // The paint's colour at `fpos` for the fill types (gradients, images, solid

@@ -42,48 +42,53 @@ float scissor_mask(vec2 p) {
     return clamp(sc.x, 0.0, 1.0) * clamp(sc.y, 0.0, 1.0);
 }
 
-// fuv, fdata and fstate are the same at every pixel of an instance. On the
-// CPU (the software backend) they are its push block's fields, so oksl's
-// CPU program works out what follows from them alone once a call instead
-// of at every pixel; there rc and fpos are no stage inputs either:
-// shape_clip sets them from gl_FragCoord, rc by the backend's map to shape
-// units (rc_linear, rc_offset), as the vertex shader's quad interpolates
-// them.
+// fuv, fdata and fstate are the same at every pixel of an instance, and so
+// is the map from drawing coordinates to its shape units (RC_LINEAR,
+// RC_OFFSET). On the CPU (the software backend) they are its push block's
+// fields, so oksl's CPU program works out what follows from them alone
+// once a call instead of at every pixel; on the GPU, flat outputs of the
+// vertex shader. Either way shape_clip works out fpos (drawing
+// coordinates) and rc (shape units) from gl_FragCoord with that map, the
+// same arithmetic on both backends, not rc interpolated across the quad.
 #ifdef CPU
 #define fuv ovg_push.uv
 #define fdata ovg_push.data
 #define fstate ovg_push.state
-// Shape units.
-vec2 rc;
-// Drawing coordinates.
-vec2 fpos;
+#define RC_LINEAR ovg_push.rc_linear
+#define RC_OFFSET ovg_push.rc_offset
+// The software backend's pixels are drawing coordinates.
+#define FRAG_ORIGIN vec2(0.0)
 #else
-// Shape units.
-layout(location = 0) in vec2 rc;
-// Drawing coordinates.
-layout(location = 1) in vec2 fpos;
+layout(location = 0) flat in vec4 frc_linear;
+layout(location = 1) flat in vec2 frc_offset;
 layout(location = 2) flat in vec4 fuv;
 // The instance's data, its w the instance's index, with bit 31 set when its
 // quad reaches out of its scissor.
 layout(location = 3) flat in uvec4 fdata;
 // The instance's state row.
 layout(location = 4) flat in uint fstate;
+#define RC_LINEAR frc_linear
+#define RC_OFFSET frc_offset
+// The drawing coordinates of the target's top-left pixel.
+#define FRAG_ORIGIN ovg_push.view.zw
 #endif
+// Shape units.
+vec2 rc;
+// Drawing coordinates.
+vec2 fpos;
 
 layout(location = 0) out vec4 color;
 #ifdef MOTION
 layout(location = 1) out vec4 motion;
 #endif
 
-// Leaves the pixels outside the instance's scissor, as a scissored draw
-// would, before any coverage work; only an instance whose quad reaches out
-// of it reads it. Every unit's main calls it first; on the CPU it sets rc
-// and fpos too.
+// Sets fpos and rc for the pixel, then leaves the pixels outside the
+// instance's scissor, as a scissored draw would, before any coverage work;
+// only an instance whose quad reaches out of it reads it. Every unit's main
+// calls it first.
 void shape_clip() {
-#ifdef CPU
-    fpos = gl_FragCoord.xy;
-    rc = fpos.x * ovg_push.rc_linear.xy + fpos.y * ovg_push.rc_linear.zw + ovg_push.rc_offset;
-#endif
+    fpos = gl_FragCoord.xy + FRAG_ORIGIN;
+    rc = fpos.x * RC_LINEAR.xy + fpos.y * RC_LINEAR.zw + RC_OFFSET;
     if ((fdata.w & 0x80000000u) != 0u) {
         vec4 clip = MEMBER(fdata.w & 0x7fffffffu).clip;
         if (any(lessThan(gl_FragCoord.xy, clip.xy)) || any(greaterThanEqual(gl_FragCoord.xy, clip.zw))) {
