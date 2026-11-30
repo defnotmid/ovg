@@ -143,7 +143,10 @@ shot, _ := vg.screenshot(&c)    // RGBA8, top-down
   caller's (`vgg.Output`: texture, format, size), a surface image the host
   acquired, say. With `o.recorder` set, the frame is recorded into that
   `^gpu.Recorder` and the host submits it before ovg's next frame, or up
-  to `g.frames_in_flight` frames later. Otherwise the backend submits its
+  to `g.frames_in_flight` frames later. Such a flush doesn't wait on the
+  GPU: the frame slot the next frame reuses is waited for when it is first
+  used (an upload, or that frame), after the host's submit, so the GPU has
+  this frame queued behind the one before. Otherwise the backend submits its
   own and waits, unless `g.frames_in_flight` (at most 3) lets that many
   frames keep running. Raising it adds frame slots; lowering it keeps
   them, so it can change between any two frames.

@@ -83,11 +83,14 @@ output :: proc(o: ^Output) -> vg.Render_Output {
 // A frame's memory: its recorder, the point its last submit reached, and
 // one CPU-written slab holding the uploads staged since that frame and then
 // the next frame's tables (render.odin), grown to the largest so far.
-// Taken again (slot_next) once the GPU is done with it, when what it
+// Taken again once the GPU is done with it (slot_settle), when what it
 // retired is freed too.
 Frame_Slot :: struct {
 	recorder:  gpu.Recorder,
 	ready:     bool,
+	// Its last frame not yet waited for (slot_next marks it, slot_settle
+	// waits).
+	due:       bool,
 	point:     gpu.Timeline,
 	// A frame recorded into a host's recorder: that recorder and its point
 	// before, so the slot's point is the host's next submit.
@@ -484,11 +487,11 @@ gpu_set_size :: proc(data: rawptr, width, height: u32, dpi: f32) {
 
 // ---- frame slots ----------------------------------------------------------------------
 
-// The slot the next frame and uploads go into, its recorder made on first
-// use.
+// The slot the next frame and uploads go into, settled (slot_settle), its
+// recorder made on first use.
 @(private)
 slot_current :: proc(b: ^Gpu_Backend) -> ^Frame_Slot {
-	s := &b.slots[b.slot]
+	s := slot_settle(b)
 	if !s.ready {
 		if gpu.recorder_init(b.device, &s.recorder) != .None {
 			return nil
@@ -498,13 +501,29 @@ slot_current :: proc(b: ^Gpu_Backend) -> ^Frame_Slot {
 	return s
 }
 
-// After a frame in the current slot: the next slot, once the GPU is done
-// with the frame that last used it, its retired textures and slabs freed.
-// The ring's count follows `frames_in_flight` (gpu_render grows it).
+// After a frame in the current slot: the next slot, due. Its last frame is
+// waited for when the slot is next used (slot_settle), not here, so a host
+// submits this frame before ovg waits for the one before it, and the GPU
+// has it queued while the next frame records. The ring's count follows
+// `frames_in_flight` (gpu_render grows it).
 @(private)
 slot_next :: proc(b: ^Gpu_Backend) {
 	b.slot = (b.slot + 1) % b.slot_count
-	slot_done(b, &b.slots[b.slot])
+	b.slots[b.slot].due = true
+}
+
+// The current slot, once the GPU is done with the frame that last used it,
+// its retired textures and slabs freed (slot_done). Everything that puts
+// something into the slot settles it first, so what it frees is only what
+// that frame let go of.
+@(private)
+slot_settle :: proc(b: ^Gpu_Backend) -> ^Frame_Slot {
+	s := &b.slots[b.slot]
+	if s.due {
+		s.due = false
+		slot_done(b, s)
+	}
+	return s
 }
 
 // Waits for the slot's last frame, frees what it retired and empties its
@@ -546,11 +565,11 @@ retire :: proc(b: ^Gpu_Backend, r: Retired) {
 	}
 	r := r
 	r.after = gpu.submitted(b.device)
-	append(&b.slots[b.slot].retired, r)
+	append(&slot_settle(b).retired, r)
 }
 
 // Makes the slot's slab hold `size` bytes, keeping its first `keep`; false
-// when the device can't. The slot's frame is done (slot_next), so the old
+// when the device can't. The slot's frame is done (slot_settle), so the old
 // slab goes at once.
 @(private)
 slot_reserve :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, size, keep: int) -> bool {
@@ -763,7 +782,7 @@ gpu_delete_image :: proc(data: rawptr, image: vg.Backend_Image, id: vg.Image_Id)
 		return
 	}
 	// A clear or upload staged for it goes with it.
-	s := &b.slots[b.slot]
+	s := slot_settle(b)
 	for i := 0; i < len(s.clears); {
 		if s.clears[i].texture == img.texture {
 			ordered_remove(&s.clears, i)
@@ -806,7 +825,7 @@ read_texture :: proc(b: ^Gpu_Backend, img: Image, allocator := context.allocator
 	if s == nil {
 		return nil, .General
 	}
-	// The slot's last frame is done (slot_next), so its recorder can begin.
+	// The slot's last frame is done (slot_current), so its recorder can begin.
 	r := &s.recorder
 	gpu.begin(r)
 	record_staged(b, s, r)

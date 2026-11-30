@@ -222,7 +222,7 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 
 	// The ring of frame slots follows `frames_in_flight` up, never down:
 	// more slots join it empty, at its end, so the frames in it are settled
-	// when their slots come round (slot_next), as before, only later. A
+	// when their slots come round (slot_settle), as before, only later. A
 	// smaller count keeps the ring, since dropping a slot would settle a
 	// frame early, one a host may not have submitted yet. Grown before the
 	// wait below, which reads the slot `n` frames back.
