@@ -56,9 +56,6 @@ Builder :: struct {
 	scratch:    Path,
 	saved:      [dynamic]State,
 	problem:    Scene_Problem,
-	// How many times the canvas has recorded what it built (flush,
-	// canvas_take, draw_scene): a mark holds until the next.
-	records:    u32,
 	// The nearness the frame's last record ended at (1 at its start): the
 	// next record goes on from it, whatever building did to the
 	// Recorder's meanwhile.
@@ -1223,7 +1220,6 @@ canvas_record :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
 	// What recording grows (the layer stack's pools, say) is the canvas's.
 	context.allocator = c.allocator
 	b := &c.build
-	b.records += 1
 	clear(&b.saved)
 	append(&b.saved, ..c.states[:])
 	clear(&c.states)
@@ -1266,54 +1262,6 @@ canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
 	scene_renderer_release(&c.build.render, c)
 	b_release_virtuals(c)
 	c.build.recorded_nearness = 1
-}
-
-// ---- marks ---------------------------------------------------------------------------
-
-// Where the frame being built stands, to go back to (canvas_truncate):
-// what was drawn since goes, with the layers, masks and brackets begun
-// since. A mark holds until the canvas records what it built (flush,
-// canvas_take, draw_scene).
-Canvas_Mark :: struct {
-	records: u32,
-	main:   int,
-	segs:   int,
-	hoists: int,
-	ended:  int,
-	opens:  int,
-	clips:  int,
-}
-
-canvas_mark :: proc(c: ^Canvas) -> Canvas_Mark {
-	b := &c.build
-	b_sync(c)
-	return {b.records, len(b.scene.draws), b.nsegs, len(b.hoists), len(b.ended), len(b.opens), len(b.clips)}
-}
-
-canvas_truncate :: proc(c: ^Canvas, m: Canvas_Mark) {
-	b := &c.build
-	assert(m.records == b.records, "a mark holds until the canvas records what it built (flush, canvas_take, draw_scene)")
-	resize(&b.scene.draws, m.main)
-	for i in m.segs ..< b.nsegs {
-		clear(&b.segs[i])
-	}
-	b.nsegs = m.segs
-	resize(&b.hoists, m.hoists)
-	resize(&b.ended, m.ended)
-	resize(&b.opens, m.opens)
-	b.ncontexts = min(b.ncontexts, m.opens + 1)
-	b.cur = b.opens[m.opens - 1].seg if m.opens > 0 else 0
-	// Clips pushed since are gone with the draws.
-	x := b_context(c)
-	kept := 0
-	for o in x.open {
-		if o.at < len(b_seg(b, x.seg)) {
-			x.open[kept] = o
-			kept += 1
-		}
-	}
-	resize(&x.open, kept)
-	resize(&b.clips, m.clips)
 }
 
 @(private = "file")

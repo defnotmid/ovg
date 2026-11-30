@@ -22,7 +22,12 @@ Added in ovg:
   filled paths, keeping their curves (see Path booleans below).
 - **Clips**: `clip_path` in the save/restore state, each draw taking the
   path's exact coverage; a layer pushed under one is clipped once, as a
-  whole. An axis-aligned rectangle is the scissor, exactly.
+  whole. An axis-aligned rectangle is the scissor, exactly. Coverages
+  multiply: where a shape's edge and a clip's or scissor's edge cross the
+  same pixel, it takes the product of the two rather than the area of
+  their intersection (a quarter-pixel-wide square in a quarter-pixel-wide
+  clip covers 1/16 of its pixel, not 1/4); edges in different pixels are
+  exact.
 - **Layers**: group opacity, alpha and luminance masks, 16 blend
   modes and patterns, each sized to its content.
 - **Bloom**: a filter primitive, `.Bloom`: the light above a threshold, a Gaussian

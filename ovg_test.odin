@@ -1916,27 +1916,6 @@ test_scissor_as_rect_scaled :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_canvas_truncate_merged_shapes :: proc(t: ^testing.T) {
-	s: Sw
-	sw_open(&s, 32, 32)
-	defer sw_close(&s)
-	c := &s.canvas
-	p: Path
-	defer path_destroy(&p)
-	path_rect(&p, 0, 0, 16, 16)
-	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
-	mark := canvas_mark(c)
-	// Second shape merges into the existing Cmd_Draw_Shapes command.
-	path_reset(&p)
-	path_rect(&p, 16, 16, 16, 16)
-	fill_path(c, &p, paint_color(rgb(0, 0, 255)))
-	canvas_truncate(c, mark)
-	flush(c)
-	testing.expect_value(t, px(&s, 8, 8), [4]u8{255, 0, 0, 255})
-	testing.expect_value(t, px(&s, 24, 24), [4]u8{0, 0, 0, 0})
-}
-
-@(test)
 test_morphology_erode_outside_valid :: proc(t: ^testing.T) {
 	s: Sw
 	sw_open(&s, 16, 16)

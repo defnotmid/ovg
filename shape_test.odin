@@ -523,15 +523,6 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(f.build.scene.paints), 1)
 	flush(&e)
 	flush(&f)
-	// Truncating drops the rows after the mark.
-	flush(&c)
-	m := canvas_mark(&c)
-	fill_shape(&c, &box, paint, slot = &slot)
-	canvas_truncate(&c, m)
-	fill_shape(&c, &box, paint, slot = &slot)
-	testing.expect_value(t, len(c.build.scene.paints), 1)
-	testing.expect_value(t, slot_fill_paint(&c, 0), 1)
-	flush(&c)
 	flush(&d)
 }
 

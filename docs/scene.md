@@ -6,14 +6,17 @@ Backends). Revised 2026-11-27 for the API and the data's shape: every index
 a one-based `*_Id` handle whose zero is never a row, clips by rectangle as
 well as path,
 masks and patterns in dependency order, lifetimes and glyph reuse kept out of
-the Scene, and exact-truth tests (see "Decided in review"). Nothing here is
-built yet. Each step in "Staging" lands on its own, as a release; the
-priority is the boundary and correctness, not speed.
+the Scene, and exact-truth tests (see "Decided in review"). Built since,
+each step on its own and released: the "Step 2" to "Step 6" sections below
+say what each did and measured, in their own numbering ("Staging" keeps
+the plan as reviewed); the last, step 6, is in v0.1.20, with one way taken
+("A", below). The priority was the boundary and correctness, not speed.
 
 ## Why
 
-ovg's boundary today is a stateful `Canvas` whose frame (`Frame`, backend.odin)
-is flat tables, but tables in the GPU's shape:
+This is ovg as of v0.1.11, before the Scene: "today" in this section means
+then. ovg's boundary today is a stateful `Canvas` whose frame (`Frame`,
+backend.odin) is flat tables, but tables in the GPU's shape:
 
 - Paints are packed fragment uniforms (`Params`, 14 vec4s from
   `pack_frag_uniforms`), made per canvas state. Reusing one is `Paint_Slot`
@@ -895,8 +898,18 @@ compiled form; what goes is everything that makes it draw by draw.
 
 **Stays:** `Frame` and `Recorded_Frame` (recording canvases and `Player`
 are a separate ledger item, with onimite), clip images, the software
-backend's direct fills and copies (read from paint rows by lane, as since
-step 4b).
+backend's direct fills and copies (`sw_fill_solid`, `sw_match_blit_image`,
+read from paint rows by lane, as since step 4b). Those are what odpdf's
+pages draw most: over hayro's corpus (436 files, 536 pages at 72 dpi, odpdf
+on v0.1.21, 2026-11-29) its render pass takes a median 1,426 ms with them
+and 2,329 ms with every draw through the shaders (`no_fast_paths`), 63%
+slower, at the same peak memory.
+
+**Built** in v0.1.20: 1 (9b3f12a), 2 (4633697), 3 (e4d1a10) and 5
+(1d84b00); 4 was dropped, as above. What 2 and 3 name went as a per-draw
+path through canvas paints and state: `Paint_Row`, `rec_draw_markers` and
+the `rec_layer_*` calls remain as the compile's own private steps (5 made
+the Recorder private), not a second way.
 
 **Gate.** Commits 1 to 3 and 5: renders byte-identical to the one before (parity
 on RADV and Metal, svg, Lottie, odpdf's 534 pages, onimite's frames);
@@ -905,6 +918,10 @@ v0.1.16, within the 2% margin), odpdf's corpus and Rainier, onimite and
 the bench, memory included.
 
 ## Backends
+
+As drafted, each backend compiled the Scene itself (way B under step 6).
+Step 6 took A instead: one compile writes `Frame`, which both backends
+read, so the planning below exists once, in that compile.
 
 **GPU.** Compiling a Scene builds:
 
@@ -945,14 +962,14 @@ belongs to step 4; the rest to step 5:
 
 Parity holds the CPU backend to the result.
 
-**CPU (the software backend).** It compiles the Scene onto what it runs
-today, per band of rows on the work pool:
+**CPU (the software backend).** It runs the frame the Scene compiles to,
+per band of rows on the work pool:
 - coverage by its exact quadratic accumulation (`sw_build_pieces`,
   `sw_accumulate_cells`);
 - a solid colour, or an image whose texels land one per pixel at whole
   pixels, written directly under any coverage (`sw_fill_solid`, and the
-  copy for a rectangle), now read from the Scene's paints and transforms
-  rather than matched in the GPU's shape;
+  copy for a rectangle), matched from the frame's paint and state rows
+  by lane (step 4b), which stay (step 6, with what they're worth);
 - every other paint and blend through the GPU's shaders on oksl's JIT;
 - a glyph run as a group, so a translucent run paints once, each glyph's
   coverage worked out once a frame per phase (v0.1.15's glyph table);
@@ -1017,9 +1034,11 @@ when it goes.
 **Intermediate forms (go when the Scene compiles into the frame, step 6;
 `Frame` stays, as what a Scene compiles to):**
 
-- The software backend's pattern matching for its direct cases
+- ~~The software backend's pattern matching for its direct cases
   (`sw_match_blit_image`, `sw_fill_solid`'s checks), read from the Scene's
-  paints and transforms instead.
+  paints and transforms instead~~: stays. Step 6 kept `Frame` as what a
+  Scene compiles to, so the direct cases are matched from its rows, and
+  they make odpdf's corpus 1.63 times as fast (step 6's Stays).
 
 **Second ways (go when their callers have moved):**
 
