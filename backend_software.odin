@@ -1655,7 +1655,6 @@ sw_run_program :: proc(images: ^Image_Store, frame: Frame, cmd: Program_Run) {
 	for id, i in cmd.channels {
 		if t, ok := lookup_texture(images, id); ok {
 			sampler.images[i] = sw_channel(t)
-			sampler.sizes[i] = {i32(t.width), i32(t.height), 1}
 		}
 	}
 	w, h := int(entry.info.width), int(entry.info.height)

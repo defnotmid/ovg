@@ -916,7 +916,7 @@ program_cpu :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8,
 	p := (^Program_Cpu)(user)
 	s := sampler
 	fp: oksl.Fixed_Push
-	push, opts := oksl.fixed_push(&fp, p.frag, uniforms, s.images[:], {channel_sizes = s.sizes[:]})
+	push, opts := oksl.fixed_push(&fp, p.frag, uniforms, s.images[:])
 	oksl.run(&p.frag.program, push, width, height, out, stride, &p.scratch, opts)
 }
 

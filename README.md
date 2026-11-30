@@ -75,7 +75,7 @@ dev-2026-11a, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.3), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.21) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.3), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.22) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.9); Vulkan 1.3 or Metal 3 at runtime |
 
@@ -86,7 +86,7 @@ git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.5 https://github.com/defnotmid/oglyph
 git clone -b v0.1.3 https://github.com/defnotmid/ocurves
 git clone -b v0.1.10 https://github.com/defnotmid/oicut
-git clone -b v0.1.21 https://github.com/defnotmid/oksl
+git clone -b v0.1.22 https://github.com/defnotmid/oksl
 git clone -b v0.1.9 https://github.com/defnotmid/oplat   # for ovg/gpu
 ```
 
@@ -743,13 +743,12 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   `sampler.images` holds the channel images as oksl's bound images
   (`oksl.Channel_Image`): nearest or linear, clamp or repeat by each image's
   flags as the GPU's samplers are, texels as stored, an unbound channel's
-  entry empty (oksl reads transparent black there); `sampler.sizes` gives
-  each channel's size in texels and its layers (GLSL `textureSize`), 0 x 0
-  x 0 when unbound. An oksl CPU program, compiled in `.Oplat` as for the
-  GPU, runs as `push, opts := oksl.fixed_push(&fp, module, uniforms,
-  sampler.images[:], {channel_sizes = sampler.sizes[:]})` then
-  `oksl.run(..., push, ..., opts)` (`tools/scenes`' `program_cpu`). It may
-  split the image across threads.
+  entry empty (oksl reads a transparent black texel there); each image's
+  size is its own (GLSL `textureSize`). An oksl CPU program, compiled in
+  `.Oplat` as for the GPU, runs as `push, opts := oksl.fixed_push(&fp,
+  module, uniforms, sampler.images[:])` then `oksl.run(..., push, ...,
+  opts)` (`tools/scenes`' `program_cpu`). It may split the image across
+  threads.
 - Backends without programs leave `create_program` nil, and creating one
   then returns `.Unsupported_Operation`.
 - `run_external(c, fn, user)` runs host work at its place in the frame:

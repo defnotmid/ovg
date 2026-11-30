@@ -46,14 +46,17 @@ test_channel_texel :: proc(img: oksl.Channel_Image, uv: [2]f32) -> [4]f32 {
 	return {}
 }
 
-// Keeps the channel sizes the sampler carries in `user`.
+// Keeps the channel images' sizes the sampler carries in `user`.
 @(private = "file")
 test_program_sizes :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: Pixel_Format, sampler: Program_Sampler) {
-	(^[PROGRAM_MAX_CHANNELS][3]i32)(user)^ = sampler.sizes
+	sizes := (^[PROGRAM_MAX_CHANNELS][2]int)(user)
+	for im, i in sampler.images {
+		sizes[i] = {im.width, im.height}
+	}
 }
 
-// The sampler gives each bound channel's size in texels and one layer,
-// 0 x 0 x 0 unbound.
+// The sampler's images carry each bound channel's size in texels; an
+// unbound channel's is empty.
 @(test)
 test_program_channel_sizes :: proc(t: ^testing.T) {
 	b: Software_Backend
@@ -63,14 +66,14 @@ test_program_channel_sizes :: proc(t: ^testing.T) {
 	canvas_init(&c, software_backend(&b))
 	defer canvas_destroy(&c)
 	set_size(&c, 4, 4)
-	sizes: [PROGRAM_MAX_CHANNELS][3]i32
+	sizes: [PROGRAM_MAX_CHANNELS][2]int
 	prog, _ := create_program(&c, {num_samplers = 2, cpu = test_program_sizes, cpu_user = &sizes})
 	wide, _ := create_image_empty(&c, 3, 2, .RGBA8, {.Premultiplied})
 	tall, _ := create_image_empty(&c, 1, 5, .RGBA16F)
 	dst, _ := create_image_empty(&c, 2, 2, .RGBA8, {.Premultiplied})
 	run_program(&c, prog, dst, nil, {wide, {}, tall})
 	flush(&c)
-	testing.expect_value(t, sizes, [PROGRAM_MAX_CHANNELS][3]i32{{3, 2, 1}, {}, {1, 5, 1}, {}})
+	testing.expect_value(t, sizes, [PROGRAM_MAX_CHANNELS][2]int{{3, 2}, {}, {1, 5}, {}})
 }
 
 @(test)
