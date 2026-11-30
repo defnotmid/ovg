@@ -1145,6 +1145,349 @@ and parity. Each is released on its own.
 6. Apps migrate: odpdf writes its adapter and the others follow through the
    canvas. Then the "What goes" list is deleted.
 
+## The Player replacement (draft, for review)
+
+Status: a draft from onimite's requirements (onimite-5d, 2026-11-30:
+"How onimite uses ovg's Player, recording canvases and Shared_Images",
+answered with file:line against its working copy). Nothing is built.
+
+**What it replaces.** A canvas today is one of two kinds. A direct canvas
+owns a backend and does its image and program work at once. A recording
+canvas (`canvas_init_recording`) has none: its image store logs that work
+as ops, `canvas_take` hands each frame over as a `Recorded_Frame`, and a
+`Player`, one per recording canvas, replays the ops on a mirror of the
+canvas's images and renders the frame on the backend's thread.
+`Shared_Images` lets players share one backing per key. That is a second
+path through the image store (its `recording` branches in alloc, realloc,
+update, remove, shared images and stand-ins), through programs, through
+`read_image`, and through `flush` against `canvas_take`.
+
+**What onimite needs.** Only `onimite render` records:
+- Builders are pool tasks, each with its own script state and recording
+  canvas, and one Player each on one backend. They record ahead of the
+  render loop by at most the builder count, and the loop plays frames
+  once each, in frame order.
+- The render thread fills what a recording only names: decoded video
+  frames (written between `player_apply` and `player_render`, then
+  converted by a recorded program), o3d renders through `run_external`
+  into the player's images, CPU custom programs, and the motion blur and
+  NV12 passes after the render.
+- Media decodes (by key, borrowed pixels) and SVG/Lottie bitmaps (by pixel
+  address) are shared through one `Shared_Images`. onimite frees media
+  keys once the frame that last used them has played.
+- Feedback shaders keep their buffers' ids on a builder and their pixels
+  in that builder's player, so a feedback frame forces a single builder.
+
+What the two paths cost now:
+- Every image and program is backed once per player. With N builders,
+  what their pools and programs hold is on the backend N times; only
+  keyed images are shared.
+- A recording canvas has no backend, so it records as if it drew on none.
+  Its layer pools reuse images within a frame even when the frames play on
+  the software backend, whose `transient_by_lifetime` wants a fresh image
+  each use.
+- `player_apply` drops image and program creation errors, so a backend
+  failure never reaches the caller.
+- onimite casts the player's backend and output to gpu/'s types and reads
+  the player's store directly for its render-side writes.
+
+**Draft: renderers on the backend's thread; every canvas records.**
+- **A renderer** (`Renderer`, on the backend's thread) holds the
+  backings of every image and program its canvases name, and its keyed
+  images. It replaces `Player` and `Shared_Images`. It draws through a
+  `vg.Backend` the caller made and still owns (`vgg.backend(&g)`,
+  `vg.software_backend(&sw)`), so a caller that needs the backend itself
+  (onimite's GPU motion blur on its `vgg.Gpu_Backend`) keeps its own
+  pointer and casts nothing. Several renderers may share one backend, on
+  its thread, as a canvas and a player share one now: onimite's app canvas
+  and a render's builders each have their own. Everything that touches
+  backings is a renderer's: `renderer_screenshot`, `renderer_read_image`,
+  `renderer_update_image` and `renderer_image_pixels` (an image's bytes on
+  a backend with `memory_images`, today's `vg.software_backend_image`)
+  take a `^Renderer`, never a canvas, so the thread boundary is in the
+  types. `renderer_update_image` copies the pixels before it returns (a
+  decoder's frame may be released right after), and on the render thread
+  it is the direct way to write an image: a direct caller writing video
+  frames there makes one copy, not one into the frame and another at the
+  render.
+- **A canvas** (any thread) is made against a renderer
+  (`vg.canvas_init(&c, renderer_target(&r))`, as it takes
+  `vgg.backend(&g)` now). It records: image work and program registration
+  are ops in its frame, and it never calls the backend. It copies the
+  renderer's capabilities when it is made (`transient_by_lifetime`,
+  `memory_images`, programs, limits) and its owner index from the target,
+  and keeps no pointer to the renderer, so the two can be destroyed in
+  either order. A
+  frame is recorded as the backend that draws it wants (on the software
+  backend that changes what recorded frames hold: onimite frame-hashes its
+  `--software` renders across the port), and what can be checked without
+  the backend is checked at the call (`.Unsupported_Operation` without
+  programs, an update out of bounds or of another format). A canvas that
+  logs work and is never taken grows its frame: take it or don't log
+  (onimite's scout logs nothing).
+- **Ids** carry their owner: `{owner, idx, gen}`. `renderer_target(&r)`,
+  on the render thread, takes one owner index from the renderer's free
+  list and returns a plain value, `Target{caps, owner}`, with no pointer
+  back; a caller makes one target per canvas (onimite: one per builder,
+  in its `Build_Run`), and `vg.canvas_init(&c, target)` touches no shared
+  state. A target stays valid until `renderer_release_canvas` puts its
+  owner back, whether or not its canvas ever records a frame (a builder
+  made near a range's end, onimite's scout); that runs on the same thread,
+  so the free list needs no lock or atomic. Each canvas issues its
+  ids from its own slot table, so recording takes no lock, and the
+  renderer keeps a slot table per owner (`r.owners[owner].images[idx]`): a
+  lookup is two flat indexes, with no per-canvas cap from a range and no
+  hash map. An id packs into 8 bytes, `owner: u16, idx: u16, gen: u32`,
+  asserting that a canvas keeps fewer than 65,536 images alive at once: a
+  `Command` carries two image ids and a render target, and a
+  `Program_Run` nine, so 12 bytes would grow every frame's commands and
+  runs.
+- **Frames.** `canvas_take(&c, &frame)` hands a `Frame` over (the compiled
+  tables, the ops and their pixels: `Recorded_Frame` renamed, now that
+  every canvas records; what a backend receives becomes `Backend_Frame`).
+  `renderer_render(&r, &frame, output)` applies its ops and draws it;
+  `renderer_apply` and `renderer_draw` are its two halves, for a caller
+  that writes into images in between (decoded video, whose recorded YUV
+  program then runs inside the draw). `renderer_draw` into a `vgg.Output`
+  with a recorder records into the caller's recorder and does not submit,
+  as `player_render` does, so a caller's own passes after it (motion blur,
+  an NV12 conversion) share the submit. One canvas's frames render in the
+  order taken; different canvases' frames in whatever order the caller
+  plays them. `renderer_flush(&r, &c, output)` renders the canvas's frame
+  as it stands: it lends the canvas's arrays to `renderer_apply` and
+  `renderer_draw` and clears them after, the work of `canvas_take` plus
+  `renderer_render` without swapping the arrays into a frame (which would
+  double a direct canvas's peak array capacity). A direct canvas is a
+  canvas whose caller renders at once, on the same path.
+- **Keyed images** (`create_image_shared` now): a canvas logs a
+  create-if-missing op under the key. The renderer keeps one entry per
+  key, and a canvas's id for a keyed image is an alias that resolves by
+  key: it holds the key and caches the entry's slot and generation,
+  looking the key up again only when they no longer match, so a key
+  released and made again serves the aliases canvases kept. Deleting a
+  keyed id (`delete_image`) drops only that canvas's alias, never the key:
+  one canvas's eviction or teardown can't pull a texture from another's
+  queued frames. A keyed create either borrows stable pixels (immutable
+  assets, no copy), copies them where the image builds mips or its rows
+  have a stride (as now), or has no source at all: an empty keyed image,
+  for state that several canvases share and the render writes. Two
+  canvases naming one key with different infos is an error the apply
+  returns, not a silent bind. `renderer_release(&r, key)` frees a key's
+  backing at once, through the backend's delete, which waits for the GPU as
+  `delete_image` does now; that no frame still to render uses it is the
+  caller's to know, as with `shared_images_remove`, since the renderer
+  can't see frames queued on recording threads. Releasing a key that was
+  never made (or is already released) does nothing.
+- **SVG and Lottie bitmaps.** `vgsvg.renderer_bind` and
+  `vglottie.renderer_bind` make plain images by default, which
+  `renderer_unbind` frees: a long-lived renderer (the preview, the svg and
+  Lottie suites, an app that reloads documents) leaks nothing, and a
+  document's freed pixels can't stay bound. Keyed bitmaps, shared by
+  every canvas of a renderer, are an opt-in (`shared = true`) for callers
+  whose renderer lives as long as the documents (onimite's render), keyed
+  by a serial each document takes when it loads, never by its pixels'
+  address, which the heap may hand to the next document. They go with
+  `renderer_destroy`: svg and lottie don't expose the keys, so a shared
+  bitmap lives as long as its renderer.
+- **Borrowed textures** (`vgg.image_borrow_texture` now, which onimite's
+  render/core.odin calls) are keyed: `vgg.borrow_texture(&r, key, texture,
+  info)` binds or repoints a caller's texture under a key on the render
+  thread, and a canvas names it with an empty keyed image of that key and
+  info. The canvas has the image's info to draw it by (paint rows, image
+  levels, render targets read it while recording). A new size or format
+  is a new key: `realloc_image` on a keyed id is `.Unsupported_Operation`,
+  and a caller resizing one deletes it (dropping its alias) and makes an
+  empty keyed image under the new key, so the apply never allocates or
+  frees a shared or borrowed backing on a canvas's behalf. The apply
+  reports a key whose size or format doesn't match. No image belongs to
+  the renderer alone, so there is no owner 0 and no `set_info`.
+  `vgg.image_texture` takes the renderer instead of a canvas.
+- **Sampling flags** (`.Nearest`, `.Repeat_X`, `.Repeat_Y`, `.Flip_Y`)
+  belong to a canvas's entry for an image, not to its backing: both
+  backends sample by the entry's flags (gpu/ reads the backing's now), so
+  two canvases can sample one keyed image differently, and changing them
+  touches no pixels. `vg.image_set_flags(c, id, flags)` changes them,
+  logged like any image work; it replaces `vg.image_set_info`, and a size
+  or format change stays `realloc_image`'s. onimite toggles `.Nearest` as
+  a user zooms into a picture, whose pixels are written once, and a
+  borrowed texture keeps its key across such a toggle. (Sampling state on
+  the paint instead of the image is the other shape; it would change
+  every image draw's API, so not in this step.)
+- **The store a `run_external` callback gets** is the renderer's
+  `^vg.Image_Store`, keyed by owner ids: `vg.image_store_get` gives an
+  entry's info and, on a backend with `memory_images`, its pixels to write
+  (onimite's CPU 3D), and `vgg.image_store_texture` its texture.
+- **Programs** work the same way: per-owner ids, and an optional key so
+  that canvases registering the same program make one backend program.
+  `create_program` copies the desc's code and entry names into the frame,
+  so a caller may free its shader bytes right after the call, as on a
+  direct canvas now (a recording canvas borrows them until replay today).
+  A keyed program keeps its first registration's `cpu` and `cpu_user`, so
+  a key is only for programs whose CPU side the render owns (not a
+  builder's data, which goes with the builder); others stay per canvas.
+- **A canvas's end.** `renderer_release_canvas(&r, owner)` frees what one
+  canvas made and didn't release (its images and programs, not keys it
+  aliased) and returns its owner index to the free list. The caller
+  promises that no frame of that owner renders after the call: frames
+  recorded and dropped unplayed are fine, as their ops never applied. Each
+  slot's generation carries on across the owner's reuse, so a dead
+  canvas's ids stay stale under the next canvas with that owner. A
+  renderer that lives as long as its canvases (one per render) needs no
+  `release_canvas`: `renderer_destroy` frees all of it.
+- **Errors.** `renderer_render`, `renderer_apply` and `renderer_flush`
+  return the first failure and, given a caller's slice, the ids of every
+  image and program they couldn't make, with no allocation when nothing
+  fails, instead of dropping them. A failed id is reported once and stays
+  unbacked (draws of it draw nothing); it isn't retried each frame. A
+  caller that reported creation errors at the call (onimite: codes and
+  names) maps the failed ids back to its own records at the render.
+
+**Feedback across builders** (onimite's lead mode; the user's call before
+anyone builds it). Empty keyed images make the buffers shareable, and
+frames playing in order put frame N's writes before N+1's reads. That is
+necessary, not sufficient: every per-frame decision must become a function
+of the frame index, not of a builder's state. That means keys independent
+of the builder (program hash, occurrence, pass, parity, size), parity from
+the frame, has_last and start-over decided without frame N-1's tree (or
+building it), catch-up recorded once by the range's first builder, and
+keys released only by the render loop. If any of those disagree between
+builders the pixels are silently wrong, so: a proof of concept with frame
+hashes against today's lead path first, and only if feedback renders are
+measured build-bound.
+
+**What goes:** `canvas_init_recording`; the image store's recording mode
+and its branches (every canvas logs); `Player` and its procs;
+`Shared_Images`; the recording-only program path; `vgg.image_texture` and
+`vgg.image_borrow_texture` on a canvas; `vg.image_set_info` (a canvas
+changes an image's size or format through `realloc_image`, and its
+sampling flags through `vg.image_set_flags`).
+
+**Costs to measure before keeping it:**
+- A direct canvas's uploads go through its frame: `update_image` copies
+  non-stable pixels into the frame, and the render uploads them from
+  there, a second copy where a direct canvas makes one now. A direct
+  caller can write with `renderer_update_image` on the render thread
+  instead, one copy, as onimite's preview will for video frames (3.1 MB
+  of I420 or 8.3 MB of RGBA per 1080p clip a frame otherwise).
+- Peak memory more than the copy's time: the frame's pixels hold every
+  non-stable upload of a frame at once until it renders, where a direct
+  canvas uploaded each at once and let the caller reuse its buffer. To
+  measure: odpdf's peak RSS on image-heavy pages, oui's uploads, Lottie's
+  image assets. If it moves the needle: a stable upload for direct
+  callers (the caller keeps the pixels alive until the render, nothing
+  copied into the frame), or the software backend taking a whole image's
+  bytes from the frame instead of copying them.
+- Every canvas's setup changes: `renderer_init` and `defer
+  renderer_destroy` beside `canvas_init` for a single-canvas caller, three
+  lines, and `flush(&c)` becomes `renderer_flush(&r, &c)`. onimite
+  estimates its port at 150-180 lines touched and 20-30 deleted; the
+  removal is mostly ovg's.
+- Non-keyed images stay one backing per canvas (onimite's frame-image
+  pools, video images, feedback buffers, layer pools per builder): this
+  step deduplicates keyed images and keyed programs, and the frame-image
+  step after it the pools.
+- The renderer's tables hold an entry per canvas id, as each player does
+  now, minus the duplicates.
+
+**Not in this step:**
+- The layer pools as frame images the renderer allocates by lifetime (one
+  pool for every canvas, not one per canvas). That is the memory step
+  after this one, alongside caller-owned texture placement in oplat.
+- Handing over the Scene instead of the compiled frame: compiling stays
+  on the recording thread, where builders run it in parallel.
+
+**Alternatives considered:**
+- One store with a shared, locked table of global ids and image infos:
+  every recording thread would take the lock to issue ids and to read
+  infos, which paint images do per draw, and the table would be written
+  by several threads.
+- Images made only on the render thread (the Scene's earlier sketch:
+  persistent ids the renderer's thread creates): recording threads would
+  wait on the render thread, or queue to it, for every new image, and
+  onimite's builders make images mid-frame (media decodes, frame images).
+- Id ranges per canvas in one table (`[k*R, (k+1)*R)`): a fixed cap per
+  canvas or a sparse table, where an owner field costs nothing.
+
+**onimite's port, as the draft would have it** (its review, 2026-11-30):
+- One renderer per render, on the loop thread, instead of a player per
+  builder and a `Shared_Images`; the app's own canvas keeps its own
+  renderer on the same `Gpu_Backend`. A renderer per render needs no
+  `release_canvas`: it is destroyed after the builders are joined.
+- Builders' canvases are made against it: the loop makes one target per
+  builder (`renderer_target`) and `Build_Run` carries it.
+- Its SVG and Lottie documents bind with `shared = true`, as its render's
+  renderer outlives them; the preview's bind plain images.
+- The loop calls `renderer_apply`, writes the video frames
+  (`renderer_update_image`), then `renderer_draw` into its NV12 target's
+  recorder, then its blur and conversion, then submits.
+- The direct path (preview, frame commands) writes video frames with
+  `renderer_update_image` on its thread, not through the canvas.
+- On the CPU, the shared lock on the 3D tables is taken around the draw
+  (onimite took it in `view3d_job_run_software` itself).
+- Media and SVG/Lottie images stay keyed; evictions call
+  `renderer_release`.
+- render/core.odin's borrowed picture textures move to
+  `vgg.borrow_texture` under keys, each named on the window canvas by an
+  empty keyed image, keyed by a per-picture serial (a texture handle can
+  be reused); its zoom's `.Nearest` toggle goes through
+  `vg.image_set_flags`, keeping the pictures' pixels.
+- `run_external` and render-side writes use frame ids as they are.
+
+The preview's direct renderers and `render_frame` keep working through
+`renderer_flush`.
+
+**Settled in review (2026-11-30, a pasted review of the draft):**
+- Names: the renderer lives in core, with its procs in the flat namespace
+  (`Renderer`, `renderer_render`, `renderer_apply`, `renderer_draw`,
+  `renderer_flush`, `renderer_target`, `renderer_release`,
+  `renderer_release_canvas`, `renderer_screenshot`, `renderer_read_image`,
+  `renderer_update_image`, `renderer_image_pixels`), as canvas_*, path_*
+  and scene_* are. A package of its own (`ovg/renderer`) was decided and
+  then dropped (the user, 2026-11-30): package ovg's own tests render,
+  and a test importing a package that imports ovg is an import cycle Odin
+  rejects. `Recorded_Frame` becomes `Frame`, and the backend's view of
+  one `Backend_Frame`. The canvas stays in core too.
+- Keyed images: borrowed stable pixels for immutable assets, empty
+  keyed images for shared state the render writes, and the copy where
+  mips or strides need one.
+- The direct canvas's second copy: judged by peak memory as well as time,
+  on image-heavy odpdf pages first.
+
+**Settled in onimite's review (2026-11-30):** the apply/draw split loses
+nothing of onimite's video, YUV program, 3D, blur or NV12 passes, given
+that `renderer_update_image` copies before it returns, `renderer_draw`
+doesn't submit and the backend stays the caller's; keyed deletes drop only
+the alias, releasing an absent key does nothing, and aliases resolve by
+key; several renderers may share a backend; keyed programs only where the
+render owns the CPU side; `release_canvas` allows dropped frames and
+recycles owners without stale ids; errors come back from `renderer_flush`
+too, once per failed id.
+
+**Settled in a second pasted review (2026-11-30):** borrowed textures are
+keyed, so a canvas always has the info it draws by; the software
+backend's image bytes are the renderer's (`renderer_image_pixels`);
+SVG and Lottie bitmaps are plain images by default and keyed by a document
+serial only on opt-in; `renderer_target` hands out one owner per call on
+the render thread, so nothing is shared while recording; ids are 8 bytes.
+
+**For the build** (from that review):
+- The software backend indexes its images as one flat table
+  (`images.entries.slots[id.key.idx]` in `sw_twins`, `sw_lend`,
+  `sw_unlend`): with per-owner tables those passes index by owner and
+  slot.
+- `Program_Run` names its program by `Program_Id`, not a `u32` handle
+  swapped in and out around the render, so the owner and generation
+  survive.
+- The builder's `map[u64]Scene_Image_Id` keyed by `transmute(u64)Image_Id`
+  keeps working at 8 bytes.
+
+**Decided (the user, 2026-11-30, from a pasted review):** feedback across
+builders stays out of this build, with a proof of concept by frame hashes
+only if feedback renders are measured build-bound; and odpdf's GPU and
+software disagreements are fixed first, for a known-good parity and
+odpdf baseline before this refactor touches the canvas, the image store,
+both backends, svg, lottie and the tools.
+
 ## Decided in review
 
 - **Patterns** are draw ranges outside `main`, with only `main` painted.
@@ -1176,9 +1519,8 @@ and parity. Each is released on its own.
 
 ## Open questions
 
-1. **The `Player` replacement.** onimite records on one thread and plays on
-   another today. A Scene handed across threads covers it, but its images
-   created on the recording side need the same ordering rule players use.
+1. **The `Player` replacement.** Drafted above ("The Player replacement"),
+   for review with onimite and the user.
 2. **Clips by path on the GPU.** Decided: a coverage image per clip,
    bounded to the draws it clips, read by texelFetch in the shape units (a
    one-bit stencil is aliased without multisampling, and would fail both
