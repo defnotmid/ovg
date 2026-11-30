@@ -1048,10 +1048,14 @@ when it goes.
   MSL and DXBC; its gpu fields are now `spirv` and `msl`),
   `SHADER_BUFFERS`, `SHADER_SAMPLERS` and `shader_bindings_ok` (the binding
   order is test_shaders_compile's check now), and the vertex shaders' SDL
-  halves. The shaders' default-layout declarations (`#ifndef OPLAT`: loose
-  samplers, storage buffers) stay while the software backend compiles its
-  CPU programs in that layout, until it moves to `.Oplat` too (oksl's CPU
-  takes push bytes and spans).
+  halves.
+- ~~The shaders' default-layout declarations (`#ifndef OPLAT`: loose
+  samplers, storage buffers) for the software backend's CPU programs~~:
+  removed when the software backend moved to `.Oplat` too. Its CPU
+  programs take a push block of their own (push.glsl's `CPU` variants:
+  what gpu/'s vertex shader works out per instance or quad, set per call),
+  spans and texture tables; `tools/scenes`' custom program is one
+  `.Oplat` compile for both backends.
 
 - `Paint_Slot` and `paint_gen`'s slot use: sharing a paint across canvas
   calls. A caller that shares paints builds a Scene (`draw_scene`), which

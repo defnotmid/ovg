@@ -155,20 +155,91 @@ SW_UNITS := [Sw_Unit]Shader_Unit {
 	.Composite_Velocity = .Composite_Velocity,
 }
 
-// A unit's CPU program and where its uniforms are in its uniform block
-// (-1: it reads none): the shape units' uv, data and map from drawing
-// coordinates to rc (rc_linear, rc_offset), the quad units' quad_tc and
-// paint. It has no stage inputs.
+// A unit's CPU program, under oplat's layout: its push block is a shape
+// unit's Sw_Shape_Push or a quad unit's Sw_Quad_Push. It has no stage
+// inputs.
 @(private = "file")
 Sw_Program_Unit :: struct {
-	module:        ^oksl.Module,
-	uv_at:         int,
-	data_at:       int,
-	state_at:      int,
-	rc_linear_at:  int,
-	rc_offset_at:  int,
-	quad_tc_at:    int,
-	paint_at:      int,
+	module: ^oksl.Module,
+}
+
+// The CPU's push blocks (shaders/push.glsl's CPU Shape_Draw and Quad_Draw),
+// field for field (test_sw_push_blocks). What gpu/'s vertex shader works out
+// for an instance or a quad is set per call: a shape's uv, data, state and
+// map from drawing coordinates to its shape units (rc_linear (a, b, c, d),
+// rc_offset (e, f) of a Transform2D), a quad's map from a pixel to its
+// texture coordinates and its block. The textures are entries 0 (`tex`) and
+// 1 (`glyphtex`) of the run's table, their samplers oplat's
+// (oksl.oplat_sampler_index); the pointers are the spans' bases
+// (SW_SPAN_*).
+@(private)
+Sw_Shape_Push :: struct {
+	uv:         [4]f32,
+	data:       [4]u32,
+	rc_linear:  [4]f32,
+	rc_offset:  [2]f32,
+	state:      u32,
+	tex:        u32,
+	tex_smp:    u32,
+	glyphtex:   u32,
+	glyph_smp:  u32,
+	instances:  u64,
+	paints:     u64,
+	shapes:     u64,
+	states:     u64,
+	motions:    u64,
+}
+
+@(private)
+Sw_Quad_Push :: struct {
+	quad_tc:   [4]f32,
+	block:     u32,
+	tex:       u32,
+	tex_smp:   u32,
+	glyphtex:  u32,
+	glyph_smp: u32,
+	paints:    u64,
+}
+
+// Where the push blocks' pointers point: each table a run reads is a span
+// (oksl.Gpu_Span) at one of these, 64 GiB apart so none overlaps.
+@(private = "file")
+SW_SPAN_INSTANCES :: u64(1) << 36
+@(private = "file")
+SW_SPAN_PAINTS :: u64(2) << 36
+@(private = "file")
+SW_SPAN_SHAPES :: u64(3) << 36
+@(private = "file")
+SW_SPAN_STATES :: u64(4) << 36
+@(private = "file")
+SW_SPAN_MOTIONS :: u64(5) << 36
+
+// A table as the span its pointer reaches.
+@(private = "file")
+sw_table_span :: #force_inline proc "contextless" (base: u64, table: []$T) -> oksl.Gpu_Span {
+	return {base, slice.to_bytes(table)}
+}
+
+// A shape unit's push block: uv, data, its state row and `to_rc` (the map
+// from fpos, a pixel's centre, to rc), with the draw's textures' samplers.
+@(private = "file")
+sw_shape_push :: proc "contextless" (to_rc: Transform2D, uv: [4]f32, data: [4]u32, state: u32, textures: []oksl.Channel_Image) -> Sw_Shape_Push {
+	return {
+		uv = uv,
+		data = data,
+		rc_linear = {to_rc[0], to_rc[1], to_rc[2], to_rc[3]},
+		rc_offset = {to_rc[4], to_rc[5]},
+		state = state,
+		tex = 0,
+		tex_smp = oksl.oplat_sampler_index(textures[0].filter, textures[0].wrap),
+		glyphtex = 1,
+		glyph_smp = oksl.oplat_sampler_index(textures[1].filter, textures[1].wrap),
+		instances = SW_SPAN_INSTANCES,
+		paints = SW_SPAN_PAINTS,
+		shapes = SW_SPAN_SHAPES,
+		states = SW_SPAN_STATES,
+		motions = SW_SPAN_MOTIONS,
+	}
 }
 
 // A group of a run: its grid in `group_words` and its first member's row
@@ -233,16 +304,12 @@ sw_programs_need :: proc(b: ^Software_Backend, needs: bit_set[Sw_Unit], motion: 
 		}
 		unit := SW_UNITS[u]
 		inside := "#define SHAPE_INSIDE\n" if u == .Shape_Inside else ""
-		prelude := strings.concatenate({shader_cpu_defines(unit), inside, shader_prelude(unit, motion == 1, context.temp_allocator)}, context.temp_allocator)
+		prelude := strings.concatenate({inside, shader_prelude(unit, motion == 1, true, context.temp_allocator)}, context.temp_allocator)
 		context.allocator = b.allocator
-		m, _, ok := oksl.compile(SHADER_SOURCES[unit].source, {profile = .Glsl, prelude = prelude, no_spirv = true, no_msl = true})
+		m, _, ok := oksl.compile(SHADER_SOURCES[unit].source, {profile = .Glsl, prelude = prelude, layout = .Oplat, no_spirv = true, no_msl = true})
 		assert(ok, "ovg's shaders compile for oksl's CPU program")
-		assert(m.block_size <= SW_UNIFORM_BYTES && len(m.stage_inputs) == 0)
-		at :: proc(m: ^oksl.Module, name: string) -> int {
-			u, has := oksl.find_uniform(m, name)
-			return u.offset if has else -1
-		}
-		p^ = {module = m, uv_at = at(m, "uv"), data_at = at(m, "data"), state_at = at(m, "state"), rc_linear_at = at(m, "rc_linear"), rc_offset_at = at(m, "rc_offset"), quad_tc_at = at(m, "quad_tc"), paint_at = at(m, "quad_paint")}
+		assert(m.push.size == (size_of(Sw_Shape_Push) if SHADER_SOURCES[unit].shapes else size_of(Sw_Quad_Push)) && len(m.stage_inputs) == 0)
+		p^ = {module = m}
 	}
 }
 
@@ -1103,8 +1170,8 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 		}
 		// With a twin, the units' motion variants, whose motion goes over it.
 		motion := int(r.twin.pixels != nil)
-		paints := slice.reinterpret([]u32, b.paint_rows[:])
-		states := slice.reinterpret([]u32, b.state_rows[:])
+		paints := sw_table_span(SW_SPAN_PAINTS, b.paint_rows[:])
+		states := sw_table_span(SW_SPAN_STATES, b.state_rows[:])
 		if g := b.group_of[k]; g >= 0 {
 			group := b.groups[g]
 			grid := group.grid
@@ -1112,10 +1179,9 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 			// Cell units at the pixel: the group's records map them to
 			// drawing coordinates.
 			to_cells := Transform2D{1 / grid.cell.x, 0, 0, 1 / grid.cell.y, -grid.area.minx / grid.cell.x, -grid.area.miny / grid.cell.y}
-			buffers := [5][]u32{paints, b.group_words[:], slice.reinterpret([]u32, b.group_rows[:]), states, slice.reinterpret([]u32, b.group_motions[:])}
-			prog := b.programs[unit][motion]
-			uniforms := sw_shape_uniforms(prog, to_cells, {}, {u32(grid.head), c.group - 1, group.first, 0}, 0)
-			sw_shade_rect(lanes, &r, prog, sw_pixels(&r, grid.area), uniforms[:], buffers[:], textures[:])
+			spans := [5]oksl.Gpu_Span{paints, sw_table_span(SW_SPAN_SHAPES, b.group_words[:]), sw_table_span(SW_SPAN_INSTANCES, b.group_rows[:]), states, sw_table_span(SW_SPAN_MOTIONS, b.group_motions[:])}
+			push := sw_shape_push(to_cells, {}, {u32(grid.head), c.group - 1, group.first, 0}, 0, textures[:])
+			sw_shade_rect(lanes, &r, b.programs[unit][motion], sw_pixels(&r, grid.area), mem.ptr_to_bytes(&push), spans[:], textures[:])
 			return
 		}
 		for it in items {
@@ -1139,26 +1205,24 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 			unit := Sw_Unit.Shape_Box if inst.transform[1] == 0 && inst.transform[2] == 0 else .Shape
 			uv, data := shader_instance_inputs(inst, 0)
 			data.w = it.inst
-			buffers := [5][]u32{paints, shader_words, nil, states, slice.reinterpret([]u32, b.motion_rows[:])}
+			spans := [4]oksl.Gpu_Span{paints, sw_table_span(SW_SPAN_SHAPES, shader_words), states, sw_table_span(SW_SPAN_MOTIONS, b.motion_rows[:])}
 			prog := b.programs[unit][motion]
-			to_rc := transform_inverse(inst.transform)
-			uniforms := sw_shape_uniforms(prog, to_rc, uv, data, inst.state)
+			push := sw_shape_push(transform_inverse(inst.transform), uv, data, inst.state, textures[:])
 			// A fill: its coverage accumulated from its pieces, and its paint
 			// shaded where it covers: at coverage 1, scaled by the pixel's (the
 			// paint's colour and motion are linear in it). An aliased fill's
 			// partly covered quads take the shader's winding test.
 			if !sw_coverage(lanes, b, it.inst, inst, words, px, band) {
-				sw_shade_rect(lanes, &r, prog, px, uniforms[:], buffers[:], textures[:])
+				sw_shade_rect(lanes, &r, prog, px, mem.ptr_to_bytes(&push), spans[:], textures[:])
 				continue
 			}
 			inside := b.programs[.Shape_Inside][motion]
-			inside_uniforms := sw_shape_uniforms(inside, to_rc, uv, data, inst.state)
-			sw_shade_quads(lanes, &r, inside, px, lanes.inside[:], inside_uniforms[:], buffers[:], textures[:])
+			sw_shade_quads(lanes, &r, inside, px, lanes.inside[:], mem.ptr_to_bytes(&push), spans[:], textures[:])
 			if inst.edge == .Aliased {
-				sw_shade_quads(lanes, &r, prog, px, lanes.edge[:], uniforms[:], buffers[:], textures[:])
+				sw_shade_quads(lanes, &r, prog, px, lanes.edge[:], mem.ptr_to_bytes(&push), spans[:], textures[:])
 			} else {
 				cov := Sw_Coverage{lanes.cov[:], px.xy &~ 1, int(px[2] - (px[0] &~ 1) + 1) / 2 * 2 + 1, inst.edge == .Smooth}
-				sw_shade_quads(lanes, &r, inside, px, lanes.edge[:], inside_uniforms[:], buffers[:], textures[:], cov)
+				sw_shade_quads(lanes, &r, inside, px, lanes.edge[:], mem.ptr_to_bytes(&push), spans[:], textures[:], cov)
 			}
 		}
 	}
@@ -1512,14 +1576,11 @@ sw_quad_band :: proc(data: rawptr, y0, y1: int) {
 	lanes := sw_lanes_take(job.b)
 	// oksl's Scratch grows from context.allocator.
 	context.allocator = runtime.heap_allocator()
-	uniforms: [SW_UNIFORM_BYTES]u8
-	if job.unit.quad_tc_at >= 0 {
-		(^[4]f32)(&uniforms[job.unit.quad_tc_at])^ = job.quad_tc
-	}
-	if job.unit.paint_at >= 0 {
-		(^[14][4]f32)(&uniforms[job.unit.paint_at])^ = job.paint
-	}
-	sw_shade_rect(lanes, &r, job.unit, {r.x0, r.y0, r.x1, r.y1}, uniforms[:job.unit.module.block_size], nil, job.images[:])
+	// The pass's block is the paints span, alone.
+	t := &job.images
+	push := Sw_Quad_Push{job.quad_tc, 0, 0, oksl.oplat_sampler_index(t[0].filter, t[0].wrap), 1, oksl.oplat_sampler_index(t[1].filter, t[1].wrap), SW_SPAN_PAINTS}
+	spans := [1]oksl.Gpu_Span{sw_table_span(SW_SPAN_PAINTS, job.paint[:])}
+	sw_shade_rect(lanes, &r, job.unit, {r.x0, r.y0, r.x1, r.y1}, mem.ptr_to_bytes(&push), spans[:], job.images[:])
 	sw_lanes_give(job.b, lanes)
 }
 
@@ -1706,42 +1767,15 @@ sw_pixels :: proc "contextless" (r: ^Raster, bounds: Bounds) -> [4]i32 {
 @(private = "file")
 SW_SHADE_QUADS :: 16 * oksl.LANES / 4
 
-// A unit's uniform block: the shape units' uv, data, rc_linear and
-// rc_offset, or the quad units' quad_tc and paint.
-@(private = "file")
-SW_UNIFORM_BYTES :: 256
-
-// A shape unit's uniforms: uv, data, its state row and `to_rc` (the map
-// from fpos, a pixel's centre, to rc).
-@(private = "file")
-sw_shape_uniforms :: proc "contextless" (prog: Sw_Program_Unit, to_rc: Transform2D, uv: [4]f32, data: [4]u32, state: u32) -> (uniforms: [SW_UNIFORM_BYTES]u8) {
-	if prog.uv_at >= 0 {
-		(^[4]f32)(&uniforms[prog.uv_at])^ = uv
-	}
-	if prog.data_at >= 0 {
-		(^[4]u32)(&uniforms[prog.data_at])^ = data
-	}
-	if prog.state_at >= 0 {
-		(^u32)(&uniforms[prog.state_at])^ = state
-	}
-	if prog.rc_linear_at >= 0 {
-		(^[4]f32)(&uniforms[prog.rc_linear_at])^ = {to_rc[0], to_rc[1], to_rc[2], to_rc[3]}
-	}
-	if prog.rc_offset_at >= 0 {
-		(^[2]f32)(&uniforms[prog.rc_offset_at])^ = {to_rc[4], to_rc[5]}
-	}
-	return
-}
-
 // Shades the raster's pixels `px` (x0, y0, x1, y1) in 2x2 quads with a
-// unit, as the GPU rasterizes a quad over them, from its uniform block,
-// storage buffers and textures (bound by channel). Then each pixel it
+// unit, as the GPU rasterizes a quad over them, from its push block, the
+// spans its pointers reach and its textures (entries 0 and 1). Then each pixel it
 // shades blends in order (and with a twin, its motion over the twin's
 // pixel, premultiplied source-over, whatever the blend); a raster without
 // a target takes the unit's one output as that motion. The quads go
 // SW_SHADE_QUADS at a time, row by row.
 @(private = "file")
-sw_shade_rect :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i32, uniforms: []u8, buffers: [][]u32, textures: []oksl.Channel_Image) {
+sw_shade_rect :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i32, push: []u8, spans: []oksl.Gpu_Span, textures: []oksl.Channel_Image) {
 	x0, y0, x1, y1 := px[0], px[1], px[2], px[3]
 	if x0 >= x1 || y0 >= y1 {
 		return
@@ -1756,16 +1790,16 @@ sw_shade_rect :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i3
 			k := first + q
 			L.origins[q] = {qx0 + i32(k % nqx) * 2, qy0 + i32(k / nqx) * 2}
 		}
-		sw_shade_batch(L, r, prog, px, L.origins[:count], uniforms, buffers, textures)
+		sw_shade_batch(L, r, prog, px, L.origins[:count], push, spans, textures)
 	}
 }
 
 // sw_shade_rect over the listed quads of `px` (their top-left pixels, on
 // its grid) instead of all of them.
 @(private = "file")
-sw_shade_quads :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i32, quads: [][2]i32, uniforms: []u8, buffers: [][]u32, textures: []oksl.Channel_Image, cov := Sw_Coverage{}) {
+sw_shade_quads :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i32, quads: [][2]i32, push: []u8, spans: []oksl.Gpu_Span, textures: []oksl.Channel_Image, cov := Sw_Coverage{}) {
 	for first := 0; first < len(quads); first += SW_SHADE_QUADS {
-		sw_shade_batch(L, r, prog, px, quads[first:min(first + SW_SHADE_QUADS, len(quads))], uniforms, buffers, textures, cov)
+		sw_shade_batch(L, r, prog, px, quads[first:min(first + SW_SHADE_QUADS, len(quads))], push, spans, textures, cov)
 	}
 }
 
@@ -1783,7 +1817,7 @@ Sw_Coverage :: struct {
 // One run_fragment call over at most SW_SHADE_QUADS quads, the lanes off
 // `px` helpers, then their pixels blended.
 @(private = "file")
-sw_shade_batch :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i32, origins: [][2]i32, uniforms: []u8, buffers: [][]u32, textures: []oksl.Channel_Image, cov := Sw_Coverage{}) {
+sw_shade_batch :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i32, origins: [][2]i32, push: []u8, spans: []oksl.Gpu_Span, textures: []oksl.Channel_Image, cov := Sw_Coverage{}) {
 	x0, y0, x1, y1 := px[0], px[1], px[2], px[3]
 	m := prog.module
 	colour := r.target.pixels != nil
@@ -1811,7 +1845,7 @@ sw_shade_batch :: proc(L: ^Sw_Lanes, r: ^Raster, prog: Sw_Program_Unit, px: [4]i
 	}
 	shaded := L.shaded[:count]
 	in_ := oksl.Fragment_Quads{count = count, origin = origins, helpers = L.helpers[:count]}
-	oksl.run_fragment(&m.program, uniforms, in_, outputs, shaded, &L.scratch, {buffers = buffers, channel_images = textures})
+	oksl.run_fragment(&m.program, push, in_, outputs, shaded, &L.scratch, {spans = spans, textures = textures, samplers = oksl.OPLAT_SAMPLERS[:]})
 	fast_rgba8 := colour && r.target.format == .RGBA8
 	blend_ok, is_copy := sw_solid_blend(r.blend)
 	fast_over := fast_rgba8 && blend_ok && !is_copy

@@ -55,20 +55,8 @@ SHADER_SOURCES := [Shader_Unit]Shader_Source {
 	.Resolve_Velocity   = {#load("shaders/velocity.frag", string), false, "#define RESOLVE\n", false},
 }
 
-// What the software backend defines ahead of unit `u`'s prelude. A shape
-// unit's uv and data (shapes.glsl), the same at every pixel of an instance,
-// are uniforms there, and a quad unit's one paint row (common.glsl), so
-// oksl's CPU program works out the paint and the branches that follow from
-// it once a call instead of at every pixel; a shape unit's rc and fpos come
-// from gl_FragCoord (rc by the uniforms rc_linear and rc_offset), a quad
-// unit's inputs from gl_FragCoord and the uniform quad_tc, instead of a
-// column per stage input the backend fills.
-shader_cpu_defines :: proc "contextless" (u: Shader_Unit) -> string {
-	return "#define SHAPE_FLAT_UNIFORMS\n" if SHADER_SOURCES[u].shapes else "#define QUAD_FLAT_UNIFORMS\n"
-}
-
 // The gpu backend's vertex shaders: quads and shape instances, pulled from
-// the unit's push block by gl_VertexID (shaders/gpu.glsl).
+// the unit's push block by gl_VertexID (shaders/push.glsl).
 SHADER_QUAD_VERT :: #load("shaders/quad.vert", string)
 SHADER_SHAPE_VERT :: #load("shaders/shape.vert", string)
 
@@ -77,7 +65,7 @@ SHADER_COMMON :: #load("shaders/common.glsl", string)
 @(private = "file")
 SHADER_SHAPES :: #load("shaders/shapes.glsl", string)
 @(private = "file")
-SHADER_GPU :: #load("shaders/gpu.glsl", string)
+SHADER_PUSH :: #load("shaders/push.glsl", string)
 
 // The vertex shader that draws unit `u`: shapes.glsl's units pull shape
 // instances, the others quads.
@@ -85,25 +73,22 @@ shader_vertex :: proc "contextless" (u: Shader_Unit) -> string {
 	return SHADER_SHAPE_VERT if SHADER_SOURCES[u].shapes else SHADER_QUAD_VERT
 }
 
-// The prelude the software backend compiles unit `u`'s CPU program after
-// (oksl's Options.prelude, its default layout), with `motion` its motion
-// variant's; in `allocator`.
-shader_prelude :: proc(u: Shader_Unit, motion: bool, allocator := context.allocator) -> string {
+// The prelude unit `u`'s fragment shader compiles after (oksl's
+// Options.prelude), under oplat's layout (oksl's .Oplat; oplat's
+// GPU_LAYOUT.md), with `motion` its motion variant's: the gpu backend's,
+// or with `cpu` the software backend's CPU program's, whose push block
+// holds what the vertex shader would work out (shaders/push.glsl); in
+// `allocator`. A quad unit reads its block (common.glsl's Q), a shape unit
+// its paint row.
+shader_prelude :: proc(u: Shader_Unit, motion, cpu: bool, allocator := context.allocator) -> string {
 	src := SHADER_SOURCES[u]
-	// A quad unit reads its block (common.glsl's Q), a shape unit its paint row.
-	parts := [6]string{src.defines, "#define MOTION\n" if motion else "", "" if src.shapes else "#define QUAD_UNIT\n", SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
+	parts := [8]string{src.defines, "#define MOTION\n" if motion else "", "" if src.shapes else "#define QUAD_UNIT\n", "#define CPU\n" if cpu else "", SHADER_PUSH, SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
 	return strings.concatenate(parts[:], allocator)
 }
 
-// The preludes of unit `u` (`motion` its motion variant) under oplat's gpu/
-// layout (oksl's .Oplat; oplat's GPU_LAYOUT.md), for the gpu backend: its
-// fragment shader's, and the vertex shader's that draws it (shader_vertex),
-// each declaring the unit's push block (shaders/gpu.glsl); in `allocator`.
-shader_gpu_preludes :: proc(u: Shader_Unit, motion: bool, allocator := context.allocator) -> (vertex, fragment: string) {
-	src := SHADER_SOURCES[u]
-	quad := "" if src.shapes else "#define QUAD_UNIT\n"
-	vertex = strings.concatenate({quad, SHADER_GPU}, allocator)
-	parts := [8]string{src.defines, "#define MOTION\n" if motion else "", quad, "#define OPLAT\n", SHADER_GPU, SHADER_COMMON, cv.GLSL if src.shapes else "", SHADER_SHAPES if src.shapes else ""}
-	fragment = strings.concatenate(parts[:], allocator)
-	return
+// The prelude of the vertex shader that draws unit `u` on the GPU
+// (shader_vertex), declaring the unit's push block (shaders/push.glsl); in
+// `allocator`.
+shader_vertex_prelude :: proc(u: Shader_Unit, allocator := context.allocator) -> string {
+	return strings.concatenate({"" if SHADER_SOURCES[u].shapes else "#define QUAD_UNIT\n", SHADER_PUSH}, allocator)
 }

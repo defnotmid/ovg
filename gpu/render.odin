@@ -39,7 +39,7 @@ Pipeline_Key :: struct {
 // A filter pass's block (`vg.Filter_Pass.paint`).
 Filter_Block :: [14][4]f32
 
-// A quad as quad.vert pulls it (shaders/gpu.glsl): its corners in drawing
+// A quad as quad.vert pulls it (shaders/push.glsl): its corners in drawing
 // coordinates, its texture coordinates there, and its block's first vec4 in
 // the paint table.
 Quad_Row :: struct {
@@ -48,7 +48,7 @@ Quad_Row :: struct {
 	block: u32,
 }
 
-// The push blocks of the quad and shape units (shaders/gpu.glsl).
+// The push blocks of the quad and shape units (shaders/push.glsl).
 Quad_Draw :: struct {
 	quads:     gpu.Gpu_Ptr,
 	paints:    gpu.Gpu_Ptr,

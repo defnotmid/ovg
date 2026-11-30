@@ -26,13 +26,15 @@ import "deps:oksl"
 
 PROGRAM_MAX_CHANNELS :: 4
 
-// The input images a CPU program reads, bound to oksl's channels: pass
-// `images` as oksl.Run_Options' channel_images and `sizes` as its
-// channel_sizes. Each is filtered and wrapped by its image's flags (Nearest,
-// Repeat_X, Repeat_Y) as the GPU's samplers are, its texels as stored
-// (Gray8 and Gray16 are (g, 0, 0, 1)); an unbound channel's entry is empty,
-// and oksl reads transparent black there without a sampler. The software
-// backend has no mipmaps and images have one layer.
+// The input images a CPU program reads, channel by channel. An oksl CPU
+// program compiled in oplat's layout (oksl's .Oplat) with loose uniforms
+// and channels runs on them through oksl.fixed_push(&fp, module, uniforms,
+// images[:], {channel_sizes = sizes[:]}): channel k is `images[k]`, filtered
+// and wrapped as its image's flags say (Nearest, Repeat_X, Repeat_Y), as
+// the GPU's samplers are, and `sizes` gives textureSize and texelFetch's
+// bounds. Texels are as stored (Gray8 and Gray16 are (g, 0, 0, 1)); an
+// unbound channel's entry is empty, and oksl reads transparent black there.
+// The software backend has no mipmaps and images have one layer.
 Program_Sampler :: struct {
 	images: [PROGRAM_MAX_CHANNELS]oksl.Channel_Image,
 	// Each channel's size in texels and its layers, 1 (0 x 0 x 0 when

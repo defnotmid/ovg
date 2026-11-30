@@ -10,15 +10,15 @@
 void main() {
     shape_clip();
     // One draw_markers call's members: one state, the first's.
-    state_index = MEMBER(data.z).state.x;
-    uvec2 cl = group_cell(data.x);
+    state_index = MEMBER(fdata.z).state.x;
+    uvec2 cl = group_cell(fdata.x);
     uint at = cl.x;
     uint lists = cl.y;
     float cf = 0.0;
     float co = 0.0;
     uint fill_row = 0u;
     for (uint k = WORD(at); k < WORD(at + 1u); k++) {
-        Shape_Instance s = MEMBER(data.z + WORD(lists + k));
+        Shape_Instance s = MEMBER(fdata.z + WORD(lists + k));
         vec2 r;
         if (!member_point(s, r)) {
             continue;
@@ -50,7 +50,7 @@ void main() {
         result = fill_color(shader_type(), fpos) * opacity() * (min(1.0, cf) * scissor_mask(fpos));
     }
     if (co >= 1.0 / 510.0) {
-        paint_index = data.y;
+        paint_index = fdata.y;
         vec4 o = fill_color(shader_type(), fpos) * opacity() * (min(1.0, co) * scissor_mask(fpos));
         result = o + result * (1.0 - o.a);
     }
@@ -59,6 +59,6 @@ void main() {
     }
     color = result;
 #ifdef MOTION
-    motion = motion_over(data.z, fpos, result.a, vec4(0.0));
+    motion = motion_over(fdata.z, fpos, result.a, vec4(0.0));
 #endif
 }

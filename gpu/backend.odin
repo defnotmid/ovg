@@ -1,6 +1,6 @@
 // oplat's gpu/ backend for ovg: Vulkan 1.3 on Linux and Windows, Metal 3 on
 // macOS, with ovg's shaders compiled by oksl at `init` in gpu/'s layout
-// (shaders/gpu.glsl).
+// (shaders/push.glsl).
 //
 // gpu/ tracks nothing, so this backend owns what a driver API would do for
 // it. A frame's tables live in a frame slot's memory: one CPU-written slab,
@@ -900,7 +900,7 @@ shaders_init :: proc(b: ^Gpu_Backend) -> vg.Error {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	for src, u in vg.SHADER_SOURCES {
 		for k in 0 ..< (2 if src.motion else 1) {
-			vp, fp := vg.shader_gpu_preludes(u, k == 1, context.temp_allocator)
+			vp, fp := vg.shader_vertex_prelude(u, context.temp_allocator), vg.shader_prelude(u, k == 1, false, context.temp_allocator)
 			p, _, ok := oksl.compile_pipeline({vertex = vg.shader_vertex(u), fragment = src.source, vertex_prelude = vp, fragment_prelude = fp}, {layout = .Oplat, no_cpu = true})
 			if !ok {
 				oksl.destroy_pipeline(p)

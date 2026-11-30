@@ -4,64 +4,27 @@
 //
 // A shape instance is a quad over the shape's bounds, grown by a pixel,
 // whose fragments compute coverage from the shape's curves (`shape_coverage`
-// in shape.odin is the same steps). The instances and the shapes come from
-// storage buffers: no vertex input.
-
-// Shape units to drawing coordinates (m: a b c d; t.xy: translation), the
-// shape units one pixel spans per axis (t.zw), the shape's bounds, the
-// pixel's sides in shape units (uv: u.xy, v.xy: its footprint), its word
-// offset in `shapes`, paint row and flags (bit 0: even-odd; bit 1:
-// aliased, the pixel centre's winding; bit 2: an eased edge; a hairline's
-// width instead), and its scissor's pixels (target pixels x0, y0, x1, y1:
-// draws aren't scissored, so instances of any scissor draw together), and
-// its state row (state.x, a row of `states`; the rest is padding).
-#ifndef OPLAT
-struct Shape_Instance {
-    vec4 m;
-    vec4 t;
-    vec4 bounds;
-    vec4 uv;
-    uvec4 data;
-    vec4 clip;
-    uvec4 state;
-};
-
-// An instance's motion (ovg Shape_Motion): at drawing coordinates p its
-// velocity is velocity.xy * p.x + velocity.zw * p.y + offset.xy, and
-// offset.z its nearness (0: it writes no motion). Row for row with the
-// frame's instances; declared and bound for the motion variants only, so a
-// still variant reflects three storage buffers here.
-#ifdef MOTION
-struct Shape_Motion {
-    vec4 velocity;
-    vec4 offset;
-};
-#endif
-
-// The shapes' words (curves.FORMAT).
-layout(std430) readonly buffer Shapes { uint words[]; } shapes;
-// The frame's instances (and groups' records), for scissors and groups.
-layout(std430) readonly buffer Members { Shape_Instance rows[]; } members;
-// The draws' states (ovg Draw_State, pack_draw_state), five vec4 a row:
-// the scissor's matrix (rows 0-2 .xyz), extent and edge scale (row 3),
-// the opacity (row 4 .x) and the clip (row 0 .w; its cell in rows 1-2 .w
-// and row 4 .yz). Declared before Motions, so a still variant binds four
-// storage buffers and a motion variant five.
-layout(std430) readonly buffer States { vec4 rows[]; } states;
-#ifdef MOTION
-layout(std430) readonly buffer Motions { Shape_Motion rows[]; } motions;
-#endif
-#define WORD(i) shapes.words[i]
-#define MEMBER(i) members.rows[i]
-#define STATE_ROW(i) states.rows[i]
-#define MOTION_ROW(i) motions.rows[i]
-#else
-// gpu.glsl declares the structs and the push block's pointers to them.
+// in shape.odin is the same steps). The instances and the shapes come
+// through the push block's pointers (push.glsl): no vertex input.
+//
+// An instance (Shape_Instance): shape units to drawing coordinates (m: a b
+// c d; t.xy: translation), the shape units one pixel spans per axis
+// (t.zw), the shape's bounds, the pixel's sides in shape units (uv: u.xy,
+// v.xy: its footprint), its word offset in `shapes`, paint row and flags
+// (bit 0: even-odd; bit 1: aliased, the pixel centre's winding; bit 2: an
+// eased edge; a hairline's width instead), and its scissor's pixels
+// (target pixels x0, y0, x1, y1: draws aren't scissored, so instances of
+// any scissor draw together), and its state row (state.x, a row of
+// `states`; the rest is padding). A state row is five vec4: the scissor's
+// matrix (rows 0-2 .xyz), extent and edge scale (row 3), the opacity (row
+// 4 .x) and the clip (row 0 .w; its cell in rows 1-2 .w and row 4 .yz). An
+// instance's motion (Shape_Motion), row for row with the instances: at
+// drawing coordinates p its velocity is velocity.xy * p.x + velocity.zw *
+// p.y + offset.xy, and offset.z its nearness (0: it writes no motion).
 #define WORD(i) ovg_push.shapes[i]
 #define MEMBER(i) ovg_push.instances[i]
 #define STATE_ROW(i) ovg_push.states[i]
 #define MOTION_ROW(i) ovg_push.motions[i]
-#endif
 
 uint curves_word(uint i) { return WORD(i); }
 
@@ -79,20 +42,17 @@ float scissor_mask(vec2 p) {
     return clamp(sc.x, 0.0, 1.0) * clamp(sc.y, 0.0, 1.0);
 }
 
-// uv and data are the same at every pixel of an instance: the software
-// backend passes them as uniforms (shader_cpu_defines), so oksl's CPU program
-// works out what follows from them alone once a call instead of at every
-// pixel. There rc and fpos are no stage inputs either: shape_clip sets them
-// from gl_FragCoord, rc by the backend's map to shape units (rc_linear,
-// rc_offset), as the vertex shader's quad interpolates them.
-#ifdef SHAPE_FLAT_UNIFORMS
-uniform vec4 uv;
-uniform uvec4 data;
-// The instance's state row.
-uniform uint state;
-// ovg.Transform2D {a, b, c, d, e, f}: rc_linear (a, b, c, d), rc_offset (e, f).
-uniform vec4 rc_linear;
-uniform vec2 rc_offset;
+// fuv, fdata and fstate are the same at every pixel of an instance. On the
+// CPU (the software backend) they are its push block's fields, so oksl's
+// CPU program works out what follows from them alone once a call instead
+// of at every pixel; there rc and fpos are no stage inputs either:
+// shape_clip sets them from gl_FragCoord, rc by the backend's map to shape
+// units (rc_linear, rc_offset), as the vertex shader's quad interpolates
+// them.
+#ifdef CPU
+#define fuv ovg_push.uv
+#define fdata ovg_push.data
+#define fstate ovg_push.state
 // Shape units.
 vec2 rc;
 // Drawing coordinates.
@@ -102,12 +62,12 @@ vec2 fpos;
 layout(location = 0) in vec2 rc;
 // Drawing coordinates.
 layout(location = 1) in vec2 fpos;
-layout(location = 2) flat in vec4 uv;
+layout(location = 2) flat in vec4 fuv;
 // The instance's data, its w the instance's index, with bit 31 set when its
 // quad reaches out of its scissor.
-layout(location = 3) flat in uvec4 data;
+layout(location = 3) flat in uvec4 fdata;
 // The instance's state row.
-layout(location = 4) flat in uint state;
+layout(location = 4) flat in uint fstate;
 #endif
 
 layout(location = 0) out vec4 color;
@@ -120,12 +80,12 @@ layout(location = 1) out vec4 motion;
 // of it reads it. Every unit's main calls it first; on the CPU it sets rc
 // and fpos too.
 void shape_clip() {
-#ifdef SHAPE_FLAT_UNIFORMS
+#ifdef CPU
     fpos = gl_FragCoord.xy;
-    rc = fpos.x * rc_linear.xy + fpos.y * rc_linear.zw + rc_offset;
+    rc = fpos.x * ovg_push.rc_linear.xy + fpos.y * ovg_push.rc_linear.zw + ovg_push.rc_offset;
 #endif
-    if ((data.w & 0x80000000u) != 0u) {
-        vec4 clip = MEMBER(data.w & 0x7fffffffu).clip;
+    if ((fdata.w & 0x80000000u) != 0u) {
+        vec4 clip = MEMBER(fdata.w & 0x7fffffffu).clip;
         if (any(lessThan(gl_FragCoord.xy, clip.xy)) || any(greaterThanEqual(gl_FragCoord.xy, clip.zw))) {
             discard;
         }

@@ -75,7 +75,7 @@ dev-2026-11a, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.3), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.20) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.3), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.21) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.9); Vulkan 1.3 or Metal 3 at runtime |
 
@@ -86,7 +86,7 @@ git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.5 https://github.com/defnotmid/oglyph
 git clone -b v0.1.3 https://github.com/defnotmid/ocurves
 git clone -b v0.1.10 https://github.com/defnotmid/oicut
-git clone -b v0.1.20 https://github.com/defnotmid/oksl
+git clone -b v0.1.21 https://github.com/defnotmid/oksl
 git clone -b v0.1.9 https://github.com/defnotmid/oplat   # for ovg/gpu
 ```
 
@@ -133,7 +133,7 @@ shot, _ := vg.screenshot(&c)    // RGBA8, top-down
   into a frame slot's memory: one CPU-written slab, grown to the largest
   frame, which the slot keeps until the GPU is done with that frame. Draws
   pull their quads and instances by `gl_VertexID`, and each draw's push
-  block (shaders/gpu.glsl) points at the tables, the shape store and the
+  block (shaders/push.glsl) points at the tables, the shape store and the
   draw's two textures. ovg orders its own work: a pass, copy or program
   waits behind a barrier only when it reads a texture written since the
   last one or writes one read or written since, and a host callback is
@@ -204,7 +204,7 @@ under oplat's layout to SPIR-V (Vulkan) or MSL (Metal), and for the
 software backend to oksl's CPU programs. Nothing is compiled ahead of time
 and no shader toolchain is needed. `shaders.odin` lists the units:
 `quad.vert` and `shape.vert` (quads and instances pulled from the unit's
-push block by `gl_VertexID`, six vertices each; `shaders/gpu.glsl`),
+push block by `gl_VertexID`, six vertices each; `shaders/push.glsl`),
 and the fragment units `main.frag` (clears, image copies), `filter.frag`,
 `shape.frag` (with `SHAPE_BOX` for instances without rotation or skew),
 `group.frag`, `markers.frag` and `velocity.frag`, each compiled after
@@ -745,9 +745,11 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   flags as the GPU's samplers are, texels as stored, an unbound channel's
   entry empty (oksl reads transparent black there); `sampler.sizes` gives
   each channel's size in texels and its layers (GLSL `textureSize`), 0 x 0
-  x 0 when unbound. An oksl CPU program runs as `oksl.run(...,
-  {channel_images = sampler.images[:], channel_sizes = sampler.sizes[:]})`
-  and may split the image across threads.
+  x 0 when unbound. An oksl CPU program, compiled in `.Oplat` as for the
+  GPU, runs as `push, opts := oksl.fixed_push(&fp, module, uniforms,
+  sampler.images[:], {channel_sizes = sampler.sizes[:]})` then
+  `oksl.run(..., push, ..., opts)` (`tools/scenes`' `program_cpu`). It may
+  split the image across threads.
 - Backends without programs leave `create_program` nil, and creating one
   then returns `.Unsupported_Operation`.
 - `run_external(c, fn, user)` runs host work at its place in the frame:
@@ -993,7 +995,7 @@ every part follows:
   shape, at 150 px on 4K: 2.2 ms with rows of curves, 0.93 ms with cells). Against 8x8-supersampled small italic text the mean
   error is 0.0005 (the two-ray estimate ovg used before: 0.008); rotated
   pixels are about 20 times closer. On the GPU a run of shapes is one
-  instanced draw, its instances pulled from a storage buffer (the box
+  instanced draw, its instances pulled through the push block's pointer (the box
   shader for upright instances, the parallelogram one for the rest); a
   pixel scans its cells and integrates the few pieces crossing it after the
   scan, so pixels running together integrate together. Shapes kept by

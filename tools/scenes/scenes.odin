@@ -198,19 +198,17 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 	r.tile_out, _ = vg.create_image_empty(c, 32, 32, .RGBA8, {.Premultiplied})
 	r.panel, _ = vg.create_image_empty(c, 80, 80, .RGBA8, {.Premultiplied})
 	r.panel_out, _ = vg.create_image_empty(c, 80, 80, .RGBA8, {.Premultiplied})
-	// The software backend's CPU program, and the gpu backend's shader in
-	// oplat's layout, its uniforms behind a pointer.
-	frag, _, frag_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl, no_spirv = true, no_msl = true})
-	gpu_frag, _, gpu_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl, layout = .Oplat, no_cpu = true})
-	assert(frag_ok && gpu_ok && frag.block_size == size_of(Program_Params))
-	defer oksl.destroy(gpu_frag)
+	// One compile in oplat's layout, its uniforms behind a pointer: the gpu
+	// backend's shader and the software backend's CPU program.
+	frag, _, frag_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl, layout = .Oplat})
+	assert(frag_ok && frag.block_size == size_of(Program_Params))
 	r.program_cpu.frag = frag
 	r.program, _ = vg.create_program(
 		c,
 		{
-			spirv = mem.slice_to_bytes(gpu_frag.spirv),
+			spirv = mem.slice_to_bytes(frag.spirv),
 			spirv_entry = oksl.SPIRV_ENTRY,
-			msl = transmute([]u8)gpu_frag.msl,
+			msl = transmute([]u8)frag.msl,
 			msl_entry = oksl.MSL_ENTRY,
 			uniform_size = size_of(Program_Params),
 			num_samplers = frag.num_samplers,
@@ -911,11 +909,15 @@ Program_Cpu :: struct {
 	scratch: oksl.Scratch,
 }
 
-// The program on the CPU: oksl's CPU program into the RGBA8 target.
+// The program on the CPU: oksl's CPU program into the RGBA8 target, its
+// push block (a pointer to the uniforms, then each channel's texture and
+// sampler) packed by oksl.fixed_push.
 program_cpu :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: vg.Pixel_Format, sampler: vg.Program_Sampler) {
 	p := (^Program_Cpu)(user)
 	s := sampler
-	oksl.run(&p.frag.program, uniforms, width, height, out, stride, &p.scratch, {channel_images = s.images[:], channel_sizes = s.sizes[:]})
+	fp: oksl.Fixed_Push
+	push, opts := oksl.fixed_push(&fp, p.frag, uniforms, s.images[:], {channel_sizes = s.sizes[:]})
+	oksl.run(&p.frag.program, push, width, height, out, stride, &p.scratch, opts)
 }
 
 scene_program :: proc(c: ^vg.Canvas, r: ^Resources) {

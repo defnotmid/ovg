@@ -1,55 +1,30 @@
 package ovg
 
-import "core:strings"
+import "base:runtime"
 import "core:testing"
 import "deps:oksl"
 
 // Every fragment unit and its motion variant the software backend shades
-// with compiles for oksl's CPU program as it compiles them: the shape
-// units' uv and data uniforms, the quad units' quad_tc, no stage inputs
-// (their positions from gl_FragCoord), and samplers and storage buffers a
-// prefix of what the software backend binds, in its order (common.glsl).
+// compiles for oksl's CPU program as it compiles them: under oplat's
+// layout, with the CPU's push block (push.glsl), 120 bytes for the shape
+// units and 48 for the quad units, within oksl's PUSH_MAX_BYTES; with no
+// stage inputs (their positions from gl_FragCoord) and no loose uniform,
+// buffer or sampler.
 @(test)
 test_shaders_compile :: proc(t: ^testing.T) {
-	samplers_bound := [2]string{"tex", "glyphtex"}
-	buffers_bound := [5]string{"Paints", "Shapes", "Members", "States", "Motions"}
-	prefix :: proc(have, want: []string) -> bool {
-		if len(have) > len(want) {
-			return false
-		}
-		for h, i in have {
-			if h != want[i] {
-				return false
-			}
-		}
-		return true
-	}
 	for src, u in SHADER_SOURCES {
 		if u == .Main || u == .Resolve_Velocity {
 			// Run by the software backend's own Odin: clears, and a copy.
 			continue
 		}
 		for k in 0 ..< (2 if src.motion else 1) {
-			prelude := strings.concatenate({shader_cpu_defines(u), shader_prelude(u, k == 1, context.temp_allocator)}, context.temp_allocator)
-			cpu, errors, ok := oksl.compile(src.source, {profile = .Glsl, prelude = prelude, no_spirv = true, no_msl = true})
+			cpu, errors, ok := oksl.compile(src.source, {profile = .Glsl, prelude = shader_prelude(u, k == 1, true, context.temp_allocator), layout = .Oplat, no_spirv = true, no_msl = true})
 			if !testing.expectf(t, ok, "%v (motion %v) on the CPU: %s", u, k == 1, oksl.format_errors(errors, context.temp_allocator)) {
 				continue
 			}
-			if src.shapes {
-				_, has_uv := oksl.find_uniform(cpu, "uv")
-				_, has_data := oksl.find_uniform(cpu, "data")
-				testing.expectf(t, has_data && (has_uv || u != .Shape), "%v: uv %v, data %v uniforms", u, has_uv, has_data)
-			} else {
-				_, has_tc := oksl.find_uniform(cpu, "quad_tc")
-				testing.expectf(t, has_tc || u == .Filter, "%v: quad_tc %v", u, has_tc)
-			}
-			testing.expectf(t, len(cpu.stage_inputs) == 0, "%v: stage inputs %v", u, cpu.stage_inputs)
-			buffers := make([]string, len(cpu.storage_buffers), context.temp_allocator)
-			for sb, i in cpu.storage_buffers {
-				buffers[i] = sb.name
-			}
-			samplers := cpu.channel_names[:cpu.num_samplers]
-			testing.expectf(t, prefix(samplers, samplers_bound[:]) && prefix(buffers, buffers_bound[:]), "%v: binds %v and %v", u, samplers, buffers)
+			want := 120 if src.shapes else 48
+			testing.expectf(t, cpu.push.size == want, "%v: a push block of %v bytes", u, cpu.push.size)
+			testing.expectf(t, len(cpu.stage_inputs) == 0 && len(cpu.storage_buffers) == 0 && len(cpu.uniforms) == 0 && cpu.num_samplers == 0, "%v: loose bindings", u)
 			oksl.destroy(cpu)
 		}
 	}
@@ -66,7 +41,7 @@ test_shaders_compile :: proc(t: ^testing.T) {
 test_shaders_compile_gpu :: proc(t: ^testing.T) {
 	for src, u in SHADER_SOURCES {
 		for k in 0 ..< (2 if src.motion else 1) {
-			vp, fp := shader_gpu_preludes(u, k == 1, context.temp_allocator)
+			vp, fp := shader_vertex_prelude(u, context.temp_allocator), shader_prelude(u, k == 1, false, context.temp_allocator)
 			p, errors, ok := oksl.compile_pipeline({vertex = shader_vertex(u), fragment = src.source, vertex_prelude = vp, fragment_prelude = fp}, {layout = .Oplat})
 			if !testing.expectf(t, ok, "%v (motion %v): %s", u, k == 1, oksl.format_errors(errors, context.temp_allocator)) {
 				continue
@@ -80,4 +55,32 @@ test_shaders_compile_gpu :: proc(t: ^testing.T) {
 			oksl.destroy_pipeline(p)
 		}
 	}
+}
+
+// The software backend's push blocks (Sw_Shape_Push, Sw_Quad_Push) are,
+// field for field, the CPU's that push.glsl declares, as oksl lays them
+// out: the same names, offsets and sizes.
+@(test)
+test_sw_push_blocks :: proc(t: ^testing.T) {
+	check :: proc(t: ^testing.T, u: Shader_Unit, $T: typeid) {
+		m, _, ok := oksl.compile(SHADER_SOURCES[u].source, {profile = .Glsl, prelude = shader_prelude(u, false, true, context.temp_allocator), layout = .Oplat, no_spirv = true, no_msl = true})
+		if !testing.expectf(t, ok, "%v compiles", u) {
+			return
+		}
+		defer oksl.destroy(m)
+		info := runtime.type_info_base(type_info_of(T)).variant.(runtime.Type_Info_Struct)
+		testing.expectf(t, m.push.size == size_of(T) && len(m.push.fields) == int(info.field_count), "%v: %v bytes in %v fields, push block %v in %v", typeid_of(T), size_of(T), info.field_count, m.push.size, len(m.push.fields))
+		for f in m.push.fields {
+			k := 0
+			for k < int(info.field_count) && info.names[k] != f.name {
+				k += 1
+			}
+			if !testing.expectf(t, k < int(info.field_count), "%v has no field %s", typeid_of(T), f.name) {
+				continue
+			}
+			testing.expectf(t, int(info.offsets[k]) == f.offset && info.types[k].size == f.size, "%v.%s at %v (%v bytes), push block's at %v (%v)", typeid_of(T), f.name, info.offsets[k], info.types[k].size, f.offset, f.size)
+		}
+	}
+	check(t, .Shape, Sw_Shape_Push)
+	check(t, .Filter, Sw_Quad_Push)
 }

@@ -4,7 +4,7 @@
 //
 // oplat's clip space is +Y up with the framebuffer's first row at the top
 // (GPU_LAYOUT.md), so y = 0 is the top in every target and images stay
-// top-down. Quads are rows of `ovg_push.quads` (gpu.glsl), six vertices
+// top-down. Quads are rows of `ovg_push.quads` (push.glsl), six vertices
 // each.
 
 layout(location = 0) out vec2 ftcoord;

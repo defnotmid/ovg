@@ -10,18 +10,16 @@ const int MORPHOLOGY_MAX_RADIUS = 256;
 const int CONVOLVE_MAX_KERNEL = 36;
 const int BLUR_MAX_TAPS = 24;
 
-#ifdef QUAD_FLAT_UNIFORMS
+#ifdef CPU
 // The software backend's quads: the target's pixels are drawing
-// coordinates, ftcoord is gl_FragCoord.xy * quad_tc.xy + quad_tc.zw, and
-// the paint is the uniform quad_paint (quad_inputs sets them).
-uniform vec4 quad_tc;
+// coordinates, and ftcoord and the block come from the push block
+// (quad_inputs sets them).
 vec2 ftcoord;
 vec2 fpos;
-uint fpaint;
+#define fpaint ovg_push.block
 void quad_inputs() {
     fpos = gl_FragCoord.xy;
-    ftcoord = fpos * quad_tc.xy + quad_tc.zw;
-    fpaint = 0u;
+    ftcoord = fpos * ovg_push.quad_tc.xy + ovg_push.quad_tc.zw;
 }
 #else
 layout(location = 0) in vec2 ftcoord;

@@ -1,6 +1,6 @@
 // A group (ovg Cmd_Draw_Shapes.group), after common.glsl, curves.glsl and
 // shapes.glsl: a record over its instances' bounds, in cells (rc: cell
-// units; data: its grid's word offset in `shapes`, the tint's paint row and
+// units; fdata: its grid's word offset in `shapes`, the tint's paint row and
 // the first instance). Each pixel composites the instances its cell lists,
 // in order, each shaded as shape.frag would (its paint under its state),
 // source-over, then takes the tint. MOTION: the members' motion accumulates beside their colour and
@@ -11,12 +11,12 @@ void main() {
     vec4 mo = vec4(0.0);
 #endif
     shape_clip();
-    uvec2 cl = group_cell(data.x);
+    uvec2 cl = group_cell(fdata.x);
     uint at = cl.x;
     uint lists = cl.y;
     vec4 acc = vec4(0.0);
     for (uint k = WORD(at); k < WORD(at + 1u); k++) {
-        uint index = data.z + WORD(lists + k);
+        uint index = fdata.z + WORD(lists + k);
         Shape_Instance s = MEMBER(index);
         vec2 r;
         if (!member_point(s, r)) {
@@ -49,7 +49,7 @@ void main() {
     }
     // The tint: a paint of the group's own, under no state (its members
     // carry theirs).
-    paint_index = data.y;
+    paint_index = fdata.y;
     vec4 tint = fill_color(shader_type(), fpos);
     color = acc * tint;
 #ifdef MOTION

@@ -1,19 +1,16 @@
 // What every fragment shader of ovg's backends shares, in GLSL ES 3.0 as
-// oksl compiles it: the paints and the paint's colour. Each backend
-// compiles each unit with this ahead of it (oksl's Options.prelude): the
-// gpu backend under oplat's layout (OPLAT), the software backend for oksl's
-// CPU program in oksl's default layout.
+// oksl compiles it: the paints and the paint's colour. Both backends
+// compile each unit under oplat's layout with this ahead of it (oksl's
+// Options.prelude), after push.glsl: the gpu backend for the GPU, the
+// software backend (CPU) for oksl's CPU program.
 //
 // A shape draw's paint is a row of `paints`, five vec4 (ovg.Params packed
 // by ovg.pack_paint_row), so draws with different paints share one draw
 // call. A quad unit (QUAD_UNIT: clears, filters, the motion passes) reads
-// its block instead: on the GPU the vec4s of `paints` from its index on,
-// after the frame's rows; on the CPU a uniform. In the default layout a
-// unit's samplers and storage buffers are loose, and the software backend
-// binds them in declaration order: `tex`, `glyphtex`, then `paints` and the
-// shape units' buffers (shapes.glsl). Under oplat's layout (OPLAT) they are
-// fields of the unit's push block `ovg_push` instead (gpu.glsl): the macros
-// below name either.
+// its block instead: the vec4s of `paints` from its index on (on the GPU
+// after the frame's rows; on the CPU the pass's own block). The textures,
+// samplers and tables are fields of the unit's push block `ovg_push`
+// (push.glsl).
 
 const int FILL_GRADIENT = 0;
 const int FILL_IMAGE = 1;
@@ -40,21 +37,11 @@ const int FILTER_BLOOM_ADD = 22;
 
 const float TAU = 6.28318530717958647692528676655900577;
 
-#ifdef OPLAT
 #define TEX_LOD(p, l) textureLod(ovg_push.tex, ovg_push.tex_smp, p, l)
 #define TEX_FETCH(p) texelFetch(ovg_push.tex, p, 0)
 #define GLYPH_LOD(p, l) textureLod(ovg_push.glyphtex, ovg_push.glyph_smp, p, l)
 #define GLYPH_FETCH(p) texelFetch(ovg_push.glyphtex, p, 0)
 #define PAINT_ROW(i) ovg_push.paints[i]
-#else
-uniform sampler2D tex;
-uniform sampler2D glyphtex;
-#define TEX_LOD(p, l) textureLod(tex, p, l)
-#define TEX_FETCH(p) texelFetch(tex, p, 0)
-#define GLYPH_LOD(p, l) textureLod(glyphtex, p, l)
-#define GLYPH_FETCH(p) texelFetch(glyphtex, p, 0)
-#define PAINT_ROW(i) paints.rows[i]
-#endif
 
 // The fragment's paint row, or its quad block's first vec4 (set by each
 // unit's main).
@@ -66,20 +53,9 @@ vec4 apply_tt(vec4 color, int tt) {
     return color;
 }
 
-#if defined(QUAD_FLAT_UNIFORMS)
-// The software backend's quads (filters, the motion composite): their one
-// block, a uniform.
-uniform vec4 quad_paint[14];
-vec4 Q(int i) { return quad_paint[i]; }
-#elif defined(QUAD_UNIT)
-#ifndef OPLAT
-layout(std430) readonly buffer Paints { vec4 rows[]; } paints;
-#endif
+#ifdef QUAD_UNIT
 vec4 Q(int i) { return PAINT_ROW(paint_index + uint(i)); }
 #else
-#ifndef OPLAT
-layout(std430) readonly buffer Paints { vec4 rows[]; } paints;
-#endif
 vec4 P(int i) { return PAINT_ROW(paint_index * 5u + uint(i)); }
 
 // The paint row (ovg.pack_paint_row): the matrix's linear part (row 0),
