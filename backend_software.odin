@@ -102,9 +102,10 @@ Software_Backend :: struct {
 	// bands (sw_build_pieces) for sw_coverage: per instance (piece_at: its
 	// first row in piece_rows, max(u32) for none), band piece_band0 + j's
 	// are piece_list[piece_rows[at + j]:piece_rows[at + j + 1]], each the
-	// word offset of a piece in the instance's words. A band maps the
-	// pieces it reads to drawing coordinates as it accumulates them, so the
-	// run holds no copy of its shapes' pieces.
+	// word offset of a piece in the instance's words (cv.pieces_next's,
+	// which cv.piece_in reads). A band maps the pieces it reads to drawing
+	// coordinates as it accumulates them, so the run holds no copy of its
+	// shapes' pieces.
 	piece_at:      [dynamic]u32,
 	piece_band0:   [dynamic]i32,
 	// The grids of fills recorded as pieces alone (cv.pieces_append) that the
@@ -1942,8 +1943,6 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 				continue
 			}
 			t := inst.transform
-			first := int(words[6])
-			end := first + 6 * sw_piece_count(words)
 			band0 := int(y0 - run.origin.y) / SW_BAND_ROWS
 			band1 := int(y1 - 1 - run.origin.y) / SW_BAND_ROWS
 			nb := band1 - band0 + 1
@@ -1968,11 +1967,11 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 						rows[j] = rows[j - 1]
 					}
 				}
-				for w := first; w < end; w += 6 {
-					f := slice.reinterpret([]f32, words[w:w + 6])
-					fy0 := t[1] * f[0] + t[3] * f[1] + t[5]
-					fy1 := t[1] * f[2] + t[3] * f[3] + t[5]
-					fy2 := t[1] * f[4] + t[3] * f[5] + t[5]
+				it := cv.pieces_of(words)
+				for c, w in cv.pieces_next(&it) {
+					fy0 := t[1] * c.p1.x + t[3] * c.p1.y + t[5]
+					fy1 := t[1] * c.p2.x + t[3] * c.p2.y + t[5]
+					fy2 := t[1] * c.p3.x + t[3] * c.p3.y + t[5]
 					py0 := sw_floor(min(fy0, fy1, fy2) - SW_EPS)
 					py1 := sw_ceil(max(fy0, fy1, fy2) + SW_EPS)
 					if py1 <= y0 || py0 >= y1 {
@@ -1982,7 +1981,7 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 					j1 := (min(int(py1), int(y1)) - 1 - int(run.origin.y)) / SW_BAND_ROWS - band0
 					for j in max(j0, 0) ..= min(j1, nb - 1) {
 						if fill {
-							b.piece_list[rows[j + 1]] = u32(w)
+							b.piece_list[rows[j + 1]] = w
 							rows[j + 1] += 1
 						} else {
 							rows[j + 1] += 1
@@ -1994,41 +1993,24 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 	}
 }
 
-// The software backend reads a grid's pieces as one array from word 6,
-// which FORMAT 1 has and FORMAT 2 (ocurves v0.1.2) doesn't: built against
-// a later ocurves, ovg fails here rather than drawing kept shapes wrong.
-#assert(cv.FORMAT == 1, "ovg reads ocurves' FORMAT 1 grids; pin ocurves v0.1.1")
-
-// How many pieces a shape's words hold (curves.FORMAT).
-@(private = "file")
-sw_piece_count :: proc "contextless" (words: []u32) -> int {
-	first := int(words[6])
-	end := len(words)
-	if o := int(words[4]); o > first {
-		end = o
-	}
-	return (end - first) / 6
-}
-
-// An instance's pieces (its words' curves.FORMAT pieces) mapped to drawing
-// coordinates, split where y turns into pieces on [0, 1]. Nearly-flat curves
-// collapse to straight segments (a == 0) so accumulation skips solving roots.
+// An instance's pieces (each once, by cv.pieces_next, a record's or a
+// grid's) mapped to drawing coordinates, split where y turns into pieces on
+// [0, 1]. Nearly-flat curves collapse to straight segments (a == 0) so
+// accumulation skips solving roots.
 @(private = "file")
 sw_append_pieces :: proc(pieces: ^Sw_Piece_Grid, inst: Shape_Instance, words: []u32) {
-	first := int(words[6])
-	for at := first; at < first + 6 * sw_piece_count(words); at += 6 {
-		sw_piece_emit(pieces, inst.transform, words, at)
+	it := cv.pieces_of(words)
+	for c in cv.pieces_next(&it) {
+		sw_piece_emit(pieces, inst.transform, c)
 	}
 }
 
-// The piece at word `at` of `words` under `t`, as sw_append_pieces maps
-// each.
+// Piece `c` under `t`, as sw_append_pieces maps each.
 @(private = "file")
-sw_piece_emit :: #force_inline proc(pieces: ^Sw_Piece_Grid, t: Transform2D, words: []u32, at: int) {
-	f := slice.reinterpret([]f32, words[at:at + 6])
-	p1 := transform_point(t, f[0], f[1])
-	p2 := transform_point(t, f[2], f[3])
-	p3 := transform_point(t, f[4], f[5])
+sw_piece_emit :: #force_inline proc(pieces: ^Sw_Piece_Grid, t: Transform2D, c: cv.Curve) {
+	p1 := transform_point(t, c.p1.x, c.p1.y)
+	p2 := transform_point(t, c.p2.x, c.p2.y)
+	p3 := transform_point(t, c.p3.x, c.p3.y)
 	a := p1 - 2 * p2 + p3
 	// Max chord deviation of P(t) = a t^2 + b t + c on [0, 1] is |a|/4.
 	if max(abs(a.x), abs(a.y)) <= 1.0 / 256 {
@@ -2179,7 +2161,7 @@ sw_accumulate_pieces :: proc(L: ^Sw_Lanes, words: []u32, t: Transform2D, list: [
 	slice.zero(L.cov[:])
 	g := Sw_Piece_Grid{L.cov[:], f32(gx), f32(gy), w, h, stride}
 	for at in list {
-		sw_piece_emit(&g, t, words, int(at))
+		sw_piece_emit(&g, t, cv.piece_in(words, at))
 	}
 }
 
@@ -2327,24 +2309,24 @@ sw_match_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Com
 		return
 	}
 	flip, straight = tflip, tstraight
-	if sw_piece_count(words) != 4 {
+	if cv.piece_count(words) != 4 {
 		return
 	}
-	first := int(words[6])
 	t := inst.transform
 	pts: [4][4]f32 // {p1.x, p1.y, p3.x, p3.y}
 	minx, miny := f32(1e30), f32(1e30)
 	maxx, maxy := f32(-1e30), f32(-1e30)
-	for k in 0 ..< 4 {
-		f := slice.reinterpret([]f32, words[first + k * 6:][:6])
-		p1 := transform_point(t, f[0], f[1])
-		p2 := transform_point(t, f[2], f[3])
-		p3 := transform_point(t, f[4], f[5])
+	it := cv.pieces_of(words)
+	for &p in pts {
+		c, _, _ := cv.pieces_next(&it)
+		p1 := transform_point(t, c.p1.x, c.p1.y)
+		p2 := transform_point(t, c.p2.x, c.p2.y)
+		p3 := transform_point(t, c.p3.x, c.p3.y)
 		a := p1 - 2 * p2 + p3
 		if max(abs(a.x), abs(a.y)) > 1e-4 {
 			return
 		}
-		pts[k] = {p1.x, p1.y, p3.x, p3.y}
+		p = {p1.x, p1.y, p3.x, p3.y}
 		minx = min(minx, min(p1.x, p3.x))
 		miny = min(miny, min(p1.y, p3.y))
 		maxx = max(maxx, max(p1.x, p3.x))
