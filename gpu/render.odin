@@ -220,11 +220,18 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 	clear(&b.shapes.pending)
 	record_rows(b, r, images, frame, tables)
 
+	// The ring of frame slots follows `frames_in_flight` up, never down:
+	// more slots join it empty, at its end, so the frames in it are settled
+	// when their slots come round (slot_next), as before, only later. A
+	// smaller count keeps the ring, since dropping a slot would settle a
+	// frame early, one a host may not have submitted yet. Grown before the
+	// wait below, which reads the slot `n` frames back.
+	n := clamp(b.frames_in_flight, 0, MAX_FRAMES_IN_FLIGHT - 1)
+	b.slot_count = max(b.slot_count, n + 2)
 	if owned {
 		s.point = gpu.submit(r)
 		// Leave up to `frames_in_flight` frames running: wait for the one
 		// that many before this (by default this one).
-		n := clamp(b.frames_in_flight, 0, MAX_FRAMES_IN_FLIGHT - 1)
 		older := &b.slots[(b.slot + b.slot_count - n) % b.slot_count]
 		if older.host == nil {
 			_ = gpu.wait(b.device, older.point)

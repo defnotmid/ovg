@@ -60,10 +60,11 @@ Cached_Texture :: struct {
 
 // A caller-owned texture to render the screen into, passed to `vg.flush`
 // with `output`: a surface's image the host acquired, say. With `recorder`
-// set the frame is recorded into it and the host submits it, before the
-// frame after next; otherwise the backend records and submits its own.
-// The backend keeps `recorder`'s address until then, so it is a recorder
-// that stays put (not a local of the flush's caller). The backend never
+// set the frame is recorded into it and the host submits it before ovg's
+// next frame, or up to `frames_in_flight` frames later; otherwise the
+// backend records and submits its own. The backend reads `recorder` until
+// then (that frame's flush), so it is a recorder that stays put (not a
+// local of the flush's caller). The backend never
 // reads it back: `vg.screenshot` after such a frame is
 // Unsupported_Operation, as a window's image is copied from by nothing, and
 // the caller reads its own texture (`read_texture`) when it can.
@@ -499,17 +500,9 @@ slot_current :: proc(b: ^Gpu_Backend) -> ^Frame_Slot {
 
 // After a frame in the current slot: the next slot, once the GPU is done
 // with the frame that last used it, its retired textures and slabs freed.
-// The slot count follows `frames_in_flight`, changed only once every slot
-// is done.
+// The ring's count follows `frames_in_flight` (gpu_render grows it).
 @(private)
 slot_next :: proc(b: ^Gpu_Backend) {
-	want := clamp(b.frames_in_flight, 0, MAX_FRAMES_IN_FLIGHT - 1) + 2
-	if want != b.slot_count {
-		for &s in b.slots[:b.slot_count] {
-			slot_done(b, &s)
-		}
-		b.slot_count = want
-	}
 	b.slot = (b.slot + 1) % b.slot_count
 	slot_done(b, &b.slots[b.slot])
 }
@@ -520,7 +513,7 @@ slot_next :: proc(b: ^Gpu_Backend) {
 slot_done :: proc(b: ^Gpu_Backend, s: ^Frame_Slot) {
 	if s.host != nil {
 		// The host's submit of the frame it was recorded into.
-		assert(s.host.point != s.host_was, "a host submits the recorder an ovg frame went into before the frame after next")
+		assert(s.host.point != s.host_was, "a host submits the recorder an ovg frame went into before ovg's next frame, or up to frames_in_flight frames later")
 		s.point, s.host = s.host.point, nil
 	}
 	_ = gpu.wait(b.device, s.point)

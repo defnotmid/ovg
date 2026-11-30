@@ -120,11 +120,14 @@ main :: proc() {
 		delete(d.image)
 		delete(b)
 	}
+	if !in_flight_check(out_dir, &g, &gpu_canvas, &gpu_res, tex, &host, a.pixels) {
+		failed += 1
+	}
 	if !update_check(&g, &gpu_canvas) {
 		failed += 1
 	}
 
-	total := 2 * len(scenes.ALL) + 3
+	total := 2 * len(scenes.ALL) + 4
 	if device.validation_errors > 0 {
 		fmt.println("validation errors:", device.validation_errors)
 		failed += 1
@@ -133,6 +136,66 @@ main :: proc() {
 	if failed > 0 {
 		os.exit(1)
 	}
+}
+
+// frames_in_flight changed between frames, both up and down, with frames
+// recorded into the caller's recorder (which the caller submits after the
+// flush) and into the backend's own: a change never settles the frame
+// just recorded, which onimite's encoder and preview hit when they set it
+// before their first frame, and the last frame still draws the scene.
+in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, c: ^vg.Canvas, res: ^scenes.Resources, tex: gpu.Texture, host: ^gpu.Recorder, want: []u8) -> bool {
+	for n in ([?]int{2, 1, 3, 0, 2, 0}) {
+		g.frames_in_flight = n
+		for caller_submits in ([2]bool{true, false}) {
+			out := vgg.Output {
+				texture = tex,
+				format  = .RGBA8_Unorm,
+				width   = scenes.W,
+				height  = scenes.H,
+			}
+			if caller_submits {
+				_ = gpu.wait(g.device, host.point)
+				gpu.begin(host)
+				out.recorder = host
+			}
+			scenes.draw_frame(c, scenes.ALL[0], res)
+			vg.flush(c, vgg.output(&out))
+			if caller_submits {
+				_ = gpu.submit(host)
+			}
+		}
+	}
+	b, _ := vgg.read_texture(g, {texture = tex, format = .RGBA8_Unorm, width = scenes.W, height = scenes.H})
+	defer delete(b)
+	d := scenes.compare(want, b)
+	defer delete(d.image)
+	ok := scenes.report(out_dir, "in_flight", "sw", "gpu", want, b, d)
+
+	// A fresh backend asked for 3 frames in flight before its first frame,
+	// its ring at 2 slots: the ring grows before the wait reads the slot 3
+	// frames back.
+	fresh: vgg.Gpu_Backend
+	if err := vgg.init(&fresh, g.device); err != nil {
+		fmt.println("fresh backend:", err)
+		return false
+	}
+	defer vgg.destroy(&fresh)
+	fc: vg.Canvas
+	vg.canvas_init(&fc, vgg.backend(&fresh))
+	defer vg.canvas_destroy(&fc)
+	fres: scenes.Resources
+	scenes.setup(&fc, &fres)
+	defer scenes.resources_destroy(&fc, &fres)
+	fresh.frames_in_flight = 3
+	for _ in 0 ..< 2 {
+		scenes.draw_frame(&fc, scenes.ALL[0], &fres)
+		vg.flush(&fc)
+	}
+	shot, _ := vg.screenshot(&fc)
+	defer delete(shot.pixels)
+	fd := scenes.compare(want, shot.pixels)
+	defer delete(fd.image)
+	return scenes.report(out_dir, "in_flight_fresh", "sw", "gpu", want, shot.pixels, fd) && ok
 }
 
 // An update waits for the next frame's head, so an image read back right
