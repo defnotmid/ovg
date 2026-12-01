@@ -110,6 +110,7 @@ ALL := [?]Scene {
 	{"curves", scene_curves},
 	{"curves_alpha", scene_curves_alpha},
 	{"hairlines", scene_hairlines},
+	{"hairlines_centred", scene_hairlines_centred},
 	{"markers", scene_markers},
 	{"motion", scene_motion},
 	{"image_updates", scene_image_updates},
@@ -866,10 +867,13 @@ compare :: proc(a, b: []u8, allocator := context.allocator) -> (d: Diff) {
 	return
 }
 
-// A few edge pixels may differ (rounding at exact edge hits), but the
-// images must agree almost everywhere.
+// No pixel more than 16 levels apart, and a mean under half a level. The
+// backends agree within 14 levels in every scene on RADV and the Apple M4
+// (blend's edge pixels the farthest), so anything past 16 is a bug: a
+// hairline through pixel centres was 22 apart on 87 pixels, within the
+// 98 the old rule let through.
 diff_ok :: proc(d: Diff) -> bool {
-	return d.over16 <= (W * H) / 500 && d.mean < 0.5
+	return d.over16 == 0 && d.mean < 0.5
 }
 
 // Prints one result line and writes `<name>_<a>.png`, `<name>_<b>.png` and

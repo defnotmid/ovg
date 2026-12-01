@@ -75,7 +75,7 @@ dev-2026-11a, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.3), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.22) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.4), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.22) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.10); Vulkan 1.3 or Metal 3 at runtime |
 
@@ -84,7 +84,7 @@ dev-2026-11a, as CI does, and needs nothing else:
 ```sh
 git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.5 https://github.com/defnotmid/oglyph
-git clone -b v0.1.3 https://github.com/defnotmid/ocurves
+git clone -b v0.1.4 https://github.com/defnotmid/ocurves
 git clone -b v0.1.10 https://github.com/defnotmid/oicut
 git clone -b v0.1.22 https://github.com/defnotmid/oksl
 git clone -b v0.1.10 https://github.com/defnotmid/oplat   # for ovg/gpu
@@ -964,10 +964,11 @@ every part follows:
   `tools/gpu_parity` renders the scenes in `tools/scenes` on both backends
   and diffs them, again with motion blur, and the truth scenes
   (`tools/scene_truth`) against their exact answers; on an RX 9070 XT
-  (Vulkan, RADV) and an Apple M4 (Metal) all 88 checks pass, with a mean
+  (Vulkan, RADV) and an Apple M4 (Metal) all 90 checks pass, with a mean
   difference under 0.1 / 255 in each scene: most pixels within one or two
   8-bit steps, a few edge pixels of blends, filters and text effects
-  further apart.
+  further apart, none more than 14. A scene fails with any pixel more than
+  16 apart.
 - **The software backend draws a frame in row bands** of 16 rows: the
   clears and shape draws between target switches, filters, programs and
   externals are a run, each instance is binned once into the bands it

@@ -150,6 +150,40 @@ scene_hairlines :: proc(c: ^vg.Canvas, r: ^Resources) {
 	}
 }
 
+// Hairlines through pixel centres, where the nearest point on the curve is
+// the pixel's centre itself and only rounding says which way the curve
+// lies: a unit square's outline magnified 140 times with its top and
+// bottom edges on centre rows (a selection outline at y + 0.5), a
+// rectangle's whose edges and corners all sit on centres, and an open
+// path's horizontal and vertical lines magnified 40 times, 2 px wide.
+scene_hairlines_centred :: proc(c: ^vg.Canvas, r: ^Resources) {
+	vg.clear_rect(c, 0, 0, W, H, vg.rgb(0, 0, 0))
+	kept :: proc(r: ^Resources, built: vg.Shape) -> ^vg.Shape {
+		shape := new_clone(built)
+		append(&r.frame_shapes, shape)
+		return shape
+	}
+	p := &r.path
+	vg.path_reset(p)
+	vg.path_rect(p, 0, 0, 1, 1)
+	if unit_shape, ok := vg.shape_from_path(p, outline = true); ok {
+		unit := kept(r, unit_shape)
+		vg.hairline_shape(c, unit, vg.paint_color({0.2, 0.55, 0.95, 1}), 1, {140, 0, 0, 140, 10.125, 9.5})
+	}
+	vg.path_reset(p)
+	vg.path_rect(p, 160.5, 12.5, 80, 60)
+	if rect_shape, ok := vg.shape_from_path(p, outline = true); ok {
+		vg.hairline_shape(c, kept(r, rect_shape), vg.paint_color(vg.rgb(250, 210, 120)), 1)
+	}
+	vg.path_reset(p)
+	vg.path_move_to(p, 0, 0)
+	vg.path_line_to(p, 2, 0)
+	vg.path_line_to(p, 2, 1)
+	if open_shape, ok := vg.shape_from_path(p, outline = true); ok {
+		vg.hairline_shape(c, kept(r, open_shape), vg.paint_color(vg.rgb(120, 230, 140)), 2, {40, 0, 0, 40, 160.25, 100.5})
+	}
+}
+
 // Markers (vg.fill_markers, vg.draw_markers): circles piled thick enough
 // that most pixels see dozens, a gradient paint shading a batch once,
 // translucent outlines only, and squares filled and outlined in one call,
