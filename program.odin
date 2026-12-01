@@ -188,7 +188,7 @@ program_log :: proc(c: ^Canvas, desc: Program_Desc, shared_key: u64, shared: boo
 	}
 	slot := slot_map_insert(&c.programs, Program_Record{num_samplers = desc.num_samplers})
 	key := Key{c.target.owner << 16 | slot.idx, slot.gen}
-	assert(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS programs alive")
+	ensure(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS programs alive")
 	op := Program_Op{key = key, desc = desc, shared = shared, shared_key = shared_key}
 	op.desc.spirv, op.desc.msl, op.desc.spirv_entry, op.desc.msl_entry = nil, nil, nil, nil
 	op.spirv, op.msl = keep(c, desc.spirv), keep(c, desc.msl)

@@ -87,9 +87,12 @@ renderer_destroy :: proc(r: ^Renderer) {
 // A canvas's target on this renderer: a new owner index each call. Call on
 // the renderer's thread; the target goes to canvas_init on any thread. A
 // renderer hands out at most 65,535 owners in its life (they aren't
-// reused, so a dead canvas's ids never name a later canvas's images).
+// reused, so a dead canvas's ids never name a later canvas's images), and
+// the next call fails even with assertions off, where an owner would wrap
+// into another's ids: a host that makes canvases for days scopes its
+// renderer to what they draw (a document, a script's load).
 renderer_target :: proc(r: ^Renderer) -> Target {
-	assert(r.owners < 1 << 16, "a renderer hands out at most 65,535 canvas owners")
+	ensure(r.owners < 1 << 16, "a renderer hands out at most 65,535 canvas owners")
 	owner := r.owners
 	r.owners += 1
 	return {owner = owner, transient_by_lifetime = r.backend.transient_by_lifetime, programs = r.backend.create_program != nil}

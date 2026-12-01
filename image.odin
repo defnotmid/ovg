@@ -613,7 +613,7 @@ image_id_slot :: #force_inline proc "contextless" (id: Image_Id) -> Key {
 
 @(private)
 image_id_make :: #force_inline proc "contextless" (owner: u32, slot: Key) -> Image_Id {
-	assert_contextless(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS images alive")
+	ensure_contextless(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS images alive")
 	return {{owner << 16 | slot.idx, slot.gen}}
 }
 
