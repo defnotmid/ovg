@@ -771,6 +771,14 @@ order :: proc(rec: ^Recording, reads, writes: []gpu.Texture) {
 	if hazard {
 		barrier(rec)
 	}
+	if len(b.fresh) > 0 {
+		for t in reads {
+			init_fresh(b, rec.r, t)
+		}
+		for t in writes {
+			init_fresh(b, rec.r, t)
+		}
+	}
 	for t in reads {
 		if t != 0 && !slice.contains(b.read[:], t) {
 			append(&b.read, t)

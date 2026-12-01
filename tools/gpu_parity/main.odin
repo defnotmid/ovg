@@ -101,6 +101,12 @@ main :: proc() {
 		os.exit(2)
 	}
 	defer gpu.recorder_destroy(&host)
+	// The texture is the host's, so the host initialises it, as oplat wants
+	// every texture before its first use: in a submit before ovg's first
+	// frame into it.
+	gpu.begin(&host)
+	gpu.texture_init(&host, tex)
+	_ = gpu.wait(g.device, gpu.submit(&host))
 	scenes.draw_frame(&sw_side.c, scenes.ALL[0], &sw_res)
 	vg.renderer_flush(&sw_side.r, &sw_side.c)
 	a, _ := vg.renderer_screenshot(&sw_side.r)

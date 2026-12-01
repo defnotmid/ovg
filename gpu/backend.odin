@@ -174,6 +174,11 @@ Gpu_Backend :: struct {
 	quad_rows:        [dynamic]Quad_Row,
 	quads:            [dynamic][4]f32,
 	rows:             [dynamic]Row,
+	// Textures made (create_texture) and not yet used: each gets
+	// texture_init right before its first use (record_staged for an image's
+	// first clear or upload, order for the rest, read_texture), as every
+	// oplat texture does before its first.
+	fresh:            [dynamic]gpu.Texture,
 	// Recording's hazards (render.odin): the textures written and read
 	// since the last barrier, and a pass's reads.
 	written:          [dynamic]gpu.Texture,
@@ -247,6 +252,7 @@ init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.al
 		twins         = make([dynamic]Cached_Texture, allocator),
 		twin_of       = make([dynamic]Twin_Of, allocator),
 		written       = make([dynamic]gpu.Texture, allocator),
+		fresh         = make([dynamic]gpu.Texture, allocator),
 		read          = make([dynamic]gpu.Texture, allocator),
 		pass_reads    = make([dynamic]gpu.Texture, allocator),
 	}
@@ -325,6 +331,7 @@ destroy :: proc(b: ^Gpu_Backend) {
 	delete(b.quads)
 	delete(b.rows)
 	delete(b.written)
+	delete(b.fresh)
 	delete(b.read)
 	delete(b.pass_reads)
 	delete(b.shape_offsets)
@@ -575,6 +582,13 @@ retire :: proc(b: ^Gpu_Backend, r: Retired) {
 	if r.texture == 0 && r.slab == 0 {
 		return
 	}
+	// One never used needs no initialising.
+	for f, i in b.fresh {
+		if f == r.texture {
+			unordered_remove(&b.fresh, i)
+			break
+		}
+	}
 	r := r
 	r.after = gpu.submitted(b.device)
 	append(&slot_settle(b).retired, r)
@@ -627,6 +641,7 @@ record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
 	gpu.barrier(r, ALL, ALL)
 	b.stats.barriers += 1
 	for c in s.clears {
+		init_fresh(b, r, c.texture)
 		for l in 0 ..< c.levels {
 			gpu.pass_begin(r, {colors = {0 = {texture = c.texture, level = l, load = .Clear, store = .Store}}})
 			gpu.pass_end(r)
@@ -652,6 +667,7 @@ record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
 				break
 			}
 		}
+		init_fresh(b, r, u.texture)
 		gpu.copy_buffer_to_texture(r, base + gpu.Gpu_Ptr(u.from), u.texture, u.region)
 	}
 }
@@ -670,7 +686,21 @@ create_texture :: proc(b: ^Gpu_Backend, w, h: u32, format: gpu.Format, levels: u
 	}
 	img := new(Image, b.allocator)
 	img^ = {texture = tex, format = format, width = w, height = h, levels = levels}
+	append(&b.fresh, tex)
 	return img, nil
+}
+
+// Initialises `t` (gpu.texture_init) if it is fresh (made and not yet
+// used), right before its first use, which follows at once.
+@(private)
+init_fresh :: proc(b: ^Gpu_Backend, r: ^gpu.Recorder, t: gpu.Texture) {
+	for f, i in b.fresh {
+		if f == t {
+			gpu.texture_init(r, t)
+			unordered_remove(&b.fresh, i)
+			return
+		}
+	}
 }
 
 // Frees the image's struct, its texture retired (a borrowed one is the
@@ -843,6 +873,7 @@ read_texture :: proc(b: ^Gpu_Backend, img: Image, allocator := context.allocator
 	gpu.begin(r)
 	record_staged(b, s, r)
 	gpu.barrier(r, {.Color_Output, .Copy}, {.Copy})
+	init_fresh(b, r, img.texture)
 	gpu.copy_texture_to_buffer(r, img.texture, gpu.slab_gpu(b.device, b.readback))
 	gpu.barrier(r, {.Copy}, {.Host})
 	s.point = gpu.submit(r)

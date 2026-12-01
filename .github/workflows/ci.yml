@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oplat
-          ref: v0.1.10
+          ref: v0.1.12
           path: oplat
 
       - name: Cache Odin

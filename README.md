@@ -77,7 +77,7 @@ dev-2026-11a, as CI does, and needs nothing else:
 | --- | --- |
 | `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.4), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.22) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
-| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.10); Vulkan 1.3 or Metal 3 at runtime |
+| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.12); Vulkan 1.3 or Metal 3 at runtime |
 
 ## Use
 
@@ -87,7 +87,7 @@ git clone -b v0.1.5 https://github.com/defnotmid/oglyph
 git clone -b v0.1.4 https://github.com/defnotmid/ocurves
 git clone -b v0.1.10 https://github.com/defnotmid/oicut
 git clone -b v0.1.22 https://github.com/defnotmid/oksl
-git clone -b v0.1.10 https://github.com/defnotmid/oplat   # for ovg/gpu
+git clone -b v0.1.12 https://github.com/defnotmid/oplat   # for ovg/gpu
 ```
 
 ```odin
@@ -145,7 +145,9 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
   tiles) run without one between them.
 - `vg.renderer_flush(&r, &c, vgg.output(&o))` renders the screen into a texture of the
   caller's (`vgg.Output`: texture, format, size), a surface image the host
-  acquired, say. With `o.recorder` set, the frame is recorded into that
+  acquired, say; a texture the caller made is the caller's to initialise
+  (`gpu.texture_init`) before ovg's first frame into it, as oplat wants of
+  every texture. With `o.recorder` set, the frame is recorded into that
   `^gpu.Recorder` and the host submits it before ovg's next frame, or up
   to `g.frames_in_flight` frames later. Such a flush doesn't wait on the
   GPU: the frame slot the next frame reuses is waited for when it is first
@@ -187,8 +189,12 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
   Filter intermediates and velocity twins are kept per image shape and
   released after 2 frames unused.
 - `vgg.image_texture(&r, id)` is the `gpu.Texture` behind an image of
-  renderer `r`; `vgg.borrow_texture(&r, key, texture, info)` binds a
-  texture the caller keeps under a key, which a canvas draws through an
+  renderer `r`, ready for the host's own work once ovg has recorded a
+  frame or a read since the image was made (gpu/ initialises each texture
+  it makes, `gpu.texture_init`, right before its first use: an image's
+  first clear or upload at the next frame's head);
+  `vgg.borrow_texture(&r, key, texture, info)` binds a
+  texture the caller keeps (and initialises) under a key, which a canvas draws through an
   empty keyed image of that key and info (`vg.create_image_shared_empty`)
   and the renderer follows when bound again; `vgg.velocity_textures` is
   motion blur's velocity and nearness, written
