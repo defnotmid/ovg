@@ -62,7 +62,9 @@ renderer_init :: proc(r: ^Renderer, backend: Backend, allocator := context.alloc
 }
 
 renderer_destroy :: proc(r: ^Renderer) {
-	for o in 0 ..< len(r.images.owners) {
+	// Every owner that made an image or a program: a canvas may make
+	// programs and no image.
+	for o in 0 ..< max(len(r.images.owners), len(r.programs)) {
 		renderer_free_owner(r, u32(o))
 	}
 	delete(r.images.owners)
