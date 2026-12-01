@@ -77,7 +77,7 @@ dev-2026-11a, as CI does, and needs nothing else:
 | --- | --- |
 | `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.3), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.22) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
-| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.9); Vulkan 1.3 or Metal 3 at runtime |
+| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.10); Vulkan 1.3 or Metal 3 at runtime |
 
 ## Use
 
@@ -87,7 +87,7 @@ git clone -b v0.1.5 https://github.com/defnotmid/oglyph
 git clone -b v0.1.3 https://github.com/defnotmid/ocurves
 git clone -b v0.1.10 https://github.com/defnotmid/oicut
 git clone -b v0.1.22 https://github.com/defnotmid/oksl
-git clone -b v0.1.9 https://github.com/defnotmid/oplat   # for ovg/gpu
+git clone -b v0.1.10 https://github.com/defnotmid/oplat   # for ovg/gpu
 ```
 
 ```odin
