@@ -181,19 +181,22 @@ test_scene_clear_keeps_room :: proc(t: ^testing.T) {
 @(private = "file")
 Scene_Target :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 }
 
 @(private = "file")
 target_open :: proc(t: ^Scene_Target, w, h: u32) {
 	software_backend_init(&t.backend)
-	canvas_init(&t.canvas, software_backend(&t.backend))
+	renderer_init(&t.renderer, software_backend(&t.backend))
+	canvas_init(&t.canvas, renderer_target(&t.renderer))
 	set_size(&t.canvas, w, h)
 }
 
 @(private = "file")
 target_close :: proc(t: ^Scene_Target) {
 	canvas_destroy(&t.canvas)
+	renderer_destroy(&t.renderer)
 	software_backend_destroy(&t.backend)
 }
 
@@ -201,7 +204,7 @@ target_close :: proc(t: ^Scene_Target) {
 @(private = "file")
 target_draw :: proc(t: ^Scene_Target, s: ^Scene) -> Scene_Problem {
 	p := draw_scene(&t.canvas, s)
-	flush(&t.canvas)
+	renderer_flush(&t.renderer, &t.canvas)
 	return p
 }
 
@@ -385,7 +388,7 @@ test_scene_truth_mask_backdrop :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 4}, {W, 4}, {W, H}, {0, H}}), transform = id, look = look})
 	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
 	testing.expect(t, image_id_valid(tg.canvas.build.render.mask_images[0]), "the mask was rendered")
-	flush(&tg.canvas)
+	renderer_flush(&tg.renderer, &tg.canvas)
 	for y in ([2]int{1, 6}) {
 		red, back := target_px(&tg, 1, y)[0], target_px(&tg, 6, y)[0]
 		testing.expectf(t, abs(red - 0.2125) * 255 <= 1 && abs(back - 0.5) * 255 <= 1, "row %d: %v under the group, %v under the backdrop", y, red, back)
@@ -768,7 +771,7 @@ test_scene_truth_pattern_dense_steps :: proc(t: ^testing.T) {
 		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
 		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
 		testing.expect_value(t, tg.canvas.build.render.tiles[0].size, [2]u32{1, 1})
-		flush(&tg.canvas)
+		renderer_flush(&tg.renderer, &tg.canvas)
 		worst: f32
 		for y in 0 ..< H {
 			for x in 0 ..< W {
@@ -835,7 +838,7 @@ test_scene_truth_pattern_long_step :: proc(t: ^testing.T) {
 	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
 	tile := tg.canvas.build.render.tiles[0].size
 	testing.expectf(t, tile.x <= W && tile.y <= H, "a long step's tile is %v pixels", tile)
-	flush(&tg.canvas)
+	renderer_flush(&tg.renderer, &tg.canvas)
 	worst: f32
 	for y in 0 ..< H {
 		for x in 0 ..< W {

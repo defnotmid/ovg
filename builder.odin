@@ -4,19 +4,21 @@ import "base:runtime"
 import "core:sync"
 
 // The canvas builds a Scene (docs/scene.md, "Canvas as a builder"): its
-// drawing, layer and frame calls append to the frame's Scene, which `flush`
-// checks, records onto the canvas's Recorder (scene_record) and renders.
-// The state calls (save, restore, transforms, scissor, alpha, operation)
-// are the Recorder's, on its state stack, which the builder reads at each
-// draw and `flush` sets aside while it records.
+// drawing, layer and frame calls append to the frame's Scene, which the
+// frame's end (renderer_flush, canvas_take) checks and records onto the
+// canvas's Recorder (scene_record). The state calls (save, restore,
+// transforms, scissor, alpha, operation) are the Recorder's, on its state
+// stack, which the builder reads at each draw and the frame's end sets
+// aside while it records.
 //
-// Masks' draws go to ranges of their own, put before `main` at `flush`.
+// Masks' draws go to ranges of their own, put before `main` at the frame's
+// end.
 // Image work (a bracket into an image, a program, an image filter, an
 // external call) begun while a layer or clip is open moves to just before
 // the outermost one open in its bracket, in the order it began. Clips are
 // synced at each draw: the scissor and the clips by path of the draw's
 // layer (or mask, or bracket) are pushed, and those no longer wanted
-// popped, so clips held across a flush hold in the next Scene.
+// popped, so clips held across a frame's end hold in the next Scene.
 
 @(private)
 Builder :: struct {
@@ -187,7 +189,7 @@ builder_destroy :: proc(b: ^Builder, c: ^Canvas) {
 	delete(b.clip_paths)
 	delete(b.image_rows)
 	for id in b.virtuals {
-		image_store_remove(&c.images, id)
+		image_table_remove(&c.images, id)
 	}
 	delete(b.virtuals)
 	for &f in b.fonts {
@@ -200,7 +202,7 @@ builder_destroy :: proc(b: ^Builder, c: ^Canvas) {
 	delete(b.saved)
 }
 
-// The problem the last flush's Scene had (nothing was drawn then), or
+// The problem the last frame's Scene had (nothing was drawn then), or
 // none.
 canvas_scene_problem :: proc(c: ^Canvas) -> Scene_Problem {
 	return c.build.problem
@@ -769,10 +771,10 @@ filter_image :: proc(c: ^Canvas, target: Image_Id, filter: Image_Filter, source:
 }
 
 run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
-	if slot_map_get(&c.programs, id.key) == nil {
+	if program_record(c, id) == nil {
 		return .General
 	}
-	info, ok := image_store_info(&c.images, target)
+	info, ok := image_table_info(&c.images, target)
 	if !ok {
 		return .Image_Id_Not_Found
 	}
@@ -1033,7 +1035,7 @@ layer_pop :: proc(c: ^Canvas) {
 @(private = "file")
 b_frame_image :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> (Image_Id, Scene_Image_Id) {
 	b := &c.build
-	id := image_store_alloc_virtual(&c.images, {flags, w, h, format})
+	id := image_table_alloc_virtual(&c.images, {flags, w, h, format})
 	append(&b.virtuals, id)
 	row := scene_add_image(&b.scene, Frame_Image{w, h, .RGBA16F if format == .RGBA16F else .RGBA8_Premul})
 	b.image_rows[transmute(u64)id] = row
@@ -1198,7 +1200,7 @@ b_resolve_virtuals :: proc(c: ^Canvas) {
 			continue
 		}
 		if made := b.render.images[row - 1]; image_id_valid(made) {
-			image_store_stand_in(&c.images, transmute(Image_Id)key, made)
+			image_table_stand_in(&c.images, transmute(Image_Id)key, made)
 		}
 	}
 }
@@ -1208,7 +1210,7 @@ b_resolve_virtuals :: proc(c: ^Canvas) {
 b_release_virtuals :: proc(c: ^Canvas) {
 	b := &c.build
 	for id in b.virtuals {
-		image_store_remove(&c.images, id)
+		image_table_remove(&c.images, id)
 	}
 	clear(&b.virtuals)
 }
@@ -1248,17 +1250,10 @@ draw_scene :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
 	return canvas_record(c, s)
 }
 
-flush :: proc(c: ^Canvas, output: Render_Output = 0) {
-	canvas_prepare(c)
-	rec_flush(c, output)
-	scene_renderer_release(&c.build.render, c)
-	b_release_virtuals(c)
-	c.build.recorded_nearness = 1
-}
-
-canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
-	canvas_prepare(c)
-	rec_canvas_take(c, out)
+// After a frame is handed over (canvas_take, renderer_flush): what
+// recording made for that render goes, and the builder starts the next.
+@(private)
+canvas_frame_done :: proc(c: ^Canvas) {
 	scene_renderer_release(&c.build.render, c)
 	b_release_virtuals(c)
 	c.build.recorded_nearness = 1

@@ -31,11 +31,12 @@ import "core:slice"
 //
 // The stack keeps a pool of layer images, sized in steps (see
 // `layer_bucket`) and reused across frames; images unused for a while are
-// freed. Commands run in order at flush, so a layer released mid-frame can
-// be reused by later commands of the same frame. Layers, tiles and offscreen
-// images are cleared as they become targets and hold nothing from one frame
-// to the next, so they are `.Transient`; uploads (filled before the frame's
-// commands run) and turbulence lattices (kept across frames) are not.
+// freed. Commands run in order when the frame renders, so a layer released
+// mid-frame can be reused by later commands of the same frame. Layers, tiles
+// and offscreen images are cleared as they become targets and hold nothing
+// from one frame to the next, so they are `.Transient`; uploads (filled
+// before the frame's commands run) and turbulence lattices (kept across
+// frames) are not.
 //
 // With motion blur (canvas_motion_blur) a layer's content keeps a velocity
 // twin as the target it composites onto does, and the pop composites the
@@ -104,7 +105,7 @@ Layer_Target :: struct {
 	clip:     u32,
 }
 
-// Stand-in render targets of one depth (`image_store_alloc_virtual`).
+// Stand-in render targets of one depth (`image_table_alloc_virtual`).
 @(private)
 Layer_Stand_In :: struct {
 	content: Image_Id,
@@ -403,7 +404,7 @@ layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pool
 	id := Image_Id{}
 	// Reused within the frame only once released, and then only where that
 	// is how images share memory (Backend.transient_by_lifetime).
-	again := !c.backend.transient_by_lifetime
+	again := !c.target.transient_by_lifetime
 	for &t in pool {
 		if !t.in_use && t.w == w && t.h == h && t.format == format && (again || t.last_used != ls.frame) {
 			if info, _ := image_info(c, t.id); info.flags != flags {
@@ -480,11 +481,11 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params) {
 	}
 	for len(ls.stand_ins) <= depth {
 		info := Image_Info{{.Premultiplied}, ls.width, ls.height, .RGBA8}
-		append(&ls.stand_ins, Layer_Stand_In{image_store_alloc_virtual(&c.images, info), image_store_alloc_virtual(&c.images, info)})
+		append(&ls.stand_ins, Layer_Stand_In{image_table_alloc_virtual(&c.images, info), image_table_alloc_virtual(&c.images, info)})
 	}
 	// Sized to what the layer works in: the canvas or an offscreen image.
 	for id in ([2]Image_Id{ls.stand_ins[depth].content, ls.stand_ins[depth].mask}) {
-		if e := image_store_get(&c.images, id); e != nil {
+		if e := image_table_get(&c.images, id); e != nil {
 			e.info.width, e.info.height = ls.width, ls.height
 		}
 	}
@@ -1133,7 +1134,7 @@ layer_acquire :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, released_by := ma
 	format := format.? or_else ls.format
 	// Reused within the frame only where that is how images share memory
 	// (Backend.transient_by_lifetime).
-	again := !c.backend.transient_by_lifetime
+	again := !c.target.transient_by_lifetime
 	for &l in ls.pool {
 		if !l.in_use && l.w == w && l.h == h && l.format == format && l.released <= released_by && (again || l.last_used != ls.frame) {
 			l.in_use = true

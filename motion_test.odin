@@ -6,6 +6,7 @@ import "core:testing"
 @(private = "file")
 Mo :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 	path:    Path,
 }
@@ -13,7 +14,8 @@ Mo :: struct {
 @(private = "file")
 mo_open :: proc(s: ^Mo, w, h: u32) {
 	software_backend_init(&s.backend)
-	canvas_init(&s.canvas, software_backend(&s.backend))
+	renderer_init(&s.renderer, software_backend(&s.backend))
+	canvas_init(&s.canvas, renderer_target(&s.renderer))
 	canvas_motion_blur(&s.canvas, true)
 	set_size(&s.canvas, w, h)
 }
@@ -22,6 +24,7 @@ mo_open :: proc(s: ^Mo, w, h: u32) {
 mo_close :: proc(s: ^Mo) {
 	path_destroy(&s.path)
 	canvas_destroy(&s.canvas)
+	renderer_destroy(&s.renderer)
 	software_backend_destroy(&s.backend)
 }
 
@@ -52,7 +55,7 @@ test_motion_affine :: proc(t: ^testing.T) {
 	set_motion(c, opened)
 	// Pixel column 8 is half covered.
 	mo_rect(&s, 8.5, 8, 32, 24, WHITE)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	v, n := software_backend_velocity(&s.backend)
 	testing.expect_value(t, len(v), 64 * 48)
 	testing.expect_value(t, len(n), 64 * 48)
@@ -78,7 +81,7 @@ test_motion_affine :: proc(t: ^testing.T) {
 	set_size(c, 64, 48)
 	set_motion(c, transform_translation(1, 1))
 	mo_rect(&s, 0, 0, 8, 8, WHITE)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	got, near = mo_at(&s, 20, 20)
 	testing.expectf(t, got == {} && near == 0, "last frame's motion stayed: %v %v", got, near)
 	got, near = mo_at(&s, 4, 4)
@@ -88,7 +91,7 @@ test_motion_affine :: proc(t: ^testing.T) {
 	canvas_motion_blur(c, false)
 	set_size(c, 64, 48)
 	mo_rect(&s, 0, 0, 64, 48, WHITE)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	v, n = software_backend_velocity(&s.backend)
 	testing.expect(t, len(v) == 0 && len(n) == 0)
 }
@@ -110,7 +113,7 @@ test_motion_occludes :: proc(t: ^testing.T) {
 	mo_rect(&s, 20, 0, 10, 48, WHITE)
 	set_motion(c, TRANSFORM_IDENTITY)
 	mo_rect(&s, 30, 0, 20, 48, WHITE)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	v, n := mo_at(&s, 10, 10)
 	testing.expect(t, v == {5, 0} && n == 2)
 	v1, n1 := mo_at(&s, 25, 10)
@@ -161,7 +164,7 @@ test_motion_faded_group_slides :: proc(t: ^testing.T) {
 		fill_glyph_outlines(c, &font, glyphs, scale, paint_color(WHITE), &s.path)
 		layer_pop(c)
 		restore(c)
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		// White text at half opacity over black: red is the group's
 		// coverage, which the motion (4, 0) composites at.
 		v, n := software_backend_velocity(&s.backend)
@@ -210,7 +213,7 @@ test_motion_layer_coverage :: proc(t: ^testing.T) {
 	set_motion(c, transform_translation(0, -6))
 	mo_rect(&s, 56, 12, 24, 24, WHITE)
 	layer_pop(c)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	v, _ := mo_at(&s, 16, 24)
 	testing.expectf(t, abs(v.x - 6) < 0.05 && v.y == 0, "inside the clip: %v", v)
 	v, _ = mo_at(&s, 32, 24)
@@ -223,10 +226,10 @@ test_motion_layer_coverage :: proc(t: ^testing.T) {
 	testing.expectf(t, halo > 0 && v == {}, "in the halo (alpha %d): %v", halo, v)
 }
 
-// A frame recorded on one canvas and played on another backend carries its
-// motion: the played velocity is the directly drawn one.
+// A frame taken from a canvas and rendered on another backend carries its
+// motion: its velocity is the flushed canvas's.
 @(test)
-test_motion_recorded :: proc(t: ^testing.T) {
+test_motion_taken_frame :: proc(t: ^testing.T) {
 	draw :: proc(s: ^Mo) {
 		c := &s.canvas
 		set_motion(c, TRANSFORM_IDENTITY)
@@ -240,26 +243,25 @@ test_motion_recorded :: proc(t: ^testing.T) {
 	mo_open(&direct, 64, 48)
 	defer mo_close(&direct)
 	draw(&direct)
-	flush(&direct.canvas)
+	renderer_flush(&direct.renderer, &direct.canvas)
 
-	recording: Mo
-	canvas_init_recording(&recording.canvas)
-	canvas_motion_blur(&recording.canvas, true)
-	set_size(&recording.canvas, 64, 48)
-	draw(&recording)
-	rec: Recorded_Frame
-	defer recorded_frame_destroy(&rec)
-	canvas_take(&recording.canvas, &rec)
-	defer path_destroy(&recording.path)
-	defer canvas_destroy(&recording.canvas)
 	played: Software_Backend
 	software_backend_init(&played)
 	defer software_backend_destroy(&played)
-	p: Player
-	player_init(&p, software_backend(&played))
-	defer player_destroy(&p)
-	player_apply(&p, &rec)
-	player_render(&p, &rec)
+	r_played: Renderer
+	renderer_init(&r_played, software_backend(&played))
+	defer renderer_destroy(&r_played)
+	taken: Mo
+	canvas_init(&taken.canvas, renderer_target(&r_played))
+	defer canvas_destroy(&taken.canvas)
+	defer path_destroy(&taken.path)
+	canvas_motion_blur(&taken.canvas, true)
+	set_size(&taken.canvas, 64, 48)
+	draw(&taken)
+	f: Frame
+	defer frame_destroy(&f)
+	canvas_take(&taken.canvas, &f)
+	renderer_render(&r_played, &f)
 
 	v, n := software_backend_velocity(&direct.backend)
 	pv, pn := software_backend_velocity(&played)
@@ -294,7 +296,7 @@ test_motion_nearness_across_draw_scene :: proc(t: ^testing.T) {
 	set_motion(c, transform_translation(-2, 0))
 	mo_rect(&s, 40, 0, 8, 8, WHITE)
 	restore(c)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	_, a := mo_at(&s, 4, 4)
 	_, b := mo_at(&s, 24, 4)
 	_, d := mo_at(&s, 44, 4)

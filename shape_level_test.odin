@@ -137,7 +137,10 @@ test_shape_levels_draw :: proc(t: ^testing.T) {
 		software_backend_init(&sw)
 		defer software_backend_destroy(&sw)
 		c: Canvas
-		canvas_init(&c, software_backend(&sw))
+		r: Renderer
+		renderer_init(&r, software_backend(&sw))
+		defer renderer_destroy(&r)
+		canvas_init(&c, renderer_target(&r))
 		defer canvas_destroy(&c)
 		side := u32(scale * 2.4) + 4
 		set_size(&c, side, side)
@@ -150,7 +153,7 @@ test_shape_levels_draw :: proc(t: ^testing.T) {
 		} else {
 			fill_shape(&c, s, paint, local)
 		}
-		flush(&c)
+		renderer_flush(&r, &c)
 		return slice_clone_u8(sw.pixels[:side * side * 4])
 	}
 	for rule in ([3]Fill_Rule{.Non_Zero, .Even_Odd, .Non_Zero}) {
@@ -237,7 +240,10 @@ test_shape_levels_frame :: proc(t: ^testing.T) {
 	software_backend_init(&sw)
 	defer software_backend_destroy(&sw)
 	c: Canvas
-	canvas_init(&c, software_backend(&sw))
+	r: Renderer
+	renderer_init(&r, software_backend(&sw))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 16, 16)
 	translate(&c, 8, 8)
@@ -259,7 +265,7 @@ test_shape_levels_frame :: proc(t: ^testing.T) {
 		testing.expect(t, c.shapes[0].shape == nil)
 		testing.expect_value(t, len(instance_words(c.shapes[0], c.shape_words[:])), len(c.shape_words))
 	}
-	flush(&c)
+	renderer_flush(&r, &c)
 }
 
 // A layer counts the words its instances draw: copies of a detailed shape
@@ -279,7 +285,10 @@ test_shape_levels_layer :: proc(t: ^testing.T) {
 	software_backend_init(&sw)
 	defer software_backend_destroy(&sw)
 	c: Canvas
-	canvas_init(&c, software_backend(&sw))
+	r: Renderer
+	renderer_init(&r, software_backend(&sw))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	large := 1.05 * SHAPE_LEVEL_PIXELS / (s.levels[0].err * s.extent)
 	for scale in ([2]f32{large, 2}) {
@@ -301,7 +310,7 @@ test_shape_levels_layer :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expectf(t, grouped == (scale < large), "at %v: %d words, grouped %v", scale, words, grouped)
-		flush(&c)
+		renderer_flush(&r, &c)
 	}
 }
 

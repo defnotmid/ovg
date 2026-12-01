@@ -17,6 +17,7 @@ import cv "deps:ocurves"
 @(private = "file")
 Fx :: struct {
 	backend: vg.Software_Backend,
+	renderer: vg.Renderer,
 	canvas:  vg.Canvas,
 	r:       Renderer,
 	fonts:   vg.Font_Collection,
@@ -27,7 +28,8 @@ Fx :: struct {
 @(private = "file")
 fx_open :: proc(s: ^Fx, markup: string) -> Error {
 	vg.software_backend_init(&s.backend)
-	vg.canvas_init(&s.canvas, vg.software_backend(&s.backend))
+	vg.renderer_init(&s.renderer, vg.software_backend(&s.backend))
+	vg.canvas_init(&s.canvas, vg.renderer_target(&s.renderer))
 	vg.font_collection_init(&s.fonts)
 	err: Error
 	s.doc, err = parse(transmute([]u8)markup, {fonts = &s.fonts})
@@ -42,6 +44,7 @@ fx_close :: proc(s: ^Fx) {
 	layout_destroy(&s.text)
 	destroy(&s.doc)
 	vg.canvas_destroy(&s.canvas)
+	vg.renderer_destroy(&s.renderer)
 	vg.software_backend_destroy(&s.backend)
 	vg.font_collection_destroy(&s.fonts)
 }
@@ -53,7 +56,7 @@ fx_draw :: proc(s: ^Fx, overrides: []Override = nil) {
 	vg.set_size(&s.canvas, w, h)
 	vg.clear_rect(&s.canvas, 0, 0, w, h, vg.WHITE)
 	draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY, overrides)
-	vg.flush(&s.canvas)
+	vg.renderer_flush(&s.renderer, &s.canvas)
 }
 
 @(private = "file")
@@ -1014,19 +1017,22 @@ test_svg_css_comments :: proc(t: ^testing.T) {
 @(private = "file")
 Limits_Fx :: struct {
 	backend: vg.Software_Backend,
+	renderer: vg.Renderer,
 	canvas:  vg.Canvas,
 }
 
 @(private = "file")
 limits_fx_open :: proc(s: ^Limits_Fx) {
 	vg.software_backend_init(&s.backend)
-	vg.canvas_init(&s.canvas, vg.software_backend(&s.backend))
+	vg.renderer_init(&s.renderer, vg.software_backend(&s.backend))
+	vg.canvas_init(&s.canvas, vg.renderer_target(&s.renderer))
 	vg.set_size(&s.canvas, 64, 64)
 }
 
 @(private = "file")
 limits_fx_close :: proc(s: ^Limits_Fx) {
 	vg.canvas_destroy(&s.canvas)
+	vg.renderer_destroy(&s.renderer)
 	vg.software_backend_destroy(&s.backend)
 }
 
@@ -1057,7 +1063,7 @@ hostile :: proc(t: ^testing.T, s: ^Limits_Fx, markup: string, limited: ^bit_set[
 	renderer_bind(&r, &s.canvas, &doc)
 	vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.WHITE)
 	draw(&s.canvas, &r, &doc, &text)
-	vg.flush(&s.canvas)
+	vg.renderer_flush(&s.renderer, &s.canvas)
 	if limited != nil {
 		limited^ = r.limited
 	}

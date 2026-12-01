@@ -17,13 +17,15 @@ Canvas :: struct {
 }
 
 // What a canvas records for a frame: commands, paint rows, shape words,
-// clips, and the state they are recorded under, which `flush` hands to the
-// backend: the state behind a Canvas (its compile of Scenes into the
-// frame's tables), the package's own. Port of femtovg's `Canvas`.
+// clips, and the state they are recorded under, which a renderer draws
+// (renderer_flush, canvas_take): the state behind a Canvas (its compile of
+// Scenes into the frame's tables), the package's own. Port of femtovg's
+// `Canvas`.
 @(private)
 Recorder :: struct {
 	allocator:             mem.Allocator,
-	backend:               Backend,
+	// The renderer's capabilities and this canvas's owner (renderer_target).
+	target:                Target,
 	width:                 u32,
 	height:                u32,
 	current_render_target: Render_Target,
@@ -59,10 +61,15 @@ Recorder :: struct {
 	shape_words:           [dynamic]u32,
 	// Building the shapes of paths filled and stroked.
 	scratch:               Shape_Scratch,
-	// The glyphs a text draw call built into `shape_words`, for a font that
-	// keeps no shapes (frame_glyph); each call clears it.
-	images:                Image_Store,
-	programs:              Slot_Map(Backend_Program),
+	// The canvas's images and their work since the last frame went
+	// (image.odin).
+	images:                Image_Table,
+	// The canvas's programs, by slot (their backends' are the renderer's),
+	// and their registrations and deletions since the last frame went, with
+	// the code they carry.
+	programs:              Slot_Map(Program_Record),
+	program_ops:           [dynamic]Program_Op,
+	program_bytes:         [dynamic]u8,
 	gradients:             Gradient_Store,
 	fringe_width:          f32,
 	device_px_ratio:       f32,
@@ -71,8 +78,6 @@ Recorder :: struct {
 	limits:                Limits,
 	// The limits reached since init (clear it to watch again).
 	limited:               bit_set[Limit],
-	// Programs registered on a recording canvas, for the player to create.
-	program_ops:           [dynamic]Program_Op,
 	// Clips by path (clip.odin): the frame's clips, clip_seal's command
 	// scratch, and the clip images kept from frame to frame.
 	clips:                 [dynamic]Clip_Record,
@@ -94,11 +99,15 @@ Recorder :: struct {
 	paint_gen:             u64,
 }
 
-canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator) {
+// A canvas that records onto renderer target `target` (renderer_target),
+// on any thread: drawing, images and programs become a frame a renderer
+// draws (renderer_flush on the renderer's thread, or canvas_take to hand it
+// over).
+canvas_init :: proc(c: ^Canvas, target: Target, allocator := context.allocator) {
 	c.build = {}
 	c.rec = {
 		allocator       = allocator,
-		backend         = backend,
+		target          = target,
 		states          = make([dynamic]State, allocator),
 		commands        = make([dynamic]Command, allocator),
 		paints          = make([dynamic][5][4]f32, allocator),
@@ -112,6 +121,8 @@ canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator
 		clips           = make([dynamic]Clip_Record, allocator),
 		clip_body       = make([dynamic]Command, allocator),
 		clip_pool       = make([dynamic]Clip_Image, allocator),
+		program_ops     = make([dynamic]Program_Op, allocator),
+		program_bytes   = make([dynamic]u8, allocator),
 		limits          = DEFAULT_LIMITS,
 		fringe_width    = 1,
 		device_px_ratio = 1,
@@ -120,23 +131,12 @@ canvas_init :: proc(c: ^Canvas, backend: Backend, allocator := context.allocator
 	}
 	shape_scratch_init(&c.scratch, allocator)
 	path_init(&c.clip_contours, allocator)
-	image_store_init(&c.images, backend, allocator)
+	image_table_init(&c.images, target.owner, allocator)
 	gradient_store_init(&c.gradients, allocator)
 	slot_map_init(&c.programs, allocator)
 	append(&c.states, default_state())
 	append(&c.draw_states, NO_DRAW_STATE)
 	builder_init(&c.build, allocator)
-}
-
-// A canvas that records frames for another thread to play (`canvas_take`,
-// `Player`): drawing works as on any canvas, but nothing reaches a backend,
-// so it can run on any thread. Images and programs get their ids here and
-// are made by the player. Drawing is identical to a canvas on the player's
-// backend.
-canvas_init_recording :: proc(c: ^Canvas, allocator := context.allocator) {
-	canvas_init(c, {set_size = proc(data: rawptr, width, height: u32, dpi: f32) {}}, allocator)
-	c.images.recording = true
-	c.program_ops = make([dynamic]Program_Op, allocator)
 }
 
 canvas_destroy :: proc(c: ^Canvas) {
@@ -156,10 +156,11 @@ canvas_destroy :: proc(c: ^Canvas) {
 	delete(c.clip_body)
 	delete(c.clip_pool)
 	shape_scratch_destroy(&c.scratch)
-	programs_destroy(c)
-	image_store_destroy(&c.images)
-	gradient_store_destroy(&c.gradients)
+	slot_map_destroy(&c.programs)
 	delete(c.program_ops)
+	delete(c.program_bytes)
+	image_table_destroy(&c.images)
+	gradient_store_destroy(&c.gradients)
 	c^ = {}
 }
 
@@ -207,14 +208,14 @@ paint_rows_stale :: #force_inline proc "contextless" (c: ^Canvas) {
 	c.paint_gen += 1
 }
 
-// Sets the screen size in device pixels and starts a frame on the screen.
+// Sets the screen size in device pixels and starts a frame on the screen;
+// the renderer sets its backend's size when it draws the frame.
 set_size :: proc(c: ^Canvas, width, height: u32, dpi: f32 = 1) {
 	c.width = width
 	c.height = height
 	c.fringe_width = 1.0 / dpi
 	c.device_px_ratio = dpi
 	paint_rows_stale(c)
-	c.backend.set_size(c.backend.data, width, height, dpi)
 	c.current_render_target = nil
 	c.current_render_origin = {}
 	c.current_render_velocity = c.motion_blur
@@ -224,7 +225,7 @@ set_size :: proc(c: ^Canvas, width, height: u32, dpi: f32 = 1) {
 render_target_size :: proc(c: ^Canvas) -> (w, h: u32) {
 	switch id in c.current_render_target {
 	case Image_Id:
-		if info, ok := image_store_info(&c.images, id); ok {
+		if info, ok := image_table_info(&c.images, id); ok {
 			return info.width, info.height
 		}
 		return 0, 0
@@ -248,7 +249,7 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 @(private)
 render_target_set :: proc(c: ^Canvas, target: Render_Target, origin: [2]i32, velocity: bool) {
 	if id, is_image := target.(Image_Id); is_image {
-		info, _ := image_store_info(&c.images, id)
+		info, _ := image_table_info(&c.images, id)
 		assert(.Generate_Mipmaps not_in info.flags, "an image with mip levels is never a render target")
 	}
 	twin := velocity && c.motion_blur
@@ -419,70 +420,71 @@ rec_clear_rect :: proc(c: ^Canvas, x, y, width, height: u32, color: Color) {
 
 // ---- images -------------------------------------------------------------------
 
+// An image of `width x height` texels of `format`, its contents undefined
+// until written. Its backing is made when the frame naming it is applied
+// (renderer_apply); a failure there leaves the id unbacked, reported by
+// the render.
 create_image_empty :: proc(c: ^Canvas, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (Image_Id, Error) {
-	return image_store_alloc(&c.images, {flags, width, height, format})
+	return image_table_alloc(&c.images, {flags, width, height, format}), nil
 }
 
-// An image filled with `src` that players of this recording canvas's
-// frames share under `key` (one texture for all of them, `Shared_Images`);
-// `create_image` on other canvases. `stable`: `src.data` outlives the
-// playing of every frame recorded with it, so it is borrowed, not copied.
+// A keyed image: the renderer backs `key` once for every canvas that names
+// it, from `src` (whichever canvas's frame applies first). `stable`:
+// `src.data` stays valid and unchanged until every frame naming the key has
+// rendered, so it is borrowed, not copied (unless the image builds mips or
+// its rows have a stride). The renderer frees the backing on
+// renderer_release; delete_image drops only this canvas's id for it, and
+// realloc_image on it is .Unsupported_Operation (a new size or format is a
+// new key).
 create_image_shared :: proc(c: ^Canvas, src: Image_Source, key: u64, stable := false, flags: Image_Flags = {}) -> (Image_Id, Error) {
-	return image_store_alloc_shared(&c.images, {flags, src.width, src.height, src.format}, src, key, stable)
+	return image_table_keyed(&c.images, {flags, src.width, src.height, src.format}, src, key, stable)
+}
+
+// An empty keyed image (create_image_shared without a source): state
+// canvases share and the render writes, such as a feedback buffer or a
+// caller's texture (vgg.borrow_texture binds one under its key).
+create_image_shared_empty :: proc(c: ^Canvas, key: u64, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (Image_Id, Error) {
+	return image_table_keyed(&c.images, {flags, width, height, format}, nil, key, false)
 }
 
 create_image :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
 	id = create_image_empty(c, src.width, src.height, src.format, flags) or_return
-	if update_err := image_store_update(&c.images, id, src, 0, 0); update_err != nil {
-		image_store_remove(&c.images, id)
+	if update_err := image_table_update(&c.images, id, src, 0, 0); update_err != nil {
+		image_table_remove(&c.images, id)
 		return {}, update_err
 	}
 	return id, nil
 }
 
+// Writes `src` into image `id` at (x, y) when the frame is applied; the
+// pixels are copied now. A renderer's thread may write at once instead
+// (renderer_update_image).
 update_image :: proc(c: ^Canvas, id: Image_Id, src: Image_Source, x, y: u32) -> Error {
-	return image_store_update(&c.images, id, src, x, y)
+	return image_table_update(&c.images, id, src, x, y)
 }
 
 delete_image :: proc(c: ^Canvas, id: Image_Id) {
-	image_store_remove(&c.images, id)
+	image_table_remove(&c.images, id)
 	paint_rows_stale(c)
 }
 
 image_info :: proc(c: ^Canvas, id: Image_Id) -> (Image_Info, bool) {
-	return image_store_info(&c.images, id)
-}
-
-// Copies an image's texels back as stored, tightly packed (RGBA16F: four
-// f16 per pixel), as of the last flush. Not on recording canvases.
-read_image :: proc(c: ^Canvas, id: Image_Id, allocator := context.allocator) -> ([]u8, Error) {
-	entry := image_store_get(&c.images, id)
-	if entry == nil || entry.virtual {
-		return nil, .Image_Id_Not_Found
-	}
-	if c.images.recording || c.backend.read_image == nil {
-		return nil, .Unsupported_Operation
-	}
-	return c.backend.read_image(c.backend.data, entry.image, entry.info, allocator)
+	return image_table_info(&c.images, id)
 }
 
 realloc_image :: proc(c: ^Canvas, id: Image_Id, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> Error {
 	// An image paint's row bakes in its flags and format.
 	paint_rows_stale(c)
-	return image_store_realloc(&c.images, id, {flags, width, height, format})
+	return image_table_realloc(&c.images, id, {flags, width, height, format})
 }
 
-// Replaces an existing image's info, for a backend whose image follows
-// another texture (ovg/gpu's image_borrow_texture): paint rows made from it
-// stop serving Paint_Slots. False when there is no such image.
-image_set_info :: proc(c: ^Canvas, id: Image_Id, info: Image_Info) -> bool {
-	entry := image_store_get(&c.images, id)
-	if entry == nil {
-		return false
-	}
-	entry.info = info
+// New sampling flags for image `id` (.Nearest, .Repeat_X, .Repeat_Y,
+// .Flip_Y; the others stay): its backing and pixels are kept, and paint
+// rows made from it stop serving Paint_Slots. Keyed images take them per
+// canvas.
+image_set_flags :: proc(c: ^Canvas, id: Image_Id, flags: Image_Flags) -> Error {
 	paint_rows_stale(c)
-	return true
+	return image_table_set_flags(&c.images, id, flags)
 }
 
 // Writes `filter(source)` into `target` when the frame is flushed. Both
@@ -979,36 +981,55 @@ rec_truncate :: proc(c: ^Canvas, m: Recorder_Mark) {
 	}
 }
 
-// ---- flush ----------------------------------------------------------------------
+// ---- frames ---------------------------------------------------------------------
 
-// Renders the recorded frame and clears it. `output` is backend-specific
-// (for ovg/gpu, an `Output`; 0 renders offscreen).
-@(private)
-rec_flush :: proc(c: ^Canvas, output: Render_Output = 0) {
-	assert(!c.images.recording, "a recording canvas hands frames over with canvas_take")
-	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	clip_seal(c)
-	c.backend.render(c.backend.data, output, &c.images, canvas_frame(c))
-	carried := clip_carry(c)
-	clear(&c.commands)
-	clear(&c.bytes)
-	clear(&c.filters)
-	clear(&c.runs)
-	clear(&c.paints)
-	clear(&c.draw_states)
-	append(&c.draw_states, NO_DRAW_STATE)
-	clear(&c.shapes)
-	clear(&c.shape_words)
-	append(&c.shape_words, ..carried)
-	path_reset(&c.clip_contours)
-	clear(&c.motions)
-	frame_end(c)
+// A canvas's frame, as a renderer draws it (renderer_render): the tables a
+// backend reads, and the image and program work logged since the last
+// frame, which the renderer applies first. Flat arrays, reused frame after
+// frame: canvas_take swaps a canvas's into one, so both keep their
+// capacity.
+Frame :: struct {
+	width:       u32,
+	height:      u32,
+	dpi:         f32,
+	paints:      [dynamic][5][4]f32,
+	draw_states: [dynamic]Draw_State,
+	commands:    [dynamic]Command,
+	bytes:       [dynamic]u8,
+	filters:     [dynamic]Image_Filter,
+	runs:        [dynamic]Program_Run,
+	shapes:      [dynamic]Shape_Instance,
+	shape_words: [dynamic]u32,
+	motion:      bool,
+	motions:     [dynamic]Shape_Motion,
+	image_ops:   [dynamic]Image_Op,
+	pixels:      [dynamic]u8,
+	program_ops: [dynamic]Program_Op,
+	// The code program_ops carry (Program_Op's ranges).
+	program_bytes: [dynamic]u8,
 }
 
-// The frame recorded so far, as `flush` hands it over.
+frame_destroy :: proc(f: ^Frame) {
+	delete(f.paints)
+	delete(f.draw_states)
+	delete(f.commands)
+	delete(f.bytes)
+	delete(f.filters)
+	delete(f.runs)
+	delete(f.shapes)
+	delete(f.shape_words)
+	delete(f.motions)
+	delete(f.image_ops)
+	delete(f.pixels)
+	delete(f.program_ops)
+	delete(f.program_bytes)
+	f^ = {}
+}
+
+// What a backend reads of frame `f`, `programs` its runs' backend programs.
 @(private)
-canvas_frame :: proc "contextless" (c: ^Canvas) -> Frame {
-	return {paints = c.paints[:], draw_states = c.draw_states[:], commands = c.commands[:], bytes = c.bytes[:], filters = c.filters[:], runs = c.runs[:], shapes = c.shapes[:], shape_words = c.shape_words[:], motion = c.motion_blur, motions = c.motions[:]}
+frame_backend_view :: proc "contextless" (f: ^Frame, programs: []Backend_Program) -> Backend_Frame {
+	return {paints = f.paints[:], draw_states = f.draw_states[:], commands = f.commands[:], bytes = f.bytes[:], filters = f.filters[:], runs = f.runs[:], programs = programs, shapes = f.shapes[:], shape_words = f.shape_words[:], motion = f.motion, motions = f.motions[:]}
 }
 
 @(private)
@@ -1026,49 +1047,52 @@ frame_end :: proc(c: ^Canvas) {
 	}
 }
 
-// A frame recorded on a recording canvas, handed whole to a `Player`: what
-// `flush` gives a backend, plus the image and program work logged since the
-// previous frame. Flat arrays, reused frame after frame.
-Recorded_Frame :: struct {
-	width:       u32,
-	height:      u32,
-	dpi:         f32,
-	paints:      [dynamic][5][4]f32,
-	draw_states: [dynamic]Draw_State,
-	commands:    [dynamic]Command,
-	bytes:       [dynamic]u8,
-	filters:     [dynamic]Image_Filter,
-	runs:        [dynamic]Program_Run,
-	shapes:      [dynamic]Shape_Instance,
-	shape_words: [dynamic]u32,
-	motion:      bool,
-	motions:     [dynamic]Shape_Motion,
-	image_ops:   [dynamic]Image_Op,
-	pixels:      [dynamic]u8,
-	program_ops: [dynamic]Program_Op,
-}
-
-recorded_frame_destroy :: proc(f: ^Recorded_Frame) {
-	delete(f.paints)
-	delete(f.draw_states)
-	delete(f.commands)
-	delete(f.bytes)
-	delete(f.filters)
-	delete(f.runs)
-	delete(f.shapes)
-	delete(f.shape_words)
-	delete(f.motions)
-	delete(f.image_ops)
-	delete(f.pixels)
-	delete(f.program_ops)
-	f^ = {}
-}
-
-// Ends the frame on a recording canvas like `flush`, moving it into `out`
-// instead of rendering it. The arrays swap, so both keep their capacity.
+// The canvas's frame as it stands, its arrays lent (renderer_flush): the
+// frame's own fields alias the canvas's until canvas_lent_done, which
+// clears them. Nothing may draw on the canvas in between.
 @(private)
-rec_canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
-	assert(c.images.recording)
+canvas_lend :: proc(c: ^Canvas) -> Frame {
+	canvas_prepare(c)
+	clip_seal(c)
+	return {
+		width = c.width, height = c.height, dpi = c.device_px_ratio,
+		paints = c.paints, draw_states = c.draw_states, commands = c.commands, bytes = c.bytes,
+		filters = c.filters, runs = c.runs, shapes = c.shapes, shape_words = c.shape_words,
+		motion = c.motion_blur, motions = c.motions,
+		image_ops = c.images.ops, pixels = c.images.pixels,
+		program_ops = c.program_ops, program_bytes = c.program_bytes,
+	}
+}
+
+// After a lent frame rendered: the canvas's arrays cleared for the next.
+@(private)
+canvas_lent_done :: proc(c: ^Canvas) {
+	carried := clip_carry(c)
+	clear(&c.commands)
+	clear(&c.bytes)
+	clear(&c.filters)
+	clear(&c.runs)
+	clear(&c.paints)
+	clear(&c.draw_states)
+	append(&c.draw_states, NO_DRAW_STATE)
+	clear(&c.shapes)
+	clear(&c.shape_words)
+	append(&c.shape_words, ..carried)
+	path_reset(&c.clip_contours)
+	clear(&c.motions)
+	clear(&c.images.ops)
+	clear(&c.images.pixels)
+	clear(&c.program_ops)
+	clear(&c.program_bytes)
+	frame_end(c)
+	canvas_frame_done(c)
+}
+
+// Ends the canvas's frame, moving it into `out` for a renderer to draw
+// (renderer_render), on whatever thread owns the renderer. The arrays
+// swap, so both keep their capacity.
+canvas_take :: proc(c: ^Canvas, out: ^Frame) {
+	canvas_prepare(c)
 	out.width, out.height, out.dpi = c.width, c.height, c.device_px_ratio
 	// A frame's arrays not yet made take the canvas's allocator, so the
 	// canvas never draws into memory of whatever allocator its first frame
@@ -1100,15 +1124,8 @@ rec_canvas_take :: proc(c: ^Canvas, out: ^Recorded_Frame) {
 	swap_clear(&c.images.ops, &out.image_ops)
 	swap_clear(&c.images.pixels, &out.pixels)
 	swap_clear(&c.program_ops, &out.program_ops)
-}
-
-// Copy of the screen as RGBA8, top-down. Call after `flush`.
-screenshot :: proc(c: ^Canvas, allocator := context.allocator) -> (Screenshot, Error) {
-	// A recording canvas renders nothing (its player does).
-	if c.backend.screenshot == nil {
-		return {}, .Unsupported_Operation
-	}
-	return c.backend.screenshot(c.backend.data, allocator)
+	swap_clear(&c.program_bytes, &out.program_bytes)
+	canvas_frame_done(c)
 }
 
 // ---- shader parameters ------------------------------------------------------------
@@ -1127,9 +1144,9 @@ params_color :: proc "contextless" (color: Color) -> Params {
 // An image spanning `size` with its top-left at `at`, turned by `angle`
 // about it, tinted (straight alpha), under `global`.
 @(private)
-params_image :: proc(images: ^Image_Store, id: Image_Id, at, size: Vec2, angle: f32, tint: Color, global: Transform2D) -> Params {
+params_image :: proc(images: ^Image_Table, id: Image_Id, at, size: Vec2, angle: f32, tint: Color, global: Transform2D) -> Params {
 	p := default_params()
-	info, ok := image_store_info(images, id)
+	info, ok := image_table_info(images, id)
 	if !ok {
 		return p
 	}

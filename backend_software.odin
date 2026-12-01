@@ -53,10 +53,13 @@ Software_Backend :: struct {
 	glyph_filled:    int,
 	// `.Transient` images' pixels, one block for a render (sw_lend) and kept
 	// at the largest render's size: images whose uses in the frame don't
-	// overlap share bytes, so it holds what is live at once. Per image slot
-	// its first and last command and its offset; the images by first use,
-	// those still live, and the free runs (offset, size) by offset.
+	// overlap share bytes, so it holds what is live at once. Per image (its
+	// dense index, sw_image_bases) its first and last command and its
+	// offset; the images by first use, those still live, and the free runs
+	// (offset, size) by offset.
 	transient: []u8,
+	// Where each owner's images start in the dense index (sw_image_bases).
+	owner_base: [dynamic]int,
 	lend_use:   [dynamic][2]int,
 	lend_size:  [dynamic]int,
 	lend_at:    [dynamic]int,
@@ -70,7 +73,7 @@ Software_Backend :: struct {
 	// Motion blur (Frame.motion): the velocity twins of the screen and of
 	// each image a frame draws into with `velocity`, one block carved for a
 	// render (sw_twins) and kept at the largest render's size; `twin_at`
-	// holds an image's span start by its slot (-1: none). A twin pixel is
+	// holds an image's span start by its dense index (-1: none). A twin pixel is
 	// (a * velocity, a * nearness, a): premultiplied by coverage.
 	twins:     [][4]f32,
 	twin_at:   [dynamic]int,
@@ -321,6 +324,7 @@ software_backend_destroy :: proc(b: ^Software_Backend) {
 	delete(b.bounds)
 	delete(b.glyph_of)
 	delete(b.lend_use)
+	delete(b.owner_base)
 	delete(b.lend_size)
 	delete(b.lend_at)
 	delete(b.lend_order)
@@ -385,26 +389,6 @@ software_backend :: proc(b: ^Software_Backend) -> Backend {
 		create_program = sw_create_program,
 		delete_program = sw_delete_program,
 	}
-}
-
-// Image `id`'s pixels on canvas `c`'s software backend, in place, as stored
-// (RGBA8 premultiplied when drawn into), as of the last flush: valid until
-// the image is next updated, reallocated, removed or drawn into. False on
-// another backend, for no such image, or for a transient one (its pixels
-// are lent for one render).
-software_backend_image :: proc(c: ^Canvas, id: Image_Id) -> (Image_Source, bool) {
-	if c.backend.render != sw_render {
-		return {}, false
-	}
-	entry := image_store_get(&c.images, id)
-	if entry == nil || entry.virtual || .Transient in entry.info.flags {
-		return {}, false
-	}
-	n := int(entry.info.width) * int(entry.info.height) * int(bytes_per_pixel(entry.info.format))
-	if len(entry.image.pixels) < n {
-		return {}, false
-	}
-	return {entry.info.format, entry.image.pixels[:n], entry.info.width, entry.info.height, 0}, true
 }
 
 // Motion blur (canvas_motion_blur): the last frame's velocity (pixels, the
@@ -529,8 +513,8 @@ Sw_Twin :: struct {
 @(private = "file")
 sw_active_target :: proc(b: ^Software_Backend, images: ^Image_Store) -> (Sw_Target, bool) {
 	if image_id_valid(b.target) {
-		entry := image_store_get(images, b.target)
-		if entry == nil || entry.image.pixels == nil {
+		entry, ok := image_store_get(images, b.target)
+		if !ok || entry.image.pixels == nil {
 			return {}, false
 		}
 		return {entry.image.pixels, entry.info.width, entry.info.height, entry.info.format}, true
@@ -542,7 +526,7 @@ sw_active_target :: proc(b: ^Software_Backend, images: ^Image_Store) -> (Sw_Targ
 // (sw_draw_run); a target switch, a filter, a program or an external ends a
 // run and runs on its own, after it.
 @(private = "file")
-sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Frame) {
+sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
 	b := (^Software_Backend)(data)
 	sw_lend(b, images, frame)
 	sw_twins(b, images, frame)
@@ -585,7 +569,7 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 		case Cmd_Filter_Image:
 			sw_filter_image(b, images, cmd, v.target_image, frame.filters[v.filter])
 		case Cmd_Run_Program:
-			sw_run_program(images, frame, frame.runs[v.run])
+			sw_run_program(images, frame, v.run)
 		case Cmd_Run_External:
 			v.fn(v.user, nil, images)
 		}
@@ -597,10 +581,40 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 
 // Gives the screen and every image the frame draws into with `velocity` a
 // twin, its span of one block sized for them all (grown, never shrunk),
+// The render's images indexed densely, owner by owner: owner o's slots
+// start at b.owner_base[o] (a prefix sum of the owners' table sizes).
+// Returns how many there are.
+@(private = "file")
+sw_image_bases :: proc(b: ^Software_Backend, images: ^Image_Store) -> int {
+	resize(&b.owner_base, len(images.owners))
+	n := 0
+	for t, o in images.owners {
+		b.owner_base[o] = n
+		n += len(t.slots)
+	}
+	return n
+}
+
+// Image `id`'s dense index (sw_image_bases) and its slot, or -1 and nil
+// when the store holds no such image.
+@(private = "file")
+sw_image_index :: proc(b: ^Software_Backend, images: ^Image_Store, id: Image_Id) -> (int, ^Slot(Image_Entry)) {
+	o := int(image_id_owner(id))
+	if !image_id_valid(id) || o >= len(images.owners) {
+		return -1, nil
+	}
+	k := image_id_slot(id)
+	t := &images.owners[o]
+	if int(k.idx) >= len(t.slots) || !t.slots[k.idx].occupied || t.slots[k.idx].gen != k.gen {
+		return -1, nil
+	}
+	return b.owner_base[o] + int(k.idx), &t.slots[k.idx]
+}
+
 // the screen's cleared (a layer clears its own). Out of memory leaves them
 // without: their motion is lost.
 @(private = "file")
-sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame) {
+sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame) {
 	clear(&b.twin_at)
 	b.screen_twin = {}
 	if !frame.motion {
@@ -610,16 +624,16 @@ sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame) {
 	// with velocity to the last that does or that composites its motion,
 	// shares the block with twins whose uses don't overlap it; the
 	// screen's comes first, live throughout.
-	slots := images.entries.slots[:]
-	resize(&b.lend_use, len(slots))
-	resize(&b.lend_size, len(slots))
+	n := sw_image_bases(b, images)
+	resize(&b.lend_use, n)
+	resize(&b.lend_size, n)
 	for &u in b.lend_use {
 		u = {-1, -1}
 	}
 	slice.zero(b.lend_size[:])
-	use :: proc(b: ^Software_Backend, slots: []Slot(Image_Entry), id: Image_Id, at: int) {
-		i := int(id.key.idx)
-		if !image_id_valid(id) || i >= len(slots) || !slots[i].occupied || slots[i].gen != id.key.gen {
+	use :: proc(b: ^Software_Backend, images: ^Image_Store, id: Image_Id, at: int) {
+		i, slot := sw_image_index(b, images, id)
+		if slot == nil {
 			return
 		}
 		u := &b.lend_use[i]
@@ -627,18 +641,18 @@ sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame) {
 			u[0] = at
 		}
 		u[1] = at
-		b.lend_size[i] = int(slots[i].value.info.width * slots[i].value.info.height)
+		b.lend_size[i] = int(slot.value.info.width * slot.value.info.height)
 	}
 	for cmd, k in frame.commands {
 		#partial switch c in cmd.type {
 		case Cmd_Set_Render_Target:
 			if id, is_image := c.target.(Image_Id); is_image && c.velocity {
-				use(b, slots, id, k)
+				use(b, images, id, k)
 			}
 		case Cmd_Composite_Velocity:
 			// Only an image drawn into with velocity has a twin to read.
-			if i := int(c.source.key.idx); i < len(b.lend_use) && b.lend_use[i][0] >= 0 {
-				use(b, slots, c.source, k)
+			if i, _ := sw_image_index(b, images, c.source); i >= 0 && b.lend_use[i][0] >= 0 {
+				use(b, images, c.source, k)
 			}
 		}
 	}
@@ -666,11 +680,12 @@ sw_twin_of :: proc(b: ^Software_Backend, images: ^Image_Store, target: Render_Ta
 	if !velocity || !is_image {
 		return b.screen_twin if velocity else {}
 	}
-	e := image_store_get(images, id)
-	if e == nil || int(id.key.idx) >= len(b.twin_at) || b.twin_at[id.key.idx] < 0 {
+	i, slot := sw_image_index(b, images, id)
+	if slot == nil || i >= len(b.twin_at) || b.twin_at[i] < 0 {
 		return {}
 	}
-	return {b.twins[b.twin_at[id.key.idx]:][:e.info.width * e.info.height], e.info.width, e.info.height}
+	e := slot.value
+	return {b.twins[b.twin_at[i]:][:e.info.width * e.info.height], e.info.width, e.info.height}
 }
 
 // A layer's motion onto the target's twin (Cmd_Composite_Velocity) with
@@ -717,16 +732,16 @@ sw_resolve_velocity :: proc(b: ^Software_Backend) {
 // Out of memory leaves them without pixels: what draws into one or samples
 // it is skipped.
 @(private = "file")
-sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame) {
-	slots := images.entries.slots[:]
-	resize(&b.lend_use, len(slots))
+sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame) {
+	n := sw_image_bases(b, images)
+	resize(&b.lend_use, n)
 	for &u in b.lend_use {
 		u = {-1, -1}
 	}
 	// Each transient image's first and last command.
-	use :: proc(b: ^Software_Backend, slots: []Slot(Image_Entry), id: Image_Id, at: int) {
-		i := int(id.key.idx)
-		if !image_id_valid(id) || i >= len(slots) || !slots[i].occupied || slots[i].gen != id.key.gen || !sw_transient(&slots[i].value) {
+	use :: proc(b: ^Software_Backend, images: ^Image_Store, id: Image_Id, at: int) {
+		i, slot := sw_image_index(b, images, id)
+		if slot == nil || !sw_transient(&slot.value) {
 			return
 		}
 		u := &b.lend_use[i]
@@ -737,35 +752,35 @@ sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame) {
 	}
 	externals := false
 	for cmd, k in frame.commands {
-		use(b, slots, cmd.image, k)
-		use(b, slots, cmd.clip_image, k)
+		use(b, images, cmd.image, k)
+		use(b, images, cmd.clip_image, k)
 		switch c in cmd.type {
 		case Cmd_Set_Render_Target:
 			if id, ok := c.target.(Image_Id); ok {
-				use(b, slots, id, k)
+				use(b, images, id, k)
 			}
 		case Cmd_Composite_Velocity:
-			use(b, slots, c.source, k)
-			use(b, slots, c.alpha, k)
+			use(b, images, c.source, k)
+			use(b, images, c.alpha, k)
 		case Cmd_Filter_Image:
-			use(b, slots, c.target_image, k)
+			use(b, images, c.target_image, k)
 			#partial switch f in frame.filters[c.filter] {
 			case Blend:
-				use(b, slots, f.backdrop, k)
+				use(b, images, f.backdrop, k)
 			case Composite:
-				use(b, slots, f.backdrop, k)
+				use(b, images, f.backdrop, k)
 			case Component_Transfer:
-				use(b, slots, f.lut, k)
+				use(b, images, f.lut, k)
 			case Displacement_Map:
-				use(b, slots, f.displacement, k)
+				use(b, images, f.displacement, k)
 			case Bloom_Add:
-				use(b, slots, f.glow, k)
+				use(b, images, f.glow, k)
 			}
 		case Cmd_Run_Program:
 			r := frame.runs[c.run]
-			use(b, slots, r.target, k)
+			use(b, images, r.target, k)
 			for ch in r.channels {
-				use(b, slots, ch, k)
+				use(b, images, ch, k)
 			}
 		case Cmd_Run_External:
 			externals = true
@@ -786,21 +801,26 @@ sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame) {
 			}
 		}
 	}
-	resize(&b.lend_size, len(slots))
-	for &slot, i in slots {
-		b.lend_size[i] = sw_span(slot.value.info) if slot.occupied && sw_transient(&slot.value) else 0
+	resize(&b.lend_size, n)
+	for t, o in images.owners {
+		for &slot, k in t.slots {
+			b.lend_size[b.owner_base[o] + k] = sw_span(slot.value.info) if slot.occupied && sw_transient(&slot.value) else 0
+		}
 	}
 	total := sw_pack(b, b.lend_use[:], b.lend_size[:], &b.lend_at)
 	if len(b.transient) < total {
 		delete(b.transient, b.allocator)
 		b.transient, _ = sw_make_pixels(sw_grown(len(b.transient), total), b.allocator)
 	}
-	for &slot, i in slots {
-		if e := &slot.value; slot.occupied && sw_transient(e) {
-			e.image.pixels = nil
-			if b.lend_use[i][0] >= 0 && len(b.transient) >= total {
-				n := int(e.info.width * e.info.height * bytes_per_pixel(e.info.format))
-				e.image.pixels = b.transient[b.lend_at[i]:][:n]
+	for &t, o in images.owners {
+		for &slot, k in t.slots {
+			if e := &slot.value; slot.occupied && sw_transient(e) {
+				i := b.owner_base[o] + k
+				e.image.pixels = nil
+				if b.lend_use[i][0] >= 0 && len(b.transient) >= total {
+					size := int(e.info.width * e.info.height * bytes_per_pixel(e.info.format))
+					e.image.pixels = b.transient[b.lend_at[i]:][:size]
+				}
 			}
 		}
 	}
@@ -887,9 +907,11 @@ sw_lend_free :: proc(free: ^[dynamic][2]int, at, n: int) {
 // Takes the lent pixels back (sw_lend).
 @(private = "file")
 sw_take_back :: proc(b: ^Software_Backend, images: ^Image_Store) {
-	for &slot in images.entries.slots {
-		if e := &slot.value; slot.occupied && sw_transient(e) {
-			e.image.pixels = nil
+	for &t in images.owners {
+		for &slot in t.slots {
+			if e := &slot.value; slot.occupied && sw_transient(e) {
+				e.image.pixels = nil
+			}
 		}
 	}
 }
@@ -923,7 +945,7 @@ SW_NO_INSTANCE :: max(u32)
 Sw_Run :: struct {
 	b:      ^Software_Backend,
 	images: ^Image_Store,
-	frame:  Frame,
+	frame:  Backend_Frame,
 	cmds:   []Command,
 	target: Sw_Target,
 	origin: [2]i32,
@@ -936,7 +958,7 @@ Sw_Run :: struct {
 // gets the same draws in the same order as drawing the commands one after
 // another, so the result is the same.
 @(private = "file")
-sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame, cmds: []Command) {
+sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, cmds: []Command) {
 	if len(cmds) == 0 {
 		return
 	}
@@ -1025,7 +1047,7 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Frame, cm
 // their copies) and motions in `group_rows` and `group_motions`, and each
 // command's group in `group_of` (-1: none).
 @(private = "file")
-sw_build_groups :: proc(b: ^Software_Backend, frame: Frame, cmds: []Command) {
+sw_build_groups :: proc(b: ^Software_Backend, frame: Backend_Frame, cmds: []Command) {
 	clear(&b.group_words)
 	clear(&b.group_rows)
 	clear(&b.group_motions)
@@ -1283,8 +1305,8 @@ lookup_texture :: proc(images: ^Image_Store, id: Image_Id) -> (Sw_Texture, bool)
 	if !image_id_valid(id) {
 		return {}, false
 	}
-	entry := image_store_get(images, id)
-	if entry == nil || entry.image.pixels == nil {
+	entry, ok := image_store_get(images, id)
+	if !ok || entry.image.pixels == nil {
 		return {}, false
 	}
 	// Bound to oksl, and `fetch` reads it unchecked: every texel must be
@@ -1499,8 +1521,8 @@ blend_texel :: #force_inline proc "contextless" (t: Sw_Target, x, y: u32, s: Com
 @(private = "file")
 sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, target: Image_Id, filter: Image_Filter) {
 	src, src_ok := lookup_texture(images, cmd.image)
-	dst_entry := image_store_get(images, target)
-	if !src_ok || dst_entry == nil || dst_entry.image.pixels == nil {
+	dst_entry, dst_ok := image_store_get(images, target)
+	if !src_ok || !dst_ok || dst_entry.image.pixels == nil {
 		return
 	}
 	backdrop := filter_backdrop(filter)
@@ -1645,10 +1667,11 @@ sw_delete_program :: proc(data: rawptr, program: Backend_Program) {
 }
 
 @(private = "file")
-sw_run_program :: proc(images: ^Image_Store, frame: Frame, cmd: Program_Run) {
-	p := (^Sw_Program)(cmd.program.user)
-	entry := image_store_get(images, cmd.target)
-	if p == nil || entry == nil || entry.image.pixels == nil || (entry.info.format != .RGBA8 && entry.info.format != .RGBA16F) {
+sw_run_program :: proc(images: ^Image_Store, frame: Backend_Frame, run: u32) {
+	cmd := frame.runs[run]
+	p := (^Sw_Program)(frame.programs[run].user)
+	entry, found := image_store_get(images, cmd.target)
+	if p == nil || !found || entry.image.pixels == nil || (entry.info.format != .RGBA8 && entry.info.format != .RGBA16F) {
 		return
 	}
 	sampler: Program_Sampler
@@ -3376,7 +3399,7 @@ sw_glyph_hash :: proc "contextless" (k: Sw_Glyph_Key) -> u64 {
 // at its origin rounded to 1/1024 px, and b.bounds[i] becomes the pixels it
 // then covers.
 @(private = "file")
-sw_glyph_assign :: proc(b: ^Software_Backend, frame: Frame, cmd: Command, target: Sw_Target, i: u32) -> bool {
+sw_glyph_assign :: proc(b: ^Software_Backend, frame: Backend_Frame, cmd: Command, target: Sw_Target, i: u32) -> bool {
 	b.glyph_of[i] = SW_NO_GLYPH
 	inst := frame.shapes[i]
 	if b.no_fast_paths || target.format != .RGBA8 || target.pixels == nil {
@@ -3437,7 +3460,7 @@ sw_glyph_assign :: proc(b: ^Software_Backend, frame: Frame, cmd: Command, target
 // A new entry, sized: the pixels the draw covers at its phase and its span
 // of `glyph_acc`, which sw_glyph_fill accumulates.
 @(private = "file")
-sw_glyph_make :: proc(b: ^Software_Backend, frame: Frame, i: u32, key: Sw_Glyph_Key, phase: [2]f32) -> u32 {
+sw_glyph_make :: proc(b: ^Software_Backend, frame: Backend_Frame, i: u32, key: Sw_Glyph_Key, phase: [2]f32) -> u32 {
 	at_phase := frame.shapes[i]
 	at_phase.transform[4], at_phase.transform[5] = phase.x, phase.y
 	ib := instance_bounds(at_phase, frame.shape_words)
@@ -3460,14 +3483,14 @@ sw_glyph_make :: proc(b: ^Software_Backend, frame: Frame, i: u32, key: Sw_Glyph_
 @(private = "file")
 Sw_Glyph_Fill :: struct {
 	b:     ^Software_Backend,
-	frame: Frame,
+	frame: Backend_Frame,
 	first: int,
 }
 
 // Accumulates the entries made since the last fill (a run's new glyphs),
 // each into its own span, on the pool.
 @(private = "file")
-sw_glyph_fill :: proc(b: ^Software_Backend, frame: Frame) {
+sw_glyph_fill :: proc(b: ^Software_Backend, frame: Backend_Frame) {
 	n, first := len(b.glyph_rects), b.glyph_filled
 	b.glyph_filled = n
 	if n == first {

@@ -6,19 +6,22 @@ import "core:testing"
 @(private = "file")
 Clip_Target :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 }
 
 @(private = "file")
 clip_open :: proc(t: ^Clip_Target, w, h: u32) {
 	software_backend_init(&t.backend)
-	canvas_init(&t.canvas, software_backend(&t.backend))
+	renderer_init(&t.renderer, software_backend(&t.backend))
+	canvas_init(&t.canvas, renderer_target(&t.renderer))
 	set_size(&t.canvas, w, h)
 }
 
 @(private = "file")
 clip_close :: proc(t: ^Clip_Target) {
 	canvas_destroy(&t.canvas)
+	renderer_destroy(&t.renderer)
 	software_backend_destroy(&t.backend)
 }
 
@@ -88,7 +91,7 @@ test_clip_path_coverage :: proc(t: ^testing.T) {
 		path_reset(&p)
 		path_rect(&p, 22, 22, 2, 2)
 		fill_path(c, &p, paint_color({1, 1, 1, 1}))
-		flush(c)
+		renderer_flush(&tg.renderer, c)
 		want := proc(x, y: int) -> f32 {
 			if x >= 22 && y >= 22 {
 				return 1
@@ -128,12 +131,12 @@ test_clip_path_across_flush :: proc(t: ^testing.T) {
 	clip_polygon(&p, tri[:])
 	clip_path(c, &p)
 	clear_rect(c, 0, 0, W, H, {0, 0, 0, 1})
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	clear_rect(c, 0, 0, W, H, {0, 0, 0, 1})
 	path_reset(&p)
 	path_rect(&p, 0, 0, W, H)
 	fill_path(c, &p, paint_color({1, 1, 1, 1}))
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	restore(c)
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		tri := CLIP_TRI
@@ -153,7 +156,7 @@ test_clip_path_lifetimes :: proc(t: ^testing.T) {
 	clip_open(&tg, W, H)
 	defer clip_close(&tg)
 	c := &tg.canvas
-	c.backend.transient_by_lifetime = false
+	c.target.transient_by_lifetime = false
 	p: Path
 	path_init(&p)
 	defer path_destroy(&p)
@@ -172,7 +175,7 @@ test_clip_path_lifetimes :: proc(t: ^testing.T) {
 		restore(c)
 	}
 	restore(c)
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	testing.expectf(t, len(c.clip_pool) == 2, "%d clip images for 7 clips", len(c.clip_pool))
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		outer := [4]Vec2{{0, 0.5}, {20.5, 0.5}, {20.5, 24}, {0, 24}}
@@ -228,7 +231,7 @@ test_clip_path_in_turn :: proc(t: ^testing.T) {
 		}
 		restore(c)
 	}
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		rect := CLIP_RECT
 		a := [4]Vec2{{0, 7}, {24, 7}, {24, 9}, {0, 9}}
@@ -261,7 +264,7 @@ test_clip_path_whole_pixels :: proc(t: ^testing.T) {
 	path_rect(&p, 0, 0, W, H)
 	fill_path(c, &p, paint_color({1, 1, 1, 1}))
 	restore(c)
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	testing.expectf(t, len(c.clip_pool) == 0, "%d clip images for a whole-pixel rectangle", len(c.clip_pool))
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		return 1 if x >= 3 && x < 13 && y >= 3 && y < 11 else 0
@@ -297,7 +300,7 @@ test_clip_path_image :: proc(t: ^testing.T) {
 	path_rect(&p, 0, 0, W, H)
 	fill_path(c, &p, paint_image(img, 0, 0, W, H, 0))
 	restore(c)
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		tri := CLIP_TRI
 		return pixel_area(tri[:], x, y)
@@ -329,7 +332,7 @@ test_clip_path_rect :: proc(t: ^testing.T) {
 		path_rect(&p, 0, 0, W, H)
 		fill_path(c, &p, paint_color({1, 1, 1, 1}))
 		restore(c)
-		flush(c)
+		renderer_flush(&tg.renderer, c)
 		testing.expectf(t, len(c.clip_pool) == 0, "%d clip images for a rectangle", len(c.clip_pool))
 		worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 			rect := CLIP_RECT
@@ -368,7 +371,7 @@ test_clip_path_image_scaled :: proc(t: ^testing.T) {
 	path_rect(&p, -0.5, -0.25, 25, 25)
 	fill_path(c, &p, paint_image(img, -0.5, -0.25, 25, 25, 0))
 	restore(c)
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		tri := CLIP_TRI
 		return pixel_area(tri[:], x, y)
@@ -399,7 +402,7 @@ test_clip_path_layer_whole :: proc(t: ^testing.T) {
 	fill_path(c, &p, paint_color({1, 1, 1, 1}))
 	layer_pop(c)
 	restore(c)
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	inside, outside := clip_px(&tg, 8, 12), clip_px(&tg, 6, 12)
 	testing.expectf(t, inside.r > 0.3, "the blur inside the clip is %v", inside.r)
 	testing.expectf(t, outside.r == 0, "outside the clip is %v", outside.r)
@@ -426,7 +429,7 @@ test_clip_path_covering :: proc(t: ^testing.T) {
 	path_rect(&p, 2.5, 2.5, 6, 6)
 	fill_path(c, &p, paint_color({1, 1, 1, 1}))
 	restore(c)
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	testing.expectf(t, len(c.clip_pool) == 0, "%d clip images for a covering clip", len(c.clip_pool))
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		sq := [4]Vec2{{2.5, 2.5}, {8.5, 2.5}, {8.5, 8.5}, {2.5, 8.5}}

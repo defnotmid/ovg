@@ -278,7 +278,10 @@ test_text_layout_path :: proc(t: ^testing.T) {
 	software_backend_init(&sw)
 	defer software_backend_destroy(&sw)
 	c: Canvas
-	canvas_init(&c, software_backend(&sw))
+	r: Renderer
+	renderer_init(&r, software_backend(&sw))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	fonts: Font_Collection
 	font_collection_init(&fonts)
@@ -293,8 +296,8 @@ test_text_layout_path :: proc(t: ^testing.T) {
 	text_layout_path(&l, &p)
 	testing.expect(t, !path_is_empty(&p))
 
-	draw :: proc(c: ^Canvas, sw: ^Software_Backend) -> []u8 {
-		flush(c)
+	draw :: proc(r: ^Renderer, c: ^Canvas, sw: ^Software_Backend) -> []u8 {
+		renderer_flush(r, c)
 		return slice_clone(sw.pixels)
 	}
 	set_size(&c, 120, 100)
@@ -302,7 +305,7 @@ test_text_layout_path :: proc(t: ^testing.T) {
 	for run in l.runs {
 		fill_glyph_outlines(&c, text_layout_font(&l, run), l.glyphs[run.first:][:run.count], run.em, paint_color(BLACK), &scratch)
 	}
-	drawn := draw(&c, &sw)
+	drawn := draw(&r, &c, &sw)
 	defer delete(drawn)
 	// The glyphs draw as shapes: the path as one shape covers the same
 	// pixels (up to rounding: its shape units differ).
@@ -311,7 +314,7 @@ test_text_layout_path :: proc(t: ^testing.T) {
 	testing.expect(t, built)
 	defer shape_destroy(&whole)
 	fill_shape(&c, &whole, paint_color(BLACK))
-	as_path := draw(&c, &sw)
+	as_path := draw(&r, &c, &sw)
 	defer delete(as_path)
 	worst := 0
 	for v, k in drawn {

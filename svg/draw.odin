@@ -49,9 +49,20 @@ Renderer :: struct {
 	limited:     bit_set[vg.Limit],
 }
 
+// The keys of shared bitmaps (renderer_bind with `shared`): the top bit
+// set, apart from a caller's own keys (counters), then the document's
+// serial and the bitmap's index. Lottie's set the next bit too.
+SVG_BITMAP_KEYS :: u64(1) << 63
+
 // Makes the canvas images of `doc`'s bitmaps for drawing it on `c`,
-// releasing those of the document bound before.
-renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document) {
+// releasing those of the document bound before. They are the canvas's own
+// images, which renderer_unbind frees, unless `shared`: then they are keyed
+// images (vg.create_image_shared) that every canvas of a vg.Renderer
+// naming the document shares, one backing each, freed with that renderer
+// (vg.renderer_destroy). Share only where the document lives as long as
+// the renderer (one renderer per render, its documents loaded first): a
+// backend that reads images from memory draws the document's own pixels.
+renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document, shared := false) {
 	// What this puts on the temp allocator goes when it returns.
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	renderer_unbind(r, c)
@@ -64,12 +75,19 @@ renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document) {
 	}
 	for &b, i in doc.bitmaps {
 		src := vg.image_source_rgba(b.pixels, b.width, b.height)
-		// Shared by pixel address: players of several recording canvases
-		// share one texture.
-		key := u64(uintptr(raw_data(b.pixels)))
+		if !shared {
+			r.images[i][0], _ = vg.create_image(c, src)
+			if pixelated[i] {
+				r.images[i][1], _ = vg.create_image(c, src, {.Nearest})
+			}
+			continue
+		}
+		// One backing for the bitmap; the pixelated view is its alias with
+		// nearest sampling.
+		key := SVG_BITMAP_KEYS | doc.serial << 24 | u64(i)
 		r.images[i][0], _ = vg.create_image_shared(c, src, key, stable = true)
 		if pixelated[i] {
-			r.images[i][1], _ = vg.create_image_shared(c, src, key ~ 1, stable = true, flags = {.Nearest})
+			r.images[i][1], _ = vg.create_image_shared(c, src, key, stable = true, flags = {.Nearest})
 		}
 	}
 }

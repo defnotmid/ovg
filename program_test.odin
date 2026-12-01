@@ -63,7 +63,10 @@ test_program_channel_sizes :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 4, 4)
 	sizes: [PROGRAM_MAX_CHANNELS][2]int
@@ -72,7 +75,7 @@ test_program_channel_sizes :: proc(t: ^testing.T) {
 	tall, _ := create_image_empty(&c, 1, 5, .RGBA16F)
 	dst, _ := create_image_empty(&c, 2, 2, .RGBA8, {.Premultiplied})
 	run_program(&c, prog, dst, nil, {wide, {}, tall})
-	flush(&c)
+	renderer_flush(&r, &c)
 	testing.expect_value(t, sizes, [PROGRAM_MAX_CHANNELS][2]int{{3, 2}, {}, {1, 5}, {}})
 }
 
@@ -82,7 +85,10 @@ test_run_program_software :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 4, 4)
 
@@ -98,8 +104,8 @@ test_run_program_software :: proc(t: ^testing.T) {
 	// The block is copied at record time.
 	block[0] = 0
 	testing.expect_value(t, run_program(&c, prog, dst, nil, {dst}), Error.Unsupported_Operation)
-	flush(&c)
-	e := image_store_get(&c.images, dst)
+	renderer_flush(&r, &c)
+	e, _ := image_store_get(&r.images, dst)
 	testing.expect_value(t, e.image.pixels[0], u8(63))
 	testing.expect_value(t, e.image.pixels[1], u8(200))
 	testing.expect_value(t, e.image.pixels[2], u8(255))
@@ -108,7 +114,7 @@ test_run_program_software :: proc(t: ^testing.T) {
 	// Opaque forces alpha to 1; unbound channels read transparent black.
 	block[0] = 0.25
 	run_program(&c, prog, dst, mem.ptr_to_bytes(&block), nil, {.Opaque})
-	flush(&c)
+	renderer_flush(&r, &c)
 	testing.expect_value(t, e.image.pixels[1], u8(0))
 	testing.expect_value(t, e.image.pixels[3], u8(255))
 
@@ -119,8 +125,8 @@ test_run_program_software :: proc(t: ^testing.T) {
 	block[0] = 3
 	testing.expect_value(t, run_program(&c, prog, hdr, mem.ptr_to_bytes(&block), {src}), Error.None)
 	testing.expect_value(t, run_program(&c, prog, hdr2, mem.ptr_to_bytes(&block), {hdr}), Error.None)
-	flush(&c)
-	texels, rerr := read_image(&c, hdr2, context.temp_allocator)
+	renderer_flush(&r, &c)
+	texels, rerr := renderer_read_image(&r, hdr2, context.temp_allocator)
 	testing.expect_value(t, rerr, Error.None)
 	testing.expect_value(t, len(texels), 2 * 2 * 8)
 	px := (^[4]f16)(&texels[8])^
@@ -136,11 +142,20 @@ test_program_unsupported :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
-	// No CPU program: the software backend can't run it.
-	_, err := create_program(&c, {spirv = {1, 2, 3, 4}})
-	testing.expect_value(t, err, Error.Unsupported_Operation)
+	set_size(&c, 4, 4)
+	// No CPU program: the software backend can't run it, which the frame's
+	// render reports.
+	id, err := create_program(&c, {spirv = {1, 2, 3, 4}})
+	testing.expect_value(t, err, Error.None)
+	failures: [dynamic]Render_Failure
+	defer delete(failures)
+	testing.expect_value(t, renderer_flush(&r, &c, 0, &failures), Error.Unsupported_Operation)
+	testing.expect(t, len(failures) == 1 && failures[0].program == id)
 }
 
 // Fills the target with the colour `user` points at.
@@ -153,21 +168,31 @@ test_program_fill :: proc(user: rawptr, uniforms: []u8, width, height: int, out:
 	}
 }
 
-// Programs on a recording canvas: a frame renders the same twice, and a
-// deleted program's backend program goes with it (its key index reused).
+// The first pixel of image `id` as last drawn.
+@(private = "file")
+first_pixel :: proc(r: ^Renderer, id: Image_Id) -> [4]u8 {
+	src, ok := renderer_image_pixels(r, id)
+	if !ok || len(src.data) < 4 {
+		return {}
+	}
+	return {src.data[0], src.data[1], src.data[2], src.data[3]}
+}
+
+// Programs in taken frames: a frame applied once draws the same twice, and
+// a deleted program's backend program goes with it (its slot reused).
 @(test)
-test_program_recording :: proc(t: ^testing.T) {
+test_program_taken :: proc(t: ^testing.T) {
 	b: Software_Backend
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
-	p: Player
-	player_init(&p, software_backend(&b))
-	defer player_destroy(&p)
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
 	rc: Canvas
-	canvas_init_recording(&rc)
+	canvas_init(&rc, renderer_target(&r))
 	defer canvas_destroy(&rc)
-	rec: Recorded_Frame
-	defer recorded_frame_destroy(&rec)
+	rec: Frame
+	defer frame_destroy(&rec)
 	set_size(&rc, 4, 4)
 
 	red, green := [4]u8{255, 0, 0, 255}, [4]u8{0, 255, 0, 255}
@@ -176,24 +201,23 @@ test_program_recording :: proc(t: ^testing.T) {
 	dst, _ := create_image_empty(&rc, 2, 2, .RGBA8, {.Premultiplied})
 	run_program(&rc, g, dst, nil)
 	canvas_take(&rc, &rec)
-	player_apply(&p, &rec)
+	renderer_apply(&r, &rec)
 	for _ in 0 ..< 2 {
-		player_render(&p, &rec)
-		testing.expect_value(t, (^[4]u8)(&image_store_get(&p.images, dst).image.pixels[0])^, green)
+		renderer_draw(&r, &rec)
+		testing.expect_value(t, first_pixel(&r, dst), green)
 	}
 
 	delete_program(&rc, a)
 	canvas_take(&rc, &rec)
-	player_apply(&p, &rec)
-	testing.expect_value(t, p.programs[a.key.idx], Backend_Program{})
+	renderer_apply(&r, &rec)
+	testing.expect_value(t, renderer_program(&r, a), Backend_Program{})
 	// The freed key index serves the next program.
 	again, _ := create_program(&rc, {cpu = test_program_fill, cpu_user = &red})
 	testing.expect_value(t, again.key.idx, a.key.idx)
 	run_program(&rc, again, dst, nil)
 	canvas_take(&rc, &rec)
-	player_apply(&p, &rec)
-	player_render(&p, &rec)
-	testing.expect_value(t, (^[4]u8)(&image_store_get(&p.images, dst).image.pixels[0])^, red)
+	renderer_render(&r, &rec)
+	testing.expect_value(t, first_pixel(&r, dst), red)
 }
 
 @(private = "file")
@@ -212,7 +236,8 @@ External_Probe :: struct {
 test_external_probe :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
 	probe := (^External_Probe)(user)
 	probe.images = images
-	pixels := image_store_get(images, probe.image).image.pixels
+	e, _ := image_store_get(images, probe.image)
+	pixels := e.image.pixels
 	probe.seen = (^[4]u8)(&pixels[0])^
 	probe.calls += 1
 	probe.gpu = gpu
@@ -222,7 +247,7 @@ test_external_probe :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
 }
 
 // An external run sees what the commands before it made, and the commands
-// after it see its output, live and in recorded frames (every render).
+// after it see its output, flushed and in taken frames (every draw).
 @(test)
 test_run_external :: proc(t: ^testing.T) {
 	b: Software_Backend
@@ -242,35 +267,36 @@ test_run_external :: proc(t: ^testing.T) {
 	}
 
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	live := External_Probe{gpu = &b}
 	record(&c, &live, &red)
-	flush(&c)
+	renderer_flush(&r, &c)
 	testing.expect_value(t, live.calls, 1)
 	testing.expect_value(t, live.seen, red)
 	testing.expect_value(t, live.gpu, nil)
-	testing.expect_value(t, live.images, &c.images)
+	testing.expect_value(t, live.images, &r.images)
 	testing.expect_value(t, (^[4]u8)(&b.pixels[(2 * 4 + 1) * 4])^, blue)
 
-	p: Player
-	player_init(&p, software_backend(&b))
-	defer player_destroy(&p)
+	// A second canvas's frame, taken, applied once and drawn twice.
 	rc: Canvas
-	canvas_init_recording(&rc)
+	canvas_init(&rc, renderer_target(&r))
 	defer canvas_destroy(&rc)
-	rec: Recorded_Frame
-	defer recorded_frame_destroy(&rec)
+	rec: Frame
+	defer frame_destroy(&rec)
 	played: External_Probe
 	record(&rc, &played, &red)
 	canvas_take(&rc, &rec)
-	player_apply(&p, &rec)
+	renderer_apply(&r, &rec)
 	for i in 1 ..= 2 {
 		(^[4]u8)(&b.pixels[(2 * 4 + 1) * 4])^ = {}
-		player_render(&p, &rec)
+		renderer_draw(&r, &rec)
 		testing.expect_value(t, played.calls, i)
 		testing.expect_value(t, played.seen, red)
-		testing.expect_value(t, played.images, &p.images)
+		testing.expect_value(t, played.images, &r.images)
 		testing.expect_value(t, (^[4]u8)(&b.pixels[(2 * 4 + 1) * 4])^, blue)
 	}
 }

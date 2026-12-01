@@ -1,5 +1,5 @@
 // Benchmarks the CPU side of ovg on generated workloads (no third-party
-// files): parsing, then recording warm frames on a recording canvas (no
+// files): parsing, then recording warm frames, taken and not rendered (no
 // rasterization), with the allocations each warm frame makes, heap and
 // temp allocator counted apart, and the frame's size.
 //
@@ -44,7 +44,7 @@ Bench :: struct {
 	canvas:  vg.Canvas,
 	// The glyph outlines' scratch path.
 	scratch: vg.Path,
-	frame:   vg.Recorded_Frame,
+	frame:   vg.Frame,
 	fonts:   vg.Font_Collection,
 	results: [dynamic]Result,
 }
@@ -72,7 +72,8 @@ main :: proc() {
 			os.exit(2)
 		}
 	}
-	vg.canvas_init_recording(&b.canvas)
+	// No renderer: frames are taken and dropped (record cost only).
+	vg.canvas_init(&b.canvas, vg.Target{owner = 1})
 	vg.path_init(&b.scratch)
 	vg.font_collection_init(&b.fonts)
 
@@ -94,7 +95,7 @@ main :: proc() {
 		}
 	}
 
-	fmt.printfln("%d warm frames each (recording canvas, no rasterization)\n", b.frames)
+	fmt.printfln("%d warm frames each (taken, not rendered)\n", b.frames)
 	fmt.printfln("%-14s %9s %9s %9s %9s %9s %9s %9s %9s %8s %8s", "workload", "parse ms", "frame ms", "allocs", "KiB", "temp", "temp KiB", "commands", "cmd KiB", "shapes", "img ops")
 	// Odin pads numbers given a width with zeros: format them first.
 	f :: proc(v: f64, decimals := 1) -> string {

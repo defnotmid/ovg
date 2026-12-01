@@ -317,7 +317,7 @@ clip_seal :: proc(c: ^Canvas) {
 		img.free_at = -1
 	}
 	image_of := make([]Image_Id, n, context.temp_allocator)
-	again := !c.backend.transient_by_lifetime
+	again := !c.target.transient_by_lifetime
 	// By first reader, then index: a parent before its children.
 	by_first := make([dynamic][2]int, 0, n, context.temp_allocator)
 	for k in 0 ..< n {

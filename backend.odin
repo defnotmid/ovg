@@ -6,10 +6,11 @@ import cv "deps:ocurves"
 
 // Renderer contract and the types that cross the canvas -> backend boundary.
 //
-// A backend is a `Backend` value: a data pointer plus procedures. The canvas
-// records a frame's `Command`s, paints and shape instances and hands them to
-// `render` on `flush`. Images live in the canvas-owned `Image_Store`, which calls back
-// into the backend to allocate, upload and free them.
+// A backend is a `Backend` value: a data pointer plus procedures. A canvas
+// records a frame's `Command`s, paints and shape instances and logs its
+// image and program work; a `Renderer` applies that work through the
+// backend's procedures, its images living in the renderer's `Image_Store`,
+// and hands the frame to `render` (`Backend_Frame`).
 
 Error :: enum u8 {
 	None,
@@ -426,8 +427,8 @@ Command :: struct {
 	clip_image:          Image_Id,
 }
 
-// Everything one `flush` hands to the backend.
-Frame :: struct {
+// What a backend reads of a frame (renderer_draw).
+Backend_Frame :: struct {
 	// Paint rows as the shaders read them (pack_paint_row).
 	paints:    [][5][4]f32,
 	draw_states: []Draw_State,
@@ -438,6 +439,8 @@ Frame :: struct {
 	// they index (`Cmd_Filter_Image.filter`, `Cmd_Run_Program.run`).
 	filters:   []Image_Filter,
 	runs:      []Program_Run,
+	// Each run's backend program (the renderer's, for Program_Run.program).
+	programs:  []Backend_Program,
 	shapes:    []Shape_Instance,
 	// The words of the shapes built this frame (`Shape_Instance.words`):
 	// fills' pieces (cv.pieces_append), the same whichever backend draws
@@ -473,7 +476,7 @@ Screenshot :: struct {
 Backend :: struct {
 	data:         rawptr,
 	set_size:     proc(data: rawptr, width, height: u32, dpi: f32),
-	render:       proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Frame),
+	render:       proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame),
 	alloc_image:  proc(data: rawptr, info: Image_Info) -> (Backend_Image, Error),
 	update_image: proc(data: rawptr, image: ^Backend_Image, info: Image_Info, src: Image_Source, x, y: u32) -> Error,
 	delete_image: proc(data: rawptr, image: Backend_Image, id: Image_Id),
@@ -482,7 +485,7 @@ Backend :: struct {
 	// unsupported.
 	read_image:   proc(data: rawptr, image: Backend_Image, info: Image_Info, allocator: mem.Allocator) -> ([]u8, Error),
 	// Images are read from memory as stored (`Backend_Image.pixels`): a
-	// player borrows stable shared pixels instead of copying them.
+	// renderer borrows a keyed image's stable pixels instead of copying them.
 	memory_images: bool,
 	// `.Transient` images whose uses in a render don't overlap share
 	// memory (the software backend lends each its bytes by lifetime), so

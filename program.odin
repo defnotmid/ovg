@@ -8,12 +8,12 @@ import "deps:oksl"
 // program's inputs are oksl's bound images, so a host passes them straight
 // to oksl.run.
 //
-// A run is a recorded command executed in order at flush: the target image
-// is cleared, then every pixel is shaded from a uniform block (copied into
-// the frame) and up to PROGRAM_MAX_CHANNELS input images. The result is
-// premultiplied RGBA, so draw it with an image paint flagged Premultiplied.
-// An RGBA16F target keeps the program's values unclamped (feedback buffers
-// read back by later runs).
+// A run is a recorded command executed in order when the frame renders: the
+// target image is cleared, then every pixel is shaded from a uniform block
+// (copied into the frame) and up to PROGRAM_MAX_CHANNELS input images. The
+// result is premultiplied RGBA, so draw it with an image paint flagged
+// Premultiplied. An RGBA16F target keeps the program's values unclamped
+// (feedback buffers read back by later runs).
 //
 // The GPU backend (gpu/, on oplat) takes the fragment shader alone
 // (`spirv`, `msl`), compiled with oksl's .Oplat layout, whose fixed rule
@@ -70,8 +70,16 @@ Backend_Program :: struct {
 	user:   rawptr,
 }
 
+// A canvas's program: its key carries the canvas's owner index and the
+// program's slot, as an Image_Id's does.
 Program_Id :: struct {
 	key: Key,
+}
+
+// What a canvas knows of one of its programs while it records.
+@(private)
+Program_Record :: struct {
+	num_samplers: int,
 }
 
 program_id_valid :: #force_inline proc "contextless" (id: Program_Id) -> bool {
@@ -89,9 +97,10 @@ Cmd_Run_Program :: struct {
 	run: u32,
 }
 
-// A program run (`run_program`): one row of `Frame.runs`.
+// A program run (`run_program`): one row of `Frame.runs`; its backend
+// program is Backend_Frame.programs[run].
 Program_Run :: struct {
-	program:  Backend_Program,
+	program:  Program_Id,
 	target:   Image_Id,
 	// The uniform block: a range of `Frame.bytes`.
 	uniforms: Range,
@@ -99,53 +108,115 @@ Program_Run :: struct {
 	flags:    Program_Flags,
 }
 
-// A program registered on a recording canvas, for the player to create.
-// The desc's blobs must stay alive until the frame is played.
+// A program registered (or deleted) on a canvas, for the renderer to make:
+// its desc with the code it carries copied into the frame's
+// program_bytes (the ranges), so the caller's blobs need only live through
+// create_program.
 Program_Op :: struct {
-	key:    Key,
-	desc:   Program_Desc,
-	// The program was deleted: the player frees its backend program.
-	delete: bool,
+	key:         Key,
+	desc:        Program_Desc,
+	spirv:       Range,
+	msl:         Range,
+	// Entry point names, each with its NUL; empty for "main".
+	spirv_entry: Range,
+	msl_entry:   Range,
+	// The program was deleted: the renderer frees its backend program (or
+	// drops the canvas's name for a shared one).
+	delete:      bool,
+	// A shared program (create_program_shared), one backend program per
+	// `shared_key` in the renderer.
+	shared:      bool,
+	shared_key:  u64,
 }
 
-// Registers a program with the backend. `.Unsupported_Operation` when the
-// backend can't run custom programs (or got no code it understands). On a
-// recording canvas the player registers it with its backend (where errors
-// leave the program's runs out), so the desc's blobs must outlive the
-// frames recorded with it.
+// Op `op`'s desc, its code in frame `f`'s program_bytes.
+@(private)
+program_op_desc :: proc(f: ^Frame, op: Program_Op) -> Program_Desc {
+	d := op.desc
+	bytes :: proc(f: ^Frame, r: Range) -> []u8 {
+		return f.program_bytes[r.start:][:r.count] if r.count > 0 else nil
+	}
+	name :: proc(f: ^Frame, r: Range) -> cstring {
+		return cstring(&f.program_bytes[r.start]) if r.count > 0 else nil
+	}
+	d.spirv, d.msl = bytes(f, op.spirv), bytes(f, op.msl)
+	d.spirv_entry, d.msl_entry = name(f, op.spirv_entry), name(f, op.msl_entry)
+	return d
+}
+
+// Registers a program. `.Unsupported_Operation` when the renderer's
+// backend can't run custom programs. The renderer makes its backend program
+// when the frame is applied; one it can't make there is reported by the
+// render, and its runs draw nothing. The desc's code is copied, so it need
+// only live through this call.
 create_program :: proc(c: ^Canvas, desc: Program_Desc) -> (Program_Id, Error) {
+	return program_log(c, desc, 0, false)
+}
+
+// A program every canvas of a renderer registering `key` shares: the first
+// frame naming the key makes one backend program, which the others' ids
+// name, and it lives as long as the renderer. A key names one program for
+// the renderer's life, so the first registration's code, `cpu` and
+// `cpu_user` stay: share only programs whose CPU side lives as long as the
+// renderer (not a builder's data). delete_program drops only the canvas's
+// name for it.
+create_program_shared :: proc(c: ^Canvas, desc: Program_Desc, key: u64) -> (Program_Id, Error) {
+	return program_log(c, desc, key, true)
+}
+
+@(private = "file")
+program_log :: proc(c: ^Canvas, desc: Program_Desc, shared_key: u64, shared: bool) -> (Program_Id, Error) {
 	if desc.num_samplers < 0 || desc.num_samplers > PROGRAM_MAX_CHANNELS || desc.uniform_size < 0 {
 		return {}, .General
 	}
-	if c.images.recording {
-		// The run commands carry the key index as their program handle.
-		key := slot_map_insert(&c.programs, Backend_Program{})
-		slot_map_get(&c.programs, key).handle = key.idx
-		append(&c.program_ops, Program_Op{key = key, desc = desc})
-		return {key}, nil
-	}
-	if c.backend.create_program == nil {
+	if !c.target.programs {
 		return {}, .Unsupported_Operation
 	}
-	p, err := c.backend.create_program(c.backend.data, desc)
-	if err != nil {
-		return {}, err
+	keep :: proc(c: ^Canvas, b: []u8) -> Range {
+		r := Range{u32(len(c.program_bytes)), u32(len(b))}
+		append(&c.program_bytes, ..b)
+		return r
 	}
-	return {slot_map_insert(&c.programs, p)}, nil
+	keep_name :: proc(c: ^Canvas, n: cstring) -> Range {
+		if n == nil {
+			return {}
+		}
+		r := keep(c, transmute([]u8)string(n))
+		append(&c.program_bytes, 0)
+		r.count += 1
+		return r
+	}
+	slot := slot_map_insert(&c.programs, Program_Record{num_samplers = desc.num_samplers})
+	key := Key{c.target.owner << 16 | slot.idx, slot.gen}
+	assert(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS programs alive")
+	op := Program_Op{key = key, desc = desc, shared = shared, shared_key = shared_key}
+	op.desc.spirv, op.desc.msl, op.desc.spirv_entry, op.desc.msl_entry = nil, nil, nil, nil
+	op.spirv, op.msl = keep(c, desc.spirv), keep(c, desc.msl)
+	op.spirv_entry, op.msl_entry = keep_name(c, desc.spirv_entry), keep_name(c, desc.msl_entry)
+	append(&c.program_ops, op)
+	return {key}, nil
 }
 
-// Frees a program. Commands already recorded with it must be flushed (on a
-// recording canvas: taken) first.
+// The program's record on this canvas, nil for another canvas's or a
+// deleted one.
+@(private)
+program_record :: proc(c: ^Canvas, id: Program_Id) -> ^Program_Record {
+	if id.key.idx >> 16 != c.target.owner {
+		return nil
+	}
+	return slot_map_get(&c.programs, {id.key.idx & (IMAGE_SLOTS - 1), id.key.gen})
+}
+
+// Frees a program once the frames recorded with it have rendered: the
+// renderer frees its backend program when this frame is applied.
 delete_program :: proc(c: ^Canvas, id: Program_Id) {
-	p, ok := slot_map_remove(&c.programs, id.key)
-	if !ok {
+	if id.key.idx >> 16 != c.target.owner {
 		return
 	}
-	if c.images.recording {
-		append(&c.program_ops, Program_Op{key = id.key, delete = true})
-	} else if c.backend.delete_program != nil {
-		c.backend.delete_program(c.backend.data, p)
+	if _, ok := slot_map_remove(&c.programs, {id.key.idx & (IMAGE_SLOTS - 1), id.key.gen}); !ok {
+		return
 	}
+	append(&c.program_ops, Program_Op{key = id.key, delete = true})
 }
 
 // Overwrites `target` (an RGBA8 or RGBA16F image) with the program's output when the
@@ -154,11 +225,10 @@ delete_program :: proc(c: ^Canvas, id: Program_Id) {
 // target. Transforms, scissor and the current render target do not apply.
 @(private)
 rec_run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
-	p := slot_map_get(&c.programs, id.key)
-	if p == nil {
+	if program_record(c, id) == nil {
 		return .General
 	}
-	info, ok := image_store_info(&c.images, target)
+	info, ok := image_table_info(&c.images, target)
 	if !ok {
 		return .Image_Id_Not_Found
 	}
@@ -172,7 +242,7 @@ rec_run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: 
 		}
 	}
 	cmd := Program_Run {
-		program = p^,
+		program = id,
 		target  = target,
 		flags   = flags,
 	}
@@ -194,10 +264,9 @@ rec_run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: 
 // backend's handle for the frame's GPU work (gpu/: the `^gpu.Recorder`,
 // outside any pass, after a barrier from ovg's work); nil on the software
 // backend.
-// `images` is the store the frame's images live in: the canvas's, or the
-// player's when a recorded frame plays (`image_store_info`,
-// `image_store_get(..).image.pixels` on the software backend,
-// `ovg/gpu.image_store_texture`).
+// `images` is the renderer's store the frame's images live in
+// (`image_store_info`, `image_store_get(..).image.pixels` on the software
+// backend, `ovg/gpu.image_store_texture`).
 External_Proc :: #type proc(user: rawptr, gpu: rawptr, images: ^Image_Store)
 
 // Calls `fn(user, gpu, images)`.
@@ -214,9 +283,8 @@ Cmd_Run_External :: struct {
 // neither tracks them nor bounds layers by them, and layer stand-ins don't
 // apply. On gpu/ `fn` records into the recorder it gets, without
 // submitting it, and orders its own work with barriers; ovg puts a barrier
-// before it and after it. On a
-// recording canvas `user` must stay valid until the frame is played, and
-// every `player_render` of the frame calls `fn` again.
+// before it and after it. `user` must stay valid until the frame has
+// rendered, and every renderer_draw of the frame calls `fn` again.
 @(private)
 rec_run_external :: proc(c: ^Canvas, fn: External_Proc, user: rawptr) {
 	if fn != nil {
@@ -224,18 +292,7 @@ rec_run_external :: proc(c: ^Canvas, fn: External_Proc, user: rawptr) {
 	}
 }
 
-frame_bytes :: #force_inline proc "contextless" (f: Frame, r: Range) -> []u8 {
+frame_bytes :: #force_inline proc "contextless" (f: Backend_Frame, r: Range) -> []u8 {
 	return f.bytes[r.start:][:r.count]
 }
 
-@(private)
-programs_destroy :: proc(c: ^Canvas) {
-	if !c.images.recording && c.backend.delete_program != nil {
-		for &s in c.programs.slots {
-			if s.occupied {
-				c.backend.delete_program(c.backend.data, s.value)
-			}
-		}
-	}
-	slot_map_destroy(&c.programs)
-}

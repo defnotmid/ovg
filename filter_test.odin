@@ -9,19 +9,22 @@ import "core:testing"
 @(private = "file")
 Fx :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 }
 
 @(private = "file")
 fx_open :: proc(s: ^Fx) {
 	software_backend_init(&s.backend)
-	canvas_init(&s.canvas, software_backend(&s.backend))
+	renderer_init(&s.renderer, software_backend(&s.backend))
+	canvas_init(&s.canvas, renderer_target(&s.renderer))
 	set_size(&s.canvas, 4, 4)
 }
 
 @(private = "file")
 fx_close :: proc(s: ^Fx) {
 	canvas_destroy(&s.canvas)
+	renderer_destroy(&s.renderer)
 	software_backend_destroy(&s.backend)
 }
 
@@ -35,7 +38,8 @@ pixel_image :: proc(s: ^Fx, px: [4]u8) -> Image_Id {
 
 @(private = "file")
 pixel_of :: proc(s: ^Fx, id: Image_Id) -> [4]u8 {
-	p := image_store_get(&s.canvas.images, id).image.pixels
+	src, _ := renderer_image_pixels(&s.renderer, id)
+	p := src.data
 	return {p[0], p[1], p[2], p[3]}
 }
 
@@ -54,7 +58,7 @@ run_filter :: proc(s: ^Fx, filter: Image_Filter, src: [4]u8) -> [4]u8 {
 	a := pixel_image(s, src)
 	dst := pixel_image(s, {})
 	filter_image(&s.canvas, dst, filter, a)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	return pixel_of(s, dst)
 }
 
@@ -171,7 +175,7 @@ test_filter_aliasing :: proc(t: ^testing.T) {
 	b := pixel_image(&s, {77, 153, 230, 255})
 	// Blend in place onto the backdrop.
 	filter_image(&s.canvas, b, Blend{.Multiply, b}, a)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect(t, near(pixel_of(&s, b), {62, 61, 46, 255}))
 }
 
@@ -186,19 +190,20 @@ test_filter_blur :: proc(t: ^testing.T) {
 	for k in 0 ..< 4 {px[at(8, 8) + k] = 255}
 	src, _ := create_image(&s.canvas, image_source_rgba(px[:], W, W), {.Premultiplied})
 	read :: proc(s: ^Fx, id: Image_Id, x, y: int) -> u8 {
-		return image_store_get(&s.canvas.images, id).image.pixels[at(x, y) + 3]
+		src, _ := renderer_image_pixels(&s.renderer, id)
+		return src.data[at(x, y) + 3]
 	}
 
 	// Sigma 0 copies.
 	dst, _ := create_image_empty(&s.canvas, W, W, .RGBA8, {.Premultiplied})
 	filter_image(&s.canvas, dst, Gaussian_Blur{0}, src)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, read(&s, dst, 8, 8), 255)
 	testing.expect_value(t, read(&s, dst, 9, 8), 0)
 
 	// Horizontal only: the row spreads, the column doesn't.
 	filter_image(&s.canvas, dst, Blur_XY{2, 0, .Transparent}, src)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect(t, read(&s, dst, 10, 8) > 0)
 	testing.expect_value(t, read(&s, dst, 8, 10), 0)
 	testing.expect_value(t, read(&s, dst, 6, 8), read(&s, dst, 10, 8))
@@ -206,7 +211,7 @@ test_filter_blur :: proc(t: ^testing.T) {
 	// Isotropic: symmetric, and the weights sum to one (the dot keeps its
 	// energy within rounding).
 	filter_image(&s.canvas, dst, Gaussian_Blur{1.5}, src)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, read(&s, dst, 8, 6), read(&s, dst, 6, 8))
 	total := 0
 	for y in 0 ..< W {
@@ -221,10 +226,10 @@ test_filter_blur :: proc(t: ^testing.T) {
 	full: [W * W * 4]u8 = 255
 	solid, _ := create_image(&s.canvas, image_source_rgba(full[:], W, W), {.Premultiplied})
 	filter_image(&s.canvas, dst, Blur_XY{2, 2, .Clamp}, solid)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, read(&s, dst, 0, 0), 255)
 	filter_image(&s.canvas, dst, Gaussian_Blur{2}, solid)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect(t, read(&s, dst, 0, 0) < 200)
 	testing.expect_value(t, read(&s, dst, 8, 8), 255)
 }
@@ -233,7 +238,8 @@ test_filter_blur :: proc(t: ^testing.T) {
 test_gradient_spread :: proc(t: ^testing.T) {
 	s: Fx
 	software_backend_init(&s.backend)
-	canvas_init(&s.canvas, software_backend(&s.backend))
+	renderer_init(&s.renderer, software_backend(&s.backend))
+	canvas_init(&s.canvas, renderer_target(&s.renderer))
 	defer fx_close(&s)
 	set_size(&s.canvas, 40, 1)
 	p: Path
@@ -246,7 +252,7 @@ test_gradient_spread :: proc(t: ^testing.T) {
 		paint.spread = spread
 		paint.anti_alias = false
 		fill_path(&s.canvas, &p, paint)
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 		x := 15 // t = 1.55
 		switch spread {
 		case .Pad:
@@ -262,7 +268,7 @@ test_gradient_spread :: proc(t: ^testing.T) {
 		multi.spread = spread
 		multi.anti_alias = false
 		fill_path(&s.canvas, &p, multi)
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 		x = 17 // t = 1.75
 		switch spread {
 		case .Pad:
@@ -280,7 +286,8 @@ test_gradient_spread :: proc(t: ^testing.T) {
 test_paint_transform :: proc(t: ^testing.T) {
 	s: Fx
 	software_backend_init(&s.backend)
-	canvas_init(&s.canvas, software_backend(&s.backend))
+	renderer_init(&s.renderer, software_backend(&s.backend))
+	canvas_init(&s.canvas, renderer_target(&s.renderer))
 	defer fx_close(&s)
 	set_size(&s.canvas, 40, 1)
 	p: Path
@@ -292,7 +299,7 @@ test_paint_transform :: proc(t: ^testing.T) {
 	paint.transform = transform_scaling(20, 1)
 	paint.anti_alias = false
 	fill_path(&s.canvas, &p, paint)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	r := s.backend.pixels[10 * 4]
 	testing.expectf(t, abs(int(r) - 134) <= 3, "midway %d", r)
 	testing.expect_value(t, s.backend.pixels[30 * 4], 255)
@@ -304,7 +311,7 @@ test_paint_transform :: proc(t: ^testing.T) {
 	ip.transform = transform_translation(20, 0)
 	ip.anti_alias = false
 	fill_path(&s.canvas, &p, ip)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, s.backend.pixels[25 * 4], 255) // red half, moved right
 	testing.expect_value(t, s.backend.pixels[35 * 4 + 2], 255) // blue half
 }
@@ -349,7 +356,7 @@ test_filter_linear_keeps_darks :: proc(t: ^testing.T) {
 		if filtered {
 			layer_pop(c)
 		}
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		px := s.backend.pixels[:W * 4]
 		if !filtered {
 			copy(plain[:], px)
@@ -367,7 +374,10 @@ test_filter_region_layer :: proc(t: ^testing.T) {
 	software_backend_init(&sw)
 	defer software_backend_destroy(&sw)
 	c: Canvas
-	canvas_init(&c, software_backend(&sw))
+	r: Renderer
+	renderer_init(&r, software_backend(&sw))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 64, 64)
 	clear_rect(&c, 0, 0, 64, 64, TRANSPARENT)
@@ -384,7 +394,7 @@ test_filter_region_layer :: proc(t: ^testing.T) {
 	path_rect(&p, 0, 0, 1, 1)
 	fill_path(&c, &p, paint_color(BLACK))
 	layer_pop(&c)
-	flush(&c)
+	renderer_flush(&r, &c)
 	at :: proc(sw: ^Software_Backend, x, y: int) -> u8 {
 		return sw.pixels[(y * 64 + x) * 4 + 3]
 	}
@@ -406,7 +416,10 @@ test_filter_bloom :: proc(t: ^testing.T) {
 		software_backend_init(&sw)
 		defer software_backend_destroy(&sw)
 		c: Canvas
-		canvas_init(&c, software_backend(&sw))
+		r: Renderer
+		renderer_init(&r, software_backend(&sw))
+		defer renderer_destroy(&r)
+		canvas_init(&c, renderer_target(&r))
 		defer canvas_destroy(&c)
 		set_size(&c, SIZE, SIZE)
 		clear_rect(&c, 0, 0, SIZE, SIZE, BLACK)
@@ -423,7 +436,7 @@ test_filter_bloom :: proc(t: ^testing.T) {
 		}
 		fill_path(&c, &p, paint_color(WHITE))
 		layer_pop(&c)
-		flush(&c)
+		renderer_flush(&r, &c)
 		copy(out, sw.pixels)
 	}
 	bloom := [?]Filter_Primitive{{op = .Bloom, in1 = {kind = .Source_Graphic}, threshold = 0.5, intensity = 0.6, std = {6, 6}}}
@@ -492,8 +505,9 @@ test_blend_pixel_matches_filter :: proc(t: ^testing.T) {
 	dst, _ := create_image_empty(c, N, N, .RGBA16F)
 	for mode in Blend_Mode {
 		filter_image(c, dst, Blend{mode, back}, src)
-		flush(c)
-		out := slice.reinterpret([][4]f16, image_store_get(&c.images, dst).image.pixels[:N * N * 8])
+		renderer_flush(&s.renderer, c)
+		dst_px, _ := renderer_image_pixels(&s.renderer, dst)
+		out := slice.reinterpret([][4]f16, dst_px.data[:N * N * 8])
 		bad := 0
 		for y in 0 ..< N {
 			for x in 0 ..< N {

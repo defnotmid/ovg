@@ -48,7 +48,7 @@ gradient_key :: proc(g: Multi_Stop_Gradient) -> u64 {
 	return hash.fnv64a(slice.to_bytes(stops))
 }
 
-gradient_store_lookup_or_add :: proc(s: ^Gradient_Store, g: Multi_Stop_Gradient, images: ^Image_Store) -> (id: Image_Id, err: Error) {
+gradient_store_lookup_or_add :: proc(s: ^Gradient_Store, g: Multi_Stop_Gradient, images: ^Image_Table) -> (id: Image_Id, err: Error) {
 	key := gradient_key(g)
 	if cached, ok := s.prev_frame[key]; ok {
 		delete_key(&s.prev_frame, key)
@@ -64,12 +64,12 @@ gradient_store_lookup_or_add :: proc(s: ^Gradient_Store, g: Multi_Stop_Gradient,
 		id = s.spare[n - 1].id
 		resize(&s.spare, n - 1)
 	} else {
-		id = image_store_alloc(images, {{.Repeat_Y}, GRADIENT_RAMP_WIDTH, 1, .RGBA16F}) or_return
+		id = image_table_alloc(images, {{.Repeat_Y}, GRADIENT_RAMP_WIDTH, 1, .RGBA16F})
 	}
 	ramp: [GRADIENT_RAMP_WIDTH][4]f16
 	gradient_synthesize(g, &ramp)
-	if err = image_store_update(images, id, {.RGBA16F, slice.to_bytes(ramp[:]), GRADIENT_RAMP_WIDTH, 1, 0}, 0, 0); err != nil {
-		image_store_remove(images, id)
+	if err = image_table_update(images, id, {.RGBA16F, slice.to_bytes(ramp[:]), GRADIENT_RAMP_WIDTH, 1, 0}, 0, 0); err != nil {
+		image_table_remove(images, id)
 		return {}, err
 	}
 	s.this_frame[key] = id
@@ -78,14 +78,14 @@ gradient_store_lookup_or_add :: proc(s: ^Gradient_Store, g: Multi_Stop_Gradient,
 
 // Call after every rendered frame: ramps the frame before used and this
 // one didn't become spare, and spares idle too long are freed.
-gradient_store_release_old :: proc(s: ^Gradient_Store, images: ^Image_Store) {
+gradient_store_release_old :: proc(s: ^Gradient_Store, images: ^Image_Table) {
 	kept := 0
 	for sp in s.spare {
 		if sp.idle < SPARE_FRAMES {
 			s.spare[kept] = {sp.id, sp.idle + 1}
 			kept += 1
 		} else {
-			image_store_remove(images, sp.id)
+			image_table_remove(images, sp.id)
 		}
 	}
 	resize(&s.spare, kept)

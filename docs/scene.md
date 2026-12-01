@@ -1061,10 +1061,14 @@ when it goes.
   calls. A caller that shares paints builds a Scene (`draw_scene`), which
   names each paint once. `paint_gen` stays only if the state row cache
   still needs it.
-- Recording canvases (`canvas_init_recording`, `canvas_take`,
-  `Recorded_Frame`), `Player` and `Shared_Images`: a Scene is the frame
-  handed to another thread. onimite's frame recording and feedback
-  simulation move first.
+- ~~Recording canvases (`canvas_init_recording`, `Recorded_Frame`),
+  `Player` and `Shared_Images`~~: removed by the Player replacement
+  (below). Every canvas records and a `Renderer` on the backend's thread
+  draws its frames, so the image store's and programs' `recording`
+  branches, `flush`, a canvas's `screenshot` and `read_image`,
+  `software_backend_image`, `image_set_info`, `vgg.image_borrow_texture`
+  and `vgg.image_texture` on a canvas went with them. `canvas_take` stays,
+  handing a canvas's `Frame` to its renderer.
 - In odpdf: ~~render.odin's conversion of its display list into canvas
   calls~~ (its Scene adapter builds a Scene and calls `draw_scene`); its display list
   (`interp.Display`), on odpdf's own ledger, once the interpreter builds the
@@ -1145,11 +1149,13 @@ and parity. Each is released on its own.
 6. Apps migrate: odpdf writes its adapter and the others follow through the
    canvas. Then the "What goes" list is deleted.
 
-## The Player replacement (draft, for review)
+## The Player replacement (built)
 
-Status: a draft from onimite's requirements (onimite-5d, 2026-11-30:
-"How onimite uses ovg's Player, recording canvases and Shared_Images",
-answered with file:line against its working copy). Nothing is built.
+Status: built from this draft, written from onimite's requirements
+(onimite-5d, 2026-11-30: "How onimite uses ovg's Player, recording
+canvases and Shared_Images", answered with file:line against its working
+copy) and the reviews below. The build departs from the draft in one
+place: a renderer never reuses an owner (**Ids**, **A canvas's end**).
 
 **What it replaces.** A canvas today is one of two kinds. A direct canvas
 owns a backend and does its image and program work at once. A recording
@@ -1226,14 +1232,18 @@ What the two paths cost now:
   logs work and is never taken grows its frame: take it or don't log
   (onimite's scout logs nothing).
 - **Ids** carry their owner: `{owner, idx, gen}`. `renderer_target(&r)`,
-  on the render thread, takes one owner index from the renderer's free
-  list and returns a plain value, `Target{caps, owner}`, with no pointer
-  back; a caller makes one target per canvas (onimite: one per builder,
-  in its `Build_Run`), and `vg.canvas_init(&c, target)` touches no shared
-  state. A target stays valid until `renderer_release_canvas` puts its
-  owner back, whether or not its canvas ever records a frame (a builder
-  made near a range's end, onimite's scout); that runs on the same thread,
-  so the free list needs no lock or atomic. Each canvas issues its
+  on the render thread, takes the renderer's next owner index and returns
+  a plain value, `Target{caps, owner}`, with no pointer back; a caller
+  makes one target per canvas (onimite: one per builder, in its
+  `Build_Run`), and `vg.canvas_init(&c, target)` touches no shared state.
+  A target stays valid until `renderer_release_canvas`, whether or not its
+  canvas ever records a frame (a builder made near a range's end,
+  onimite's scout); that runs on the same thread, so the count needs no
+  lock or atomic. Owners aren't reused (built; the draft had a free list):
+  a new canvas's slot table starts its generations over, so a reused owner
+  would let a dead canvas's ids name the next canvas's images. A renderer
+  hands out at most 65,535 owners in its life, asserted; a renderer per
+  render (onimite's) or per document session stays far under it. Each canvas issues its
   ids from its own slot table, so recording takes no lock, and the
   renderer keeps a slot table per owner (`r.owners[owner].images[idx]`): a
   lookup is two flat indexes, with no per-canvas cap from a range and no
@@ -1327,13 +1337,11 @@ What the two paths cost now:
   builder's data, which goes with the builder); others stay per canvas.
 - **A canvas's end.** `renderer_release_canvas(&r, owner)` frees what one
   canvas made and didn't release (its images and programs, not keys it
-  aliased) and returns its owner index to the free list. The caller
-  promises that no frame of that owner renders after the call: frames
-  recorded and dropped unplayed are fine, as their ops never applied. Each
-  slot's generation carries on across the owner's reuse, so a dead
-  canvas's ids stay stale under the next canvas with that owner. A
-  renderer that lives as long as its canvases (one per render) needs no
-  `release_canvas`: `renderer_destroy` frees all of it.
+  aliased). The caller promises that no frame of that owner renders after
+  the call: frames recorded and dropped unplayed are fine, as their ops
+  never applied. The owner is never handed out again, so a dead canvas's
+  ids name nothing. A renderer that lives as long as its canvases (one per
+  render) needs no `release_canvas`: `renderer_destroy` frees all of it.
 - **Errors.** `renderer_render`, `renderer_apply` and `renderer_flush`
   return the first failure and, given a caller's slice, the ids of every
   image and program they couldn't make, with no allocation when nothing
@@ -1439,7 +1447,7 @@ The preview's direct renderers and `render_frame` keep working through
 **Settled in review (2026-11-30, a pasted review of the draft):**
 - Names: the renderer lives in core, with its procs in the flat namespace
   (`Renderer`, `renderer_render`, `renderer_apply`, `renderer_draw`,
-  `renderer_flush`, `renderer_target`, `renderer_release`,
+  `renderer_flush`, `renderer_apply_canvas`, `renderer_target`, `renderer_release`,
   `renderer_release_canvas`, `renderer_screenshot`, `renderer_read_image`,
   `renderer_update_image`, `renderer_image_pixels`), as canvas_*, path_*
   and scene_* are. A package of its own (`ovg/renderer`) was decided and
@@ -1460,8 +1468,8 @@ doesn't submit and the backend stays the caller's; keyed deletes drop only
 the alias, releasing an absent key does nothing, and aliases resolve by
 key; several renderers may share a backend; keyed programs only where the
 render owns the CPU side; `release_canvas` allows dropped frames and
-recycles owners without stale ids; errors come back from `renderer_flush`
-too, once per failed id.
+leaves no stale ids (built by never reusing an owner); errors come back
+from `renderer_flush` too, once per failed id.
 
 **Settled in a second pasted review (2026-11-30):** borrowed textures are
 keyed, so a canvas always has the info it draws by; the software
@@ -1480,6 +1488,30 @@ the render thread, so nothing is shared while recording; ids are 8 bytes.
   survive.
 - The builder's `map[u64]Scene_Image_Id` keyed by `transmute(u64)Image_Id`
   keeps working at 8 bytes.
+
+**Measured in the build (2026-12-01):** the direct canvas's second copy
+moved the needle, so the direct path got its apply point. odpdf (05cabc9,
+hayro's corpus, ported in scratch) rendered all 534 pages byte-identically
+on the build, with its corpus time within noise (+0.4%), but its images
+were held twice until each page drew: per-file peak RSS at 72 dpi rose by
+a median of 0 and at most 6.1 MiB, and at 200 dpi by up to 55.6 MiB
+(flate_predictor_bpc_1, 185.6 to 241.2 MiB, +30%; tile_clamp_bug +15.5,
+issue391 +11.2). `renderer_apply_canvas(&r, &c)` applies what a canvas has
+logged, early, on the render thread (the direct path's counterpart of
+`canvas_take` then `renderer_apply`), so odpdf creates each image empty,
+applies, and writes it with `renderer_update_image`: one copy, as before
+the build. With that, and one more apply after a page's deletes (deletes
+apply with the next work, so a page's images would otherwise live through
+the next page's decoding), odpdf's pages stay byte-identical, its corpus
+time is +0.3% (7 alternating rounds, load 3-4) and its peak RSS 147 MiB
+against 148; at 200 dpi the worst files are within 0.4 MiB of before.
+Pixels given to `create_image` still go through the frame, the one path
+for a canvas recording on another thread. The alternative, the software
+backend adopting whole-image uploads from the frame, was rejected: gpu/
+would keep the copy, and the frame would carry per-upload blocks in the
+software backend's alignment, allocated on the canvas's thread and freed
+on the renderer's. `renderer_update_image` refuses a partial update of a
+`Generate_Mipmaps` image, as `update_image` does.
 
 **Decided (the user, 2026-11-30, from a pasted review):** feedback across
 builders stays out of this build, with a proof of concept by frame hashes

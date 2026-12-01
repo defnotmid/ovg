@@ -110,6 +110,8 @@ Row :: struct {
 	// Filter passes run in a render pass of their own.
 	own_pass: bool,
 	program:  ^vg.Program_Run,
+	// A program row's backend program (Backend_Frame.programs).
+	backend_program: vg.Backend_Program,
 	external: ^vg.Cmd_Run_External,
 }
 
@@ -120,7 +122,7 @@ Tables :: struct {
 }
 
 @(private)
-gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store, frame: vg.Frame) {
+gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store, frame: vg.Backend_Frame) {
 	// What this puts on the temp allocator goes when it returns.
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	b := (^Gpu_Backend)(data)
@@ -165,8 +167,8 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 	// Program runs' uniform blocks (Frame.bytes), each read as its
 	// program's size: zeros past the end.
 	pad := 0
-	for run in frame.runs {
-		if p := (^Program)(run.program.user); p != nil {
+	for run, i in frame.runs {
+		if p := (^Program)(frame.programs[i].user); p != nil {
 			pad = max(pad, int(run.uniforms.start) + p.uniform_size - len(frame.bytes))
 		}
 	}
@@ -248,7 +250,7 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 Planner :: struct {
 	b:      ^Gpu_Backend,
 	images: ^vg.Image_Store,
-	frame:  vg.Frame,
+	frame:  vg.Backend_Frame,
 	screen: Image,
 	target: Image,
 	origin: [2]i32,
@@ -264,7 +266,7 @@ extra_base :: proc(p: ^Planner) -> u32 {
 
 // False when the frame's shapes don't fit the store.
 @(private = "file")
-plan_frame :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Frame, screen: Image) -> bool {
+plan_frame :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Backend_Frame, screen: Image) -> bool {
 	clear(&b.quad_rows)
 	clear(&b.quads)
 	clear(&b.rows)
@@ -289,7 +291,7 @@ plan_frame :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Frame, sc
 			p.target = screen
 			p.origin = c.origin
 			if id, ok := c.target.(vg.Image_Id); ok {
-				if img := lookup(&p, id); img != nil {
+				if img, _ := lookup(&p, id); img != nil {
 					p.target = img^
 				}
 			}
@@ -324,11 +326,11 @@ plan_frame :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Frame, sc
 			plan_filter(&p, cmd, c)
 		case vg.Cmd_Run_Program:
 			run := &frame.runs[c.run]
-			target := lookup(&p, run.target)
-			if target == nil || run.program.user == nil {
+			target, _ := lookup(&p, run.target)
+			if target == nil || frame.programs[c.run].user == nil {
 				continue
 			}
-			append(&b.rows, Row{kind = .Program, target = target^, program = run})
+			append(&b.rows, Row{kind = .Program, target = target^, program = run, backend_program = frame.programs[c.run]})
 		case vg.Cmd_Run_External:
 			append(&b.rows, Row{kind = .External, external = &c})
 		}
@@ -385,7 +387,8 @@ plan_twin :: proc(p: ^Planner, target: Image) -> Image {
 // source-over.
 @(private = "file")
 plan_composite_velocity :: proc(p: ^Planner, c: vg.Cmd_Composite_Velocity) {
-	src, alpha := lookup(p, c.source), lookup(p, c.alpha)
+	src, _ := lookup(p, c.source)
+	alpha, _ := lookup(p, c.alpha)
 	if p.twin.texture == 0 || src == nil || alpha == nil {
 		return
 	}
@@ -444,10 +447,11 @@ plan_quad :: proc(p: ^Planner, target: Image, origin: [2]i32, key: Pipeline_Key,
 	append(&p.b.quad_rows, Quad_Row{{rect.x, rect.y, rect.x + rect.w, rect.y + rect.h}, {0, 0, 1, 1}, paint})
 }
 
+// Image `id`'s texture, and the sampling flags its entry gives (a keyed
+// image's are the naming canvas's own, vg.image_set_flags).
 @(private = "file")
-lookup :: proc(p: ^Planner, id: vg.Image_Id) -> ^Image {
-	entry := vg.image_store_get(p.images, id)
-	return (^Image)(entry.image.user) if entry != nil else nil
+lookup :: proc(p: ^Planner, id: vg.Image_Id) -> (^Image, vg.Image_Flags) {
+	return lookup_image(p.images, id)
 }
 
 // A quad's block (its colour, a filter's parameters) after the frame's
@@ -481,9 +485,9 @@ draw_row :: proc(p: ^Planner, cmd: vg.Command) -> Row {
 // A shape draw's clip image (`glyphtex`, clip_coverage), nil for others and
 // unclipped draws.
 @(private = "file")
-clip_page :: proc(p: ^Planner, cmd: vg.Command) -> ^Image {
+clip_page :: proc(p: ^Planner, cmd: vg.Command) -> (^Image, vg.Image_Flags) {
 	if _, shapes := cmd.type.(vg.Cmd_Draw_Shapes); !shapes {
-		return nil
+		return nil, {}
 	}
 	return lookup(p, cmd.clip_image)
 }
@@ -504,14 +508,20 @@ target_rect :: proc(target: Image, origin: [2]i32, rect: vg.Rect) -> gpu.Rect {
 	return {x0, y0, x1 - x0, y1 - y0}
 }
 
-// An image's texture and the sampler its flags pick; none for no image
-// (the texture table's zeros).
+// An image's texture and the sampler `flags` pick; none for no image (the
+// texture table's zeros).
 @(private = "file")
-texture_binding :: proc(img: ^Image) -> Binding {
+texture_binding :: proc(img: ^Image, flags: vg.Image_Flags) -> Binding {
 	if img == nil {
 		return {}
 	}
-	return {img.texture, gpu.sampler({filter = .Nearest if .Nearest in img.flags else .Linear, address_u = .Repeat if .Repeat_X in img.flags else .Clamp, address_v = .Repeat if .Repeat_Y in img.flags else .Clamp})}
+	return {img.texture, gpu.sampler({filter = .Nearest if .Nearest in flags else .Linear, address_u = .Repeat if .Repeat_X in flags else .Clamp, address_v = .Repeat if .Repeat_Y in flags else .Clamp})}
+}
+
+// texture_binding by the image's own flags (the planner's images).
+@(private = "file")
+texture_binding_own :: proc(img: ^Image) -> Binding {
+	return texture_binding(img, img.flags if img != nil else {})
 }
 
 // A clear is a quad drawn with the command's Copy blend, scissored to the
@@ -607,7 +617,7 @@ plan_filter_pass :: proc(p: ^Planner, src, backdrop, dst: ^Image, paint: Filter_
 		kind     = .Draw,
 		target   = dst^,
 		key      = {blend = vg.composite_state_from_op(.Copy), format = dst.format, frag = .Filter},
-		textures = {texture_binding(src), texture_binding(backdrop)},
+		textures = {texture_binding_own(src), texture_binding_own(backdrop)},
 		scissor  = {0, 0, i32(dst.width), i32(dst.height)},
 		verts    = {extra_base(p), 1},
 		own_pass = true,
@@ -643,7 +653,8 @@ plan_filter :: proc(p: ^Planner, cmd: vg.Command, c: vg.Cmd_Filter_Image) {
 	if !plan_ok {
 		return
 	}
-	src, target := lookup(p, cmd.image), lookup(p, c.target_image)
+	src, _ := lookup(p, cmd.image)
+	target, _ := lookup(p, c.target_image)
 	mid: ^Image
 	if plan.count == 2 || plan.copy {
 		mid = scratch_image(p.b, src_info if plan.count == 2 else dst_info)
@@ -652,7 +663,8 @@ plan_filter :: proc(p: ^Planner, cmd: vg.Command, c: vg.Cmd_Filter_Image) {
 		}
 	}
 	for pass in plan.passes[:plan.count] {
-		plan_filter_pass(p, mid if pass.from_mid else src, lookup(p, backdrop), mid if pass.to_mid else target, pass.paint)
+		back, _ := lookup(p, backdrop)
+		plan_filter_pass(p, mid if pass.from_mid else src, back, mid if pass.to_mid else target, pass.paint)
 	}
 	if plan.copy {
 		plan_copy(p, mid, target)
@@ -672,7 +684,7 @@ ALL_STAGES :: gpu.Stages{.Color_Output, .Fragment, .Copy}
 Recording :: struct {
 	b:         ^Gpu_Backend,
 	images:    ^vg.Image_Store,
-	frame:     vg.Frame,
+	frame:     vg.Backend_Frame,
 	r:         ^gpu.Recorder,
 	tables:    Tables,
 	shapes:    gpu.Gpu_Ptr,
@@ -696,7 +708,7 @@ Recording :: struct {
 }
 
 @(private = "file")
-record_rows :: proc(b: ^Gpu_Backend, r: ^gpu.Recorder, images: ^vg.Image_Store, frame: vg.Frame, tables: Tables) {
+record_rows :: proc(b: ^Gpu_Backend, r: ^gpu.Recorder, images: ^vg.Image_Store, frame: vg.Backend_Frame, tables: Tables) {
 	rec := Recording {
 		b      = b,
 		images = images,
@@ -902,7 +914,7 @@ end_pass :: proc(rec: ^Recording) {
 @(private = "file")
 run_program :: proc(rec: ^Recording, row: Row) {
 	c := row.program
-	p := (^Program)(c.program.user)
+	p := (^Program)(row.backend_program.user)
 	opaque := .Opaque in c.flags
 	pipeline := program_pipeline(rec.b, p, row.target.format, opaque)
 	if pipeline == 0 {
@@ -914,8 +926,10 @@ run_program :: proc(rec: ^Recording, row: Row) {
 	}
 	reads: [vg.PROGRAM_MAX_CHANNELS]gpu.Texture
 	for i in 0 ..< p.num_samplers {
-		img := lookup_image(rec.images, c.channels[i]) if vg.image_id_valid(c.channels[i]) else nil
-		binding := texture_binding(img)
+		binding: Binding
+		if vg.image_id_valid(c.channels[i]) {
+			binding = texture_binding(lookup_image(rec.images, c.channels[i]))
+		}
 		(^Binding)(&push[8 + 8 * i])^ = binding
 		reads[i] = binding.texture
 	}
@@ -927,10 +941,14 @@ run_program :: proc(rec: ^Recording, row: Row) {
 	rec.b.stats.draws += 1
 }
 
+// Image `id`'s texture in `images` and its entry's sampling flags.
 @(private = "file")
-lookup_image :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> ^Image {
-	entry := vg.image_store_get(images, id)
-	return (^Image)(entry.image.user) if entry != nil else nil
+lookup_image :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> (^Image, vg.Image_Flags) {
+	entry, ok := vg.image_store_get(images, id)
+	if !ok || entry.image.user == nil {
+		return nil, {}
+	}
+	return (^Image)(entry.image.user), entry.info.flags
 }
 
 // The pipeline drawing program `p` into `format`; opaque runs keep the

@@ -11,8 +11,9 @@
 //     odin run tools/lottie_suite -collection:deps=.. -o:speed -- -bench:file.json [-n:60]
 //
 // `-dump:dir` writes every render and a diff image there (keep it out of
-// the repository). `-bench` times parsing, recording (draw calls on a
-// recording canvas) and full software renders across the animation.
+// the repository). `-bench` times parsing, recording (draw calls, the
+// frames taken and not rendered) and full software renders across the
+// animation.
 package lottie_suite
 
 import "core:fmt"
@@ -43,18 +44,21 @@ load_file :: proc(user: rawptr, path: string, allocator: mem.Allocator) -> (data
 
 Renderer :: struct {
 	sw: vg.Software_Backend,
+	vr: vg.Renderer,
 	c:  vg.Canvas,
 	r:  lottie.Renderer,
 }
 
 renderer_init :: proc(rd: ^Renderer) {
 	vg.software_backend_init(&rd.sw)
-	vg.canvas_init(&rd.c, vg.software_backend(&rd.sw))
+	vg.renderer_init(&rd.vr, vg.software_backend(&rd.sw))
+	vg.canvas_init(&rd.c, vg.renderer_target(&rd.vr))
 }
 
 renderer_destroy :: proc(rd: ^Renderer) {
 	lottie.renderer_destroy(&rd.r, &rd.c)
 	vg.canvas_destroy(&rd.c)
+	vg.renderer_destroy(&rd.vr)
 	vg.software_backend_destroy(&rd.sw)
 }
 
@@ -69,7 +73,7 @@ draw :: proc(rd: ^Renderer, doc: ^lottie.Document, frame: f32) {
 
 render :: proc(rd: ^Renderer, doc: ^lottie.Document, frame: f32) -> []u8 {
 	draw(rd, doc, frame)
-	vg.flush(&rd.c)
+	vg.renderer_flush(&rd.vr, &rd.c)
 	return rd.sw.pixels
 }
 
@@ -270,9 +274,10 @@ run_bench :: proc(rd: ^Renderer, path: string, n: int) {
 	doc, _ := parse_file(path)
 	defer lottie.destroy(&doc)
 	span := doc.out_frame - doc.in_frame
-	// Recording only: evaluation and draw calls, no rasterization.
+	// Recording only: evaluation and draw calls, no rasterization (frames
+	// taken and dropped).
 	rec: vg.Canvas
-	vg.canvas_init_recording(&rec)
+	vg.canvas_init(&rec, vg.renderer_target(&rd.vr))
 	defer vg.canvas_destroy(&rec)
 	rr: lottie.Renderer
 	defer lottie.renderer_destroy(&rr, &rec)
@@ -285,9 +290,9 @@ run_bench :: proc(rd: ^Renderer, path: string, n: int) {
 	for i in 0 ..< n {
 		vg.set_size(&rec, w, h)
 		lottie.draw(&rec, &rr, &doc, frame_at(&doc, i, n, span))
-		recorded: vg.Recorded_Frame
+		recorded: vg.Frame
 		vg.canvas_take(&rec, &recorded)
-		vg.recorded_frame_destroy(&recorded)
+		vg.frame_destroy(&recorded)
 	}
 	record := time.tick_since(t1) / time.Duration(n)
 	t2 := time.tick_now()

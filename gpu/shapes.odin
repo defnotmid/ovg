@@ -78,7 +78,7 @@ store_destroy :: proc(b: ^Gpu_Backend) {
 // words to upload this frame. Returns where the group grids
 // (`b.group_words`) go; false when the store can't be that large.
 @(private)
-store_place :: proc(b: ^Gpu_Backend, frame: vg.Frame) -> (grids: u32, ok: bool) {
+store_place :: proc(b: ^Gpu_Backend, frame: vg.Backend_Frame) -> (grids: u32, ok: bool) {
 	st := &b.shapes
 	resize(&b.shape_offsets, len(frame.shapes))
 	restart :: proc(st: ^Shape_Store) {
@@ -156,7 +156,7 @@ store_place :: proc(b: ^Gpu_Backend, frame: vg.Frame) -> (grids: u32, ok: bool) 
 // sorted by where their words start, meet it in a row. `b.frame_at` holds
 // each instance's offset.
 @(private = "file")
-frame_words_build :: proc(b: ^Gpu_Backend, frame: vg.Frame) {
+frame_words_build :: proc(b: ^Gpu_Backend, frame: vg.Backend_Frame) {
 	clear(&b.frame_words)
 	clear(&b.frame_order)
 	resize(&b.frame_at, len(frame.shapes))

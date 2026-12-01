@@ -15,6 +15,7 @@ import vg ".."
 @(private = "file")
 Fx :: struct {
 	backend: vg.Software_Backend,
+	renderer: vg.Renderer,
 	canvas:  vg.Canvas,
 	r:       Renderer,
 	doc:     Document,
@@ -23,7 +24,8 @@ Fx :: struct {
 @(private = "file")
 fx_open :: proc(s: ^Fx, json: string) -> Error {
 	vg.software_backend_init(&s.backend)
-	vg.canvas_init(&s.canvas, vg.software_backend(&s.backend))
+	vg.renderer_init(&s.renderer, vg.software_backend(&s.backend))
+	vg.canvas_init(&s.canvas, vg.renderer_target(&s.renderer))
 	err: Error
 	s.doc, err = parse(transmute([]u8)json)
 	renderer_bind(&s.r, &s.canvas, &s.doc)
@@ -35,6 +37,7 @@ fx_close :: proc(s: ^Fx) {
 	renderer_destroy(&s.r, &s.canvas)
 	destroy(&s.doc)
 	vg.canvas_destroy(&s.canvas)
+	vg.renderer_destroy(&s.renderer)
 	vg.software_backend_destroy(&s.backend)
 }
 
@@ -45,7 +48,7 @@ fx_draw :: proc(s: ^Fx, frame: f32, overrides: []Override = nil) {
 	vg.set_size(&s.canvas, w, h)
 	vg.clear_rect(&s.canvas, 0, 0, w, h, vg.WHITE)
 	draw(&s.canvas, &s.r, &s.doc, frame, vg.TRANSFORM_IDENTITY, overrides)
-	vg.flush(&s.canvas)
+	vg.renderer_flush(&s.renderer, &s.canvas)
 }
 
 @(private = "file")
@@ -941,19 +944,22 @@ test_lottie_repeater_many_contours :: proc(t: ^testing.T) {
 @(private = "file")
 Limits_Fx :: struct {
 	backend: vg.Software_Backend,
+	renderer: vg.Renderer,
 	canvas:  vg.Canvas,
 }
 
 @(private = "file")
 limits_fx_open :: proc(s: ^Limits_Fx) {
 	vg.software_backend_init(&s.backend)
-	vg.canvas_init(&s.canvas, vg.software_backend(&s.backend))
+	vg.renderer_init(&s.renderer, vg.software_backend(&s.backend))
+	vg.canvas_init(&s.canvas, vg.renderer_target(&s.renderer))
 	vg.set_size(&s.canvas, 64, 64)
 }
 
 @(private = "file")
 limits_fx_close :: proc(s: ^Limits_Fx) {
 	vg.canvas_destroy(&s.canvas)
+	vg.renderer_destroy(&s.renderer)
 	vg.software_backend_destroy(&s.backend)
 }
 
@@ -978,7 +984,7 @@ hostile :: proc(t: ^testing.T, s: ^Limits_Fx, json: string, loc := #caller_locat
 	for frame in ([]f32{0, 5}) {
 		vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.WHITE)
 		draw(&s.canvas, &r, &doc, frame)
-		vg.flush(&s.canvas)
+		vg.renderer_flush(&s.renderer, &s.canvas)
 		limited += r.limited
 	}
 	return strings.join(doc.warnings[:], "\n", context.temp_allocator), limited

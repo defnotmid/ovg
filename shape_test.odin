@@ -140,7 +140,10 @@ test_sw_fill_shape :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 40, 20)
 	clear_rect(&c, 0, 0, 40, 20, WHITE)
@@ -157,7 +160,7 @@ test_sw_fill_shape :: proc(t: ^testing.T) {
 	if d, ok := c.commands[len(c.commands) - 1].type.(Cmd_Draw_Shapes); testing.expect(t, ok) {
 		testing.expect_value(t, d.instances.count, 2)
 	}
-	flush(&c)
+	renderer_flush(&r, &c)
 
 	at :: proc(b: ^Software_Backend, x, y: int) -> [4]u8 {
 		i := (y * int(b.width) + x) * 4
@@ -269,7 +272,10 @@ test_sw_fill_shapes :: proc(t: ^testing.T) {
 		software_backend_init(&b)
 		defer software_backend_destroy(&b)
 		c: Canvas
-		canvas_init(&c, software_backend(&b))
+		r: Renderer
+		renderer_init(&r, software_backend(&b))
+		defer renderer_destroy(&r)
+		canvas_init(&c, renderer_target(&r))
 		defer canvas_destroy(&c)
 		set_size(&c, 40, 20)
 		clear_rect(&c, 0, 0, 40, 20, WHITE)
@@ -293,7 +299,7 @@ test_sw_fill_shapes :: proc(t: ^testing.T) {
 		paints = len(c.build.scene.paints)
 		canvas_prepare(&c)
 		instances = len(c.shapes)
-		flush(&c)
+		renderer_flush(&r, &c)
 		return slice.clone(b.pixels), paints, instances
 	}
 	one, one_paints, one_instances := draw(false)
@@ -319,7 +325,10 @@ test_sw_paint_slots :: proc(t: ^testing.T) {
 		software_backend_init(&b)
 		defer software_backend_destroy(&b)
 		c: Canvas
-		canvas_init(&c, software_backend(&b))
+		r: Renderer
+		renderer_init(&r, software_backend(&b))
+		defer renderer_destroy(&r)
+		canvas_init(&c, renderer_target(&r))
 		defer canvas_destroy(&c)
 		set_size(&c, 40, 20)
 		clear_rect(&c, 0, 0, 40, 20, WHITE)
@@ -370,7 +379,7 @@ test_sw_paint_slots :: proc(t: ^testing.T) {
 		paints = len(c.build.scene.paints)
 		canvas_prepare(&c)
 		instances = len(c.shapes)
-		flush(&c)
+		renderer_flush(&r, &c)
 		return slice.clone(b.pixels), paints, instances
 	}
 	each, each_paints, each_instances := draw(0)
@@ -412,9 +421,12 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c, d: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
-	canvas_init(&d, software_backend(&b))
+	canvas_init(&d, renderer_target(&r))
 	defer canvas_destroy(&d)
 	set_size(&c, 20, 20)
 	set_size(&d, 20, 20)
@@ -445,7 +457,7 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 		fill_shape(&c, &box, paint, slot = &slot)
 		testing.expectf(t, len(c.build.scene.paints) == 2, "change %d: %d rows after it", k, len(c.build.scene.paints))
 		testing.expect_value(t, slot_fill_paint(&c, 2), 2)
-		flush(&c)
+		renderer_flush(&r, &c)
 	}
 	// Another target, and back.
 	img, _ := create_image_empty(&c, 8, 8, .RGBA8, {.Premultiplied})
@@ -458,11 +470,11 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	fill_shape(&c, &box, paint, slot = &slot)
 	// A Scene paint row is the same whatever the target: one.
 	testing.expect_value(t, len(c.build.scene.paints), 1)
-	flush(&c)
+	renderer_flush(&r, &c)
 	// The next frame, and another canvas.
 	slot = {}
 	fill_shape(&c, &box, paint, slot = &slot)
-	flush(&c)
+	renderer_flush(&r, &c)
 	fill_shape(&c, &box, paint, slot = &slot)
 	testing.expect_value(t, len(c.build.scene.paints), 1)
 	fill_shape(&d, &box, paint, slot = &slot)
@@ -482,7 +494,7 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 			case 0:
 				realloc_image(&c, img2, 4, 4, .RGBA16F)
 			case 1:
-				image_set_info(&c, img2, {{.Flip_Y}, 4, 4, .RGBA16F})
+				image_set_flags(&c, img2, {.Flip_Y})
 			case 2:
 				gone, _ := create_image_empty(&c, 2, 2, .RGBA8)
 				delete_image(&c, gone)
@@ -491,29 +503,29 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 			testing.expectf(t, len(c.build.scene.paints) == before + 1, "image change %d: %d rows, %d before", k, len(c.build.scene.paints), before)
 		}
 		delete_image(&c, img2)
-		flush(&c)
+		renderer_flush(&r, &c)
 	}
 	// A canvas made again at the same address: its rows are new.
 	{
 		g: Canvas
-		canvas_init(&g, software_backend(&b))
+		canvas_init(&g, renderer_target(&r))
 		set_size(&g, 20, 20)
 		gs: Paint_Slot
 		fill_shape(&g, &box, paint, slot = &gs)
-		flush(&g)
+		renderer_flush(&r, &g)
 		canvas_destroy(&g)
-		canvas_init(&g, software_backend(&b))
+		canvas_init(&g, renderer_target(&r))
 		set_size(&g, 20, 20)
 		fill_shape(&g, &box, paint, slot = &gs)
 		testing.expect_value(t, len(g.build.scene.paints), 1)
-		flush(&g)
+		renderer_flush(&r, &g)
 		canvas_destroy(&g)
 	}
 	// Two canvases at the same generation: the slot still knows its own.
 	e, f: Canvas
-	canvas_init(&e, software_backend(&b))
+	canvas_init(&e, renderer_target(&r))
 	defer canvas_destroy(&e)
-	canvas_init(&f, software_backend(&b))
+	canvas_init(&f, renderer_target(&r))
 	defer canvas_destroy(&f)
 	set_size(&e, 20, 20)
 	set_size(&f, 20, 20)
@@ -521,9 +533,9 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	fill_shape(&e, &box, paint, slot = &slot)
 	fill_shape(&f, &box, paint, slot = &slot)
 	testing.expect_value(t, len(f.build.scene.paints), 1)
-	flush(&e)
-	flush(&f)
-	flush(&d)
+	renderer_flush(&r, &e)
+	renderer_flush(&r, &f)
+	renderer_flush(&r, &d)
 }
 
 @(test)
@@ -532,7 +544,10 @@ test_sw_hairline_shape :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 60, 40)
 	clear_rect(&c, 0, 0, 60, 40, WHITE)
@@ -555,7 +570,7 @@ test_sw_hairline_shape :: proc(t: ^testing.T) {
 	hairline_shape(&c, &s, paint_color(rgb(0, 0, 0)), 1, m)
 	// Without an outline nothing draws.
 	hairline_shape(&c, &plain, paint_color(rgb(0, 0, 0)), 1, transform_translation(5, 0))
-	flush(&c)
+	renderer_flush(&r, &c)
 	testing.expect_value(t, at(&b, 10, 20), 0)
 	testing.expect_value(t, at(&b, 30, 30), 0)
 	testing.expect_value(t, at(&b, 9, 20), 255)
@@ -573,7 +588,10 @@ test_sw_fill_markers :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 60, 30)
 	clear_rect(&c, 0, 0, 60, 30, WHITE)
@@ -596,7 +614,7 @@ test_sw_fill_markers :: proc(t: ^testing.T) {
 	}
 	reset_transform(&c)
 	fill_markers(&c, .Square, 6, 2, paint_color(rgb(255, 0, 0)), []Vec2{{45, 15}})
-	flush(&c)
+	renderer_flush(&r, &c)
 	// Inside the circles, and where they overlap: blue once, not twice.
 	testing.expect_value(t, at(&b, 12, 15), [4]u8{0, 0, 255, 255})
 	testing.expect_value(t, at(&b, 15, 15), [4]u8{0, 0, 255, 255})
@@ -614,7 +632,10 @@ test_sw_draw_markers :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 60, 30)
 	clear_rect(&c, 0, 0, 60, 30, rgb(128, 128, 128))
@@ -634,7 +655,7 @@ test_sw_draw_markers :: proc(t: ^testing.T) {
 	}
 	// Outlined only (a handle circle).
 	draw_markers(&c, .Circle, 5, 2, nil, paint_color(rgb(255, 0, 0)), []Vec2{{45, 15}})
-	flush(&c)
+	renderer_flush(&r, &c)
 	WHITE_ :: [4]u8{255, 255, 255, 255}
 	BLUE_ :: [4]u8{0, 0, 255, 255}
 	GREY :: [4]u8{128, 128, 128, 255}
@@ -710,13 +731,16 @@ test_font_shapes_own_allocator :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 40, 40)
 	clear_rect(&c, 0, 0, 40, 40, WHITE)
 	sc := font_scale_for_em(&font, 30)
 	fill_glyph_outlines(&c, &font, {{g, 8, 26}}, sc, paint_color(BLACK), nil)
-	flush(&c)
+	renderer_flush(&r, &c)
 	drawn := slice.clone(b.pixels)
 	defer delete(drawn)
 
@@ -724,7 +748,7 @@ test_font_shapes_own_allocator :: proc(t: ^testing.T) {
 	defer font_destroy(&fresh)
 	clear_rect(&c, 0, 0, 40, 40, WHITE)
 	fill_glyph_outlines(&c, &fresh, {{g, 8, 26}}, sc, paint_color(BLACK), nil)
-	flush(&c)
+	renderer_flush(&r, &c)
 	testing.expect(t, string(drawn) == string(b.pixels))
 	dark := 0
 	for k := 0; k < len(drawn); k += 4 {
@@ -754,7 +778,10 @@ test_translucent_text_clipped :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, W, H)
 	clear_rect(&c, 0, 0, W, H, TRANSPARENT)
@@ -773,7 +800,7 @@ test_translucent_text_clipped :: proc(t: ^testing.T) {
 	set_global_alpha(&c, 0.5)
 	fill_glyph_outlines(&c, &font, glyphs[:], sc, paint_color(WHITE), nil)
 	restore(&c)
-	flush(&c)
+	renderer_flush(&r, &c)
 	inside, outside := 0, 0
 	for y in 0 ..< H {
 		for x in 0 ..< W {
@@ -812,14 +839,17 @@ test_translucent_text_fills_as_one :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, W, H)
 
 	// The opaque run on transparent: its alpha is the run's coverage.
 	clear_rect(&c, 0, 0, W, H, TRANSPARENT)
 	fill_glyph_outlines(&c, &font, glyphs[:], sc, paint_color(WHITE), nil)
-	flush(&c)
+	renderer_flush(&r, &c)
 	cover := make([]f32, W * H)
 	defer delete(cover)
 	for i in 0 ..< W * H {
@@ -842,17 +872,17 @@ test_translucent_text_fills_as_one :: proc(t: ^testing.T) {
 	set_global_alpha(&c, 0.5)
 	fill_glyph_outlines(&c, &font, glyphs[:], sc, paint_color(WHITE), nil)
 	set_global_alpha(&c, 1)
-	flush(&c)
+	renderer_flush(&r, &c)
 	check(t, &b, cover, bg, 0.5, "global alpha")
 
 	clear_rect(&c, 0, 0, W, H, bg)
 	fill_glyph_outlines(&c, &font, glyphs[:], sc, paint_color({1, 1, 1, 0.5}), nil)
-	flush(&c)
+	renderer_flush(&r, &c)
 	check(t, &b, cover, bg, 0.5, "translucent colour")
 
 	clear_rect(&c, 0, 0, W, H, bg)
 	fill_glyph_outlines(&c, &font, glyphs[:], sc, paint_linear_gradient(0, 0, W, 0, {1, 1, 1, 0.5}, {1, 1, 1, 0.5}), nil)
-	flush(&c)
+	renderer_flush(&r, &c)
 	check(t, &b, cover, bg, 0.5, "translucent gradient")
 
 	// The glyphs do overlap: drawn one by one they darken there.
@@ -860,7 +890,7 @@ test_translucent_text_fills_as_one :: proc(t: ^testing.T) {
 	for g in glyphs {
 		fill_glyph_outlines(&c, &font, {g}, sc, paint_color({1, 1, 1, 0.5}), nil)
 	}
-	flush(&c)
+	renderer_flush(&r, &c)
 	brighter := 0
 	for i in 0 ..< W * H {
 		want := bg.r + (1 - bg.r) * cover[i] * 0.5
@@ -952,7 +982,10 @@ test_sw_hairline_glyph_outlines :: proc(t: ^testing.T) {
 		software_backend_init(&b)
 		defer software_backend_destroy(&b)
 		c: Canvas
-		canvas_init(&c, software_backend(&b))
+		r: Renderer
+		renderer_init(&r, software_backend(&b))
+		defer renderer_destroy(&r)
+		canvas_init(&c, renderer_target(&r))
 		defer canvas_destroy(&c)
 		set_size(&c, 160, 200)
 		clear_rect(&c, 0, 0, 160, 200, WHITE)
@@ -963,7 +996,7 @@ test_sw_hairline_glyph_outlines :: proc(t: ^testing.T) {
 				hairline_shape(&c, font_glyph_shape(font, g.glyph), paint_color(BLACK), 1, {scale, 0, 0, scale, g.x, g.y})
 			}
 		}
-		flush(&c)
+		renderer_flush(&r, &c)
 		return slice.clone(b.pixels)
 	}
 	one := draw(&font, glyphs[:], scale, true)

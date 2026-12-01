@@ -21,6 +21,22 @@ import vgg "../../gpu"
 import "../scene_truth"
 import "../scenes"
 
+// A canvas and the renderer it draws through.
+Side :: struct {
+	r: vg.Renderer,
+	c: vg.Canvas,
+}
+
+side_init :: proc(s: ^Side, backend: vg.Backend) {
+	vg.renderer_init(&s.r, backend)
+	vg.canvas_init(&s.c, vg.renderer_target(&s.r))
+}
+
+side_destroy :: proc(s: ^Side) {
+	vg.canvas_destroy(&s.c)
+	vg.renderer_destroy(&s.r)
+}
+
 main :: proc() {
 	out_dir := os.args[1] if len(os.args) > 1 else "parity_out"
 	os.make_directory(out_dir)
@@ -45,27 +61,27 @@ main :: proc() {
 	vg.software_backend_init(&sw)
 	defer vg.software_backend_destroy(&sw)
 
-	sw_canvas, gpu_canvas: vg.Canvas
-	vg.canvas_init(&sw_canvas, vg.software_backend(&sw))
-	vg.canvas_init(&gpu_canvas, vgg.backend(&g))
-	defer vg.canvas_destroy(&sw_canvas)
-	defer vg.canvas_destroy(&gpu_canvas)
+	sw_side, gpu_side: Side
+	side_init(&sw_side, vg.software_backend(&sw))
+	side_init(&gpu_side, vgg.backend(&g))
+	defer side_destroy(&sw_side)
+	defer side_destroy(&gpu_side)
 	sw_res, gpu_res: scenes.Resources
-	scenes.setup(&sw_canvas, &sw_res)
-	scenes.setup(&gpu_canvas, &gpu_res)
-	defer scenes.resources_destroy(&sw_canvas, &sw_res)
-	defer scenes.resources_destroy(&gpu_canvas, &gpu_res)
+	scenes.setup(&sw_side.c, &sw_res)
+	scenes.setup(&gpu_side.c, &gpu_res)
+	defer scenes.resources_destroy(&sw_side.c, &sw_res)
+	defer scenes.resources_destroy(&gpu_side.c, &gpu_res)
 
-	failed := truth_check(&sw_canvas, &gpu_canvas)
+	failed := truth_check(&sw_side, &gpu_side)
 	for scene in scenes.ALL {
-		a := draw(&sw_canvas, scene, &sw_res, false)
-		b := draw(&gpu_canvas, scene, &gpu_res, false)
+		a := draw(&sw_side, scene, &sw_res, false)
+		b := draw(&gpu_side, scene, &gpu_res, false)
 		d := scenes.compare(a, b)
 		if !scenes.report(out_dir, scene.name, "sw", "gpu", a, b, d) {
 			failed += 1
 		}
 		delete(d.image)
-		if !motion_check(out_dir, scene, &sw, &g, &sw_canvas, &gpu_canvas, &sw_res, &gpu_res, a, b) {
+		if !motion_check(out_dir, scene, &sw, &g, &sw_side, &gpu_side, &sw_res, &gpu_res, a, b) {
 			failed += 1
 		}
 		delete(a)
@@ -85,9 +101,9 @@ main :: proc() {
 		os.exit(2)
 	}
 	defer gpu.recorder_destroy(&host)
-	scenes.draw_frame(&sw_canvas, scenes.ALL[0], &sw_res)
-	vg.flush(&sw_canvas)
-	a, _ := vg.screenshot(&sw_canvas)
+	scenes.draw_frame(&sw_side.c, scenes.ALL[0], &sw_res)
+	vg.renderer_flush(&sw_side.r, &sw_side.c)
+	a, _ := vg.renderer_screenshot(&sw_side.r)
 	defer delete(a.pixels)
 	for caller_submits in ([2]bool{false, true}) {
 		out := vgg.Output {
@@ -101,14 +117,14 @@ main :: proc() {
 			gpu.begin(&host)
 			out.recorder = &host
 		}
-		scenes.draw_frame(&gpu_canvas, scenes.ALL[0], &gpu_res)
-		vg.flush(&gpu_canvas, vgg.output(&out))
+		scenes.draw_frame(&gpu_side.c, scenes.ALL[0], &gpu_res)
+		vg.renderer_flush(&gpu_side.r, &gpu_side.c, vgg.output(&out))
 		if caller_submits {
 			_ = gpu.submit(&host)
 		}
 		// The backend doesn't read a caller's texture back: it may be a
 		// window's image, which nothing copies from.
-		if _, serr := vg.screenshot(&gpu_canvas); serr != .Unsupported_Operation {
+		if _, serr := vg.renderer_screenshot(&gpu_side.r); serr != .Unsupported_Operation {
 			fmt.println("screenshot after a frame into an Output:", serr, "(want Unsupported_Operation)")
 			failed += 1
 		}
@@ -120,10 +136,10 @@ main :: proc() {
 		delete(d.image)
 		delete(b)
 	}
-	if !in_flight_check(out_dir, &g, &gpu_canvas, &gpu_res, tex, &host, a.pixels) {
+	if !in_flight_check(out_dir, &g, &gpu_side, &gpu_res, tex, &host, a.pixels) {
 		failed += 1
 	}
-	if !update_check(&g, &gpu_canvas) {
+	if !update_check(&g, &gpu_side) {
 		failed += 1
 	}
 
@@ -143,7 +159,7 @@ main :: proc() {
 // flush) and into the backend's own: a change never settles the frame
 // just recorded, which onimite's encoder and preview hit when they set it
 // before their first frame, and the last frame still draws the scene.
-in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, c: ^vg.Canvas, res: ^scenes.Resources, tex: gpu.Texture, host: ^gpu.Recorder, want: []u8) -> bool {
+in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, side: ^Side, res: ^scenes.Resources, tex: gpu.Texture, host: ^gpu.Recorder, want: []u8) -> bool {
 	for n in ([?]int{2, 1, 3, 0, 2, 0}) {
 		g.frames_in_flight = n
 		for caller_submits in ([2]bool{true, false}) {
@@ -158,8 +174,8 @@ in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, c: ^vg.Canvas, res
 				gpu.begin(host)
 				out.recorder = host
 			}
-			scenes.draw_frame(c, scenes.ALL[0], res)
-			vg.flush(c, vgg.output(&out))
+			scenes.draw_frame(&side.c, scenes.ALL[0], res)
+			vg.renderer_flush(&side.r, &side.c, vgg.output(&out))
 			if caller_submits {
 				_ = gpu.submit(host)
 			}
@@ -180,18 +196,18 @@ in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, c: ^vg.Canvas, res
 		return false
 	}
 	defer vgg.destroy(&fresh)
-	fc: vg.Canvas
-	vg.canvas_init(&fc, vgg.backend(&fresh))
-	defer vg.canvas_destroy(&fc)
+	fs: Side
+	side_init(&fs, vgg.backend(&fresh))
+	defer side_destroy(&fs)
 	fres: scenes.Resources
-	scenes.setup(&fc, &fres)
-	defer scenes.resources_destroy(&fc, &fres)
+	scenes.setup(&fs.c, &fres)
+	defer scenes.resources_destroy(&fs.c, &fres)
 	fresh.frames_in_flight = 3
 	for _ in 0 ..< 2 {
-		scenes.draw_frame(&fc, scenes.ALL[0], &fres)
-		vg.flush(&fc)
+		scenes.draw_frame(&fs.c, scenes.ALL[0], &fres)
+		vg.renderer_flush(&fs.r, &fs.c)
 	}
-	shot, _ := vg.screenshot(&fc)
+	shot, _ := vg.renderer_screenshot(&fs.r)
 	defer delete(shot.pixels)
 	fd := scenes.compare(want, shot.pixels)
 	defer delete(fd.image)
@@ -199,9 +215,10 @@ in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, c: ^vg.Canvas, res
 }
 
 // An update waits for the next frame's head, so an image read back right
-// after it, with no frame between, still reads what was updated: whole,
-// then a part over it.
-update_check :: proc(g: ^vgg.Gpu_Backend, c: ^vg.Canvas) -> bool {
+// after its frame's work is applied, with no frame drawn between, still
+// reads what was updated: whole, then a part over it.
+update_check :: proc(g: ^vgg.Gpu_Backend, side: ^Side) -> bool {
+	c := &side.c
 	px, part: [16 * 16 * 4]u8
 	for &v, i in px {
 		v = u8(i * 7)
@@ -220,7 +237,11 @@ update_check :: proc(g: ^vgg.Gpu_Backend, c: ^vg.Canvas) -> bool {
 			}
 		}
 	}
-	got, err := vg.read_image(c, id)
+	f: vg.Frame
+	defer vg.frame_destroy(&f)
+	vg.canvas_take(c, &f)
+	vg.renderer_apply(&side.r, &f)
+	got, err := vg.renderer_read_image(&side.r, id)
 	defer delete(got)
 	if err != nil || !slice.equal(got, want[:]) {
 		fmt.println("FAIL update_check:", err)
@@ -233,14 +254,15 @@ update_check :: proc(g: ^vgg.Gpu_Backend, c: ^vg.Canvas) -> bool {
 // vg.draw_scene on both backends, each held to its exact truth within
 // TRUTH_LEVELS: coverage as exact areas, composites and masks as their
 // formulas. Returns the cases a backend failed.
-truth_check :: proc(sw_canvas, gpu_canvas: ^vg.Canvas) -> int {
+truth_check :: proc(sw_side, gpu_side: ^Side) -> int {
 	TRUTH_LEVELS :: 1
 	failed := 0
-	canvases := [2]^vg.Canvas{sw_canvas, gpu_canvas}
+	sides := [2]^Side{sw_side, gpu_side}
 	names := [2]string{"sw", "gpu"}
 	for cs in scene_truth.CASES {
 		worst: [2]f32
-		for c, k in canvases {
+		for side, k in sides {
+			c := &side.c
 			vg.set_size(c, scenes.W, scenes.H)
 			s: vg.Scene
 			vg.scene_init(&s)
@@ -249,8 +271,8 @@ truth_check :: proc(sw_canvas, gpu_canvas: ^vg.Canvas) -> int {
 				fmt.printf("truth %-20s %s: not recorded: %v\n", cs.name, names[k], p)
 				failed += 1
 			}
-			vg.flush(c)
-			shot, err := vg.screenshot(c)
+			vg.renderer_flush(&side.r, c)
+			shot, err := vg.renderer_screenshot(&side.r)
 			if err != nil {
 				fmt.eprintln("screenshot failed:", err)
 				os.exit(2)
@@ -268,11 +290,11 @@ truth_check :: proc(sw_canvas, gpu_canvas: ^vg.Canvas) -> int {
 	return failed
 }
 
-draw :: proc(c: ^vg.Canvas, scene: scenes.Scene, r: ^scenes.Resources, motion: bool) -> []u8 {
-	vg.canvas_motion_blur(c, motion)
-	scenes.draw_frame(c, scene, r)
-	vg.flush(c)
-	shot, err := vg.screenshot(c)
+draw :: proc(side: ^Side, scene: scenes.Scene, r: ^scenes.Resources, motion: bool) -> []u8 {
+	vg.canvas_motion_blur(&side.c, motion)
+	scenes.draw_frame(&side.c, scene, r)
+	vg.renderer_flush(&side.r, &side.c)
+	shot, err := vg.renderer_screenshot(&side.r)
 	if err != nil {
 		fmt.eprintln("screenshot failed:", err)
 		os.exit(2)
@@ -285,13 +307,13 @@ draw :: proc(c: ^vg.Canvas, scene: scenes.Scene, r: ^scenes.Resources, motion: b
 // MOTION_TOLERANCE, plus MOTION_RELATIVE of its size (the GPU blends twins
 // in 16-bit floats), plus MOTION_COVERAGE of the frame's largest (where the
 // backends' coverage differs by a few 8-bit steps, as their pixels may).
-motion_check :: proc(out_dir: string, scene: scenes.Scene, sw: ^vg.Software_Backend, g: ^vgg.Gpu_Backend, sw_canvas, gpu_canvas: ^vg.Canvas, sw_res, gpu_res: ^scenes.Resources, a, b: []u8) -> bool {
+motion_check :: proc(out_dir: string, scene: scenes.Scene, sw: ^vg.Software_Backend, g: ^vgg.Gpu_Backend, sw_side, gpu_side: ^Side, sw_res, gpu_res: ^scenes.Resources, a, b: []u8) -> bool {
 	MOTION_TOLERANCE :: 0.02
 	MOTION_RELATIVE :: 0.01
 	MOTION_COVERAGE :: 4.0 / 255
-	a2 := draw(sw_canvas, scene, sw_res, true)
+	a2 := draw(sw_side, scene, sw_res, true)
 	defer delete(a2)
-	b2 := draw(gpu_canvas, scene, gpu_res, true)
+	b2 := draw(gpu_side, scene, gpu_res, true)
 	defer delete(b2)
 	same := string(a) == string(a2) && string(b) == string(b2)
 	v, n := vg.software_backend_velocity(sw)

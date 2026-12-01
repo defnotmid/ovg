@@ -47,7 +47,7 @@ Image :: struct {
 	flags:    vg.Image_Flags,
 	// Its mip levels, level 0 included (vg.image_level_count).
 	levels:   u32,
-	// The caller's texture (image_borrow_texture), never destroyed here.
+	// The caller's texture (borrow_texture), never destroyed here.
 	borrowed: bool,
 }
 
@@ -58,14 +58,15 @@ Cached_Texture :: struct {
 	last_used: u64,
 }
 
-// A caller-owned texture to render the screen into, passed to `vg.flush`
-// with `output`: a surface's image the host acquired, say. With `recorder`
+// A caller-owned texture to render the screen into, passed to
+// `vg.renderer_flush` or `vg.renderer_draw` with `output`: a surface's
+// image the host acquired, say. With `recorder`
 // set the frame is recorded into it and the host submits it before ovg's
 // next frame, or up to `frames_in_flight` frames later; otherwise the
 // backend records and submits its own. The backend reads `recorder` until
-// then (that frame's flush), so it is a recorder that stays put (not a
-// local of the flush's caller). The backend never
-// reads it back: `vg.screenshot` after such a frame is
+// then (that frame's render), so it is a recorder that stays put (not a
+// local of the render's caller). The backend never
+// reads it back: `vg.renderer_screenshot` after such a frame is
 // Unsupported_Operation, as a window's image is copied from by nothing, and
 // the caller reads its own texture (`read_texture`) when it can.
 Output :: struct {
@@ -138,7 +139,7 @@ Gpu_Backend :: struct {
 	shapes:           Shape_Store,
 	screen_width:     u32,
 	screen_height:    u32,
-	// Default screen target, rendered into when `flush` gets no output.
+	// Default screen target, rendered into when a frame gets no output.
 	offscreen:        ^Image,
 	// The last frame's screen when the backend's own (`offscreen`), for
 	// screenshot; none after a frame into a caller's Output.
@@ -413,51 +414,62 @@ gpu_delete_program :: proc(data: rawptr, program: vg.Backend_Program) {
 	free(p, b.allocator)
 }
 
-// The texture behind a canvas image, for compositing it in host code; 0 if
-// the id is unknown. A texture the backend lets go of waits for the frames
-// this backend submitted; one a host samples in work of its own is the
-// host's to order.
-image_texture :: proc(c: ^vg.Canvas, id: vg.Image_Id) -> gpu.Texture {
-	return image_store_texture(&c.images, id)
+// The texture behind image `id` of renderer `r` (on this backend), for
+// compositing it in host code; 0 if the id is unknown. A texture the backend
+// lets go of waits for the frames this backend submitted; one a host
+// samples in work of its own is the host's to order.
+image_texture :: proc(r: ^vg.Renderer, id: vg.Image_Id) -> gpu.Texture {
+	return image_store_texture(&r.images, id)
 }
 
-// The texture behind an image of a store: a canvas's or a player's
-// (`vg.Player.images`), e.g. the one a `vg.run_external` callback gets.
+// The texture behind an image of a renderer's store, e.g. the one a
+// `vg.run_external` callback gets.
 image_store_texture :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> gpu.Texture {
-	entry := vg.image_store_get(images, id)
-	if entry == nil || entry.image.user == nil {
+	entry, ok := vg.image_store_get(images, id)
+	if !ok || entry.image.user == nil {
 		return 0
 	}
 	return (^Image)(entry.image.user).texture
 }
 
-// An image of canvas `c` (on this backend) that draws `texture`, which stays
-// the caller's: removing the image (vg.delete_image) leaves the texture, and
-// the texture must outlive the frames that draw the image. Given an image
-// this made before (`id`), it points that image at `texture` instead, with
-// no allocation, so an image can follow a texture that changes from frame
-// to frame (another renderer's output). The texture is sampled as `format`
-// with `flags`.
-image_borrow_texture :: proc(c: ^vg.Canvas, id: vg.Image_Id, texture: gpu.Texture, width, height: u32, format: vg.Pixel_Format, flags: vg.Image_Flags = {}) -> vg.Image_Id {
-	b := (^Gpu_Backend)(c.backend.data)
-	info := vg.Image_Info{flags, width, height, format}
+// Binds `texture`, which stays the caller's, as renderer `r`'s keyed image
+// under `key` (on the renderer's thread): a canvas draws it through an
+// empty keyed image of that key and info (vg.create_image_shared_empty).
+// Bound again, the key follows a texture that changes from frame to frame
+// (another renderer's output) with no allocation; a backing the renderer
+// made for the key before is freed. vg.renderer_release(r, key) unbinds
+// it, leaving the texture, which must outlive the frames that draw it.
+// Bind before the frame that draws it is applied, or that frame makes an
+// empty texture for the key instead. The texture is sampled by each
+// canvas's own flags for the image.
+borrow_texture :: proc(r: ^vg.Renderer, key: u64, texture: gpu.Texture, info: vg.Image_Info) {
+	b := (^Gpu_Backend)(r.backend.data)
 	img := Image {
 		texture  = texture,
-		format   = texture_format(format),
-		width    = width,
-		height   = height,
-		flags    = flags,
+		format   = texture_format(info.format),
+		width    = info.width,
+		height   = info.height,
+		flags    = info.flags,
 		levels   = 1,
 		borrowed = true,
 	}
-	if entry := vg.image_store_get(&c.images, id); entry != nil && entry.image.user != nil && (^Image)(entry.image.user).borrowed {
-		(^Image)(entry.image.user)^ = img
-		vg.image_set_info(c, id, info)
-		return id
+	if at, found := r.images.keys[key]; found {
+		if e := vg.slot_map_get(&r.images.keyed, at); e != nil {
+			if own := (^Image)(e.image.user); own != nil && own.borrowed {
+				own^ = img
+				e.info = info
+				return
+			}
+			r.backend.delete_image(r.backend.data, e.image, {})
+			p := new(Image, b.allocator)
+			p^ = img
+			e^ = {info = info, image = {user = p}, key = key}
+			return
+		}
 	}
 	p := new(Image, b.allocator)
 	p^ = img
-	return vg.image_store_add(&c.images, info, {user = p})
+	r.images.keys[key] = vg.slot_map_insert(&r.images.keyed, vg.Image_Entry{info = info, image = {user = p}, key = key})
 }
 
 // The default screen texture of the last frame flushed without an output.
@@ -470,7 +482,7 @@ offscreen_texture :: proc(b: ^Gpu_Backend) -> gpu.Texture {
 // nearness (NEARNESS_FORMAT, larger is nearer) at each screen pixel, each
 // the draws' over the pixel by their coverage over still, farthest ground,
 // as o3d's record_motion_blur takes them. They are written at Color_Output:
-// work reading them, in the frame's recorder after the flush or a later
+// work reading them, in the frame's recorder after its render or a later
 // one, follows a barrier from Color_Output. 0 after a frame without.
 velocity_textures :: proc(b: ^Gpu_Backend) -> (velocity, nearness: gpu.Texture) {
 	if !b.motion_frame || b.velocity == nil || b.nearness == nil {
@@ -737,9 +749,10 @@ gpu_update_image :: proc(data: rawptr, image: ^vg.Backend_Image, info: vg.Image_
 	stride := vg.image_source_stride(src)
 	row := src.width * bpp
 	if img.levels > 1 {
-		// The whole image (image_store_update allows no less): its levels
-		// built as the software backend builds them, in heap memory (they
-		// read the level before; the slab is write-combined), then staged.
+		// The whole image (update_image and renderer_update_image allow no
+		// less): its levels built as the software backend builds them, in
+		// heap memory (they read the level before; the slab is
+		// write-combined), then staged.
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		chain := make([]u8, vg.image_chain_bytes(info), context.temp_allocator)
 		for r in 0 ..< src.height {

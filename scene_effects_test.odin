@@ -13,13 +13,15 @@ import cv "deps:ocurves"
 @(private = "file")
 Effects_Target :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 }
 
 @(private = "file")
 effects_open :: proc(t: ^Effects_Target, w, h: u32, motion := false) {
 	software_backend_init(&t.backend)
-	canvas_init(&t.canvas, software_backend(&t.backend))
+	renderer_init(&t.renderer, software_backend(&t.backend))
+	canvas_init(&t.canvas, renderer_target(&t.renderer))
 	set_size(&t.canvas, w, h)
 	canvas_motion_blur(&t.canvas, motion)
 }
@@ -27,13 +29,14 @@ effects_open :: proc(t: ^Effects_Target, w, h: u32, motion := false) {
 @(private = "file")
 effects_close :: proc(t: ^Effects_Target) {
 	canvas_destroy(&t.canvas)
+	renderer_destroy(&t.renderer)
 	software_backend_destroy(&t.backend)
 }
 
 @(private = "file")
 effects_record :: proc(t: ^Effects_Target, s: ^Scene) -> Scene_Problem {
 	p := draw_scene(&t.canvas, s)
-	flush(&t.canvas)
+	renderer_flush(&t.renderer, &t.canvas)
 	return p
 }
 
@@ -134,7 +137,7 @@ test_scene_filters_match_canvas :: proc(t: ^testing.T) {
 	fill_path(c, &q, paint)
 	layer_pop(c)
 	restore(c)
-	flush(c)
+	renderer_flush(&canvas_t.renderer, c)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "filtered layers differ from the canvas's")
 	lit := 0
 	for i := 3; i < len(scene_t.backend.pixels); i += 4 {
@@ -213,7 +216,7 @@ test_scene_motion_matches_canvas :: proc(t: ^testing.T) {
 	set_motion(c, TRANSFORM_IDENTITY)
 	fill(c, &q, shapes[5])
 	restore(c)
-	flush(c)
+	renderer_flush(&canvas_t.renderer, c)
 
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "pixels differ from the canvas's")
 	sv, _ := software_backend_velocity(&scene_t.backend)
@@ -253,7 +256,8 @@ Effects_Probe :: struct {
 @(private = "file")
 effects_external :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
 	probe := (^Effects_Probe)(user)
-	pixels := image_store_get(images, probe.image).image.pixels
+	e, _ := image_store_get(images, probe.image)
+	pixels := e.image.pixels
 	probe.seen = (^[4]u8)(&pixels[0])^
 	probe.calls += 1
 	(^[4]u8)(&pixels[0])^ = {0, 0, 255, 255}
@@ -469,7 +473,7 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 	layer_backdrop_blur(c, &q, 2)
 	restore(c)
 	restore(c)
-	flush(c)
+	renderer_flush(&canvas_t.renderer, c)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "differs from the canvas's")
 }
 
@@ -559,7 +563,7 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 	fill(c, &q, {{0, 0}, {20, 0}, {20, 16}, {0, 16}}, tp)
 	fill(c, &q, {{20, 0}, {40, 0}, {40, 16}, {20, 16}}, sp)
 	restore(c)
-	flush(c)
+	renderer_flush(&canvas_t.renderer, c)
 	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "differs from the canvas's")
 	// The tile repeats: its first row's red at x 2 and again at x 10.
 	at :: proc(px: []u8, x, y: int) -> [4]u8 {return (^[4]u8)(&px[(y * W + x) * 4])^}
@@ -656,7 +660,7 @@ test_canvas_root_frame_replaces :: proc(t: ^testing.T) {
 		path_rect(&p, 8, 4, 12, 10)
 		fill_path(c, &p, paint_color({0, 0.5, 1, 0.75}))
 		layer_pop(c)
-		flush(c)
+		renderer_flush(&tg.renderer, c)
 		copy(f[:], tg.backend.pixels)
 	}
 	testing.expect(t, frames[0] == frames[1], "the second frame drew over the first")
@@ -698,7 +702,7 @@ test_scene_path_words_match_path :: proc(t: ^testing.T) {
 	_, _, ok := cv.pieces_append(&b, &want)
 	testing.expect(t, ok)
 	testing.expect(t, slice.equal(c.shape_words[:], want[:]), "the Scene's words differ from the Path's")
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 }
 
 // A canvas radial paint whose focal circle lies outside its outer one (a
@@ -719,7 +723,7 @@ test_scene_radial_focal_outside :: proc(t: ^testing.T) {
 	effects_open(&scene_t, 128, 128)
 	defer effects_close(&scene_t)
 	fill_path(&canvas_t.canvas, &p, paint)
-	flush(&canvas_t.canvas)
+	renderer_flush(&canvas_t.renderer, &canvas_t.canvas)
 	s: Scene
 	scene_init(&s)
 	defer scene_destroy(&s)
@@ -729,7 +733,7 @@ test_scene_radial_focal_outside :: proc(t: ^testing.T) {
 	radial := scene_add_paint(&s, Scene_Radial{transform = id, focal = {20, 20}, focal_r = 10, center = {100, 100}, radius = 40, stops = {at, 2}})
 	scene_draw(&s, Scene_Fill{path = scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {128, 0}, {128, 128}, {0, 128}}), transform = id, look = scene_look(radial)})
 	testing.expect_value(t, draw_scene(&scene_t.canvas, &s), Scene_Problem{})
-	flush(&scene_t.canvas)
+	renderer_flush(&scene_t.renderer, &scene_t.canvas)
 	testing.expect(t, slice.equal(canvas_t.backend.pixels[:], scene_t.backend.pixels[:]), "the canvas's radial differs from the Scene's")
 }
 
@@ -754,7 +758,7 @@ test_draw_scene_in_order :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 4, 4)
 	fill_path(c, &p, paint_color({0, 0, 1, 1}))
-	flush(c)
+	renderer_flush(&tg.renderer, c)
 	at :: proc(px: []u8, x: int) -> [4]u8 {return (^[4]u8)(&px[x * 4])^}
 	px := tg.backend.pixels[:]
 	testing.expect_value(t, at(px, 2), [4]u8{0, 0, 255, 255})

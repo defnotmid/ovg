@@ -101,13 +101,13 @@ image_id_valid :: #force_inline proc "contextless" (id: Image_Id) -> bool {
 
 // ---- image filters ------------------------------------------------------------------
 //
-// Filters are recorded by `filter_image` and run in order at flush. They read
-// and write premultiplied images of one size (Gray8 and Gray16 sources are
-// read as GPU samplers return them, see `tex_type_for`). The target may be one
-// of the inputs. Color math follows SVG 1.1 Filter Effects / W3C Compositing:
-// matrices and blend functions act on straight (unpremultiplied) color in
-// whatever space the pixels are in; convert with `Color_Space_Convert` for
-// SVG's default linearRGB filter space.
+// Filters are recorded by `filter_image` and run in order when the frame
+// renders. They read and write premultiplied images of one size (Gray8 and
+// Gray16 sources are read as GPU samplers return them, see `tex_type_for`).
+// The target may be one of the inputs. Color math follows SVG 1.1 Filter
+// Effects / W3C Compositing: matrices and blend functions act on straight
+// (unpremultiplied) color in whatever space the pixels are in; convert with
+// `Color_Space_Convert` for SVG's default linearRGB filter space.
 
 // What a blur reads beyond the image: transparent black (SVG) or the edge
 // pixels.
@@ -595,33 +595,54 @@ Backend_Image :: struct {
 	user:   rawptr,
 }
 
-Image_Entry :: struct {
-	info:     Image_Info,
-	image:    Backend_Image,
-	// No storage: a stand-in id (see `image_store_alloc_virtual`).
-	virtual:  bool,
-	// A stand-in's image once one is made for it: image_store_get gives
-	// that image's entry.
-	stands_for: Image_Id,
-	// Storage owned elsewhere (`Shared_Images`): never freed through
-	// this store.
-	borrowed: bool,
+// Image ids name their canvas: Key.idx holds the canvas's owner index
+// (renderer_target) in its high 16 bits and the image's slot in that
+// canvas's table in its low 16, so canvases issue ids without a lock and
+// a renderer looks an id up by two flat indexes. A canvas keeps fewer than
+// IMAGE_SLOTS images alive at once.
+IMAGE_SLOTS :: 1 << 16
+
+image_id_owner :: #force_inline proc "contextless" (id: Image_Id) -> u32 {
+	return id.key.idx >> 16
 }
 
-// Maps `Image_Id`s to backend images. Owned by the canvas; backends receive
-// it in `render` to resolve the images a command references.
-//
-// A recording store (`canvas_init_recording`) has no backend: allocations,
-// uploads and frees become `Image_Op`s, with the uploaded pixels, for a
-// `Player` to apply on the thread that owns the backend. Ids are issued
-// here either way, so recorded commands name the images the player makes.
-Image_Store :: struct {
-	backend:   Backend,
-	entries:   Slot_Map(Image_Entry),
-	recording: bool,
-	ops:       [dynamic]Image_Op,
+@(private)
+image_id_slot :: #force_inline proc "contextless" (id: Image_Id) -> Key {
+	return {id.key.idx & (IMAGE_SLOTS - 1), id.key.gen}
+}
+
+@(private)
+image_id_make :: #force_inline proc "contextless" (owner: u32, slot: Key) -> Image_Id {
+	assert_contextless(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS images alive")
+	return {{owner << 16 | slot.idx, slot.gen}}
+}
+
+// ---- a canvas's images ---------------------------------------------------------------
+
+// What a canvas knows of one of its images while it records: its info,
+// and whether it is a stand-in or a keyed image's alias. The backing is
+// the renderer's.
+Image_Record :: struct {
+	info:       Image_Info,
+	// No storage: a stand-in id (image_table_alloc_virtual), naming the
+	// image it stands for once one is set.
+	virtual:    bool,
+	stands_for: Image_Id,
+	// A keyed image (create_image_shared): the canvas's id for the
+	// renderer's backing under `key`.
+	keyed:      bool,
+	key:        u64,
+}
+
+// A canvas's images: their ids and infos, and the image work since the
+// last frame was handed over, logged as `Image_Op`s with the pixels they
+// upload, which a renderer applies on its thread before drawing the frame.
+Image_Table :: struct {
+	owner:   u32,
+	entries: Slot_Map(Image_Record),
+	ops:     [dynamic]Image_Op,
 	// Copied upload pixels (`Image_Op.copied`).
-	pixels:    [dynamic]u8,
+	pixels:  [dynamic]u8,
 }
 
 Image_Op_Kind :: enum u8 {
@@ -629,15 +650,18 @@ Image_Op_Kind :: enum u8 {
 	Realloc,
 	Update,
 	Remove,
-	// Alloc + Update of an image every player may share (`Shared_Images`),
-	// found by `key`.
-	Share,
-	// A stand-in id (`image_store_alloc_virtual`) naming the image it
-	// stands for (`stands_for`) until its Remove.
+	// A keyed image (create_image_shared): its backing under `key`, made if
+	// the renderer has none, filled from the op's pixels when there are
+	// any; the id is the canvas's alias for it.
+	Keyed,
+	// A stand-in id (image_table_alloc_virtual) naming the image it stands
+	// for (`stands_for`) until its Remove.
 	Stand_In,
+	// New sampling flags (image_set_flags): the backing and its pixels stay.
+	Set_Flags,
 }
 
-// One step of image work logged by a recording store, applied in order.
+// One step of a canvas's image work, applied in order.
 Image_Op :: struct {
 	kind:     Image_Op_Kind,
 	id:       Image_Id,
@@ -646,8 +670,9 @@ Image_Op :: struct {
 	x, y:     u32,
 	width:    u32,
 	height:   u32,
-	// Update, Share: tightly packed pixels, borrowed from the caller (a
-	// stable source) or copied into the store's `pixels`.
+	// Update, Keyed: tightly packed pixels, borrowed from the caller (a
+	// stable source) or copied into the table's `pixels`; a Keyed op with
+	// neither makes an empty image.
 	borrowed: []u8,
 	copied:   Range,
 	key:      u64,
@@ -655,193 +680,273 @@ Image_Op :: struct {
 	stands_for: Image_Id,
 }
 
-image_store_init :: proc(s: ^Image_Store, backend: Backend, allocator := context.allocator) {
-	s.backend = backend
-	slot_map_init(&s.entries, allocator)
-	s.ops = make([dynamic]Image_Op, allocator)
-	s.pixels = make([dynamic]u8, allocator)
+@(private)
+image_table_init :: proc(t: ^Image_Table, owner: u32, allocator := context.allocator) {
+	t.owner = owner
+	slot_map_init(&t.entries, allocator)
+	t.ops = make([dynamic]Image_Op, allocator)
+	t.pixels = make([dynamic]u8, allocator)
 }
 
-image_store_alloc :: proc(s: ^Image_Store, info: Image_Info) -> (Image_Id, Error) {
-	if s.recording {
-		id := Image_Id{slot_map_insert(&s.entries, Image_Entry{info = info})}
-		append(&s.ops, Image_Op{kind = .Alloc, id = id, info = info})
-		return id, nil
+@(private)
+image_table_destroy :: proc(t: ^Image_Table) {
+	slot_map_destroy(&t.entries)
+	delete(t.ops)
+	delete(t.pixels)
+}
+
+@(private)
+image_table_insert :: proc(t: ^Image_Table, r: Image_Record) -> Image_Id {
+	return image_id_make(t.owner, slot_map_insert(&t.entries, r))
+}
+
+// Image `id`'s record, nil for another canvas's id or a stale one.
+image_table_get :: proc(t: ^Image_Table, id: Image_Id) -> ^Image_Record {
+	if image_id_owner(id) != t.owner {
+		return nil
 	}
-	img, err := s.backend.alloc_image(s.backend.data, info)
-	if err != nil {
-		return {}, err
+	return slot_map_get(&t.entries, image_id_slot(id))
+}
+
+image_table_info :: proc(t: ^Image_Table, id: Image_Id) -> (Image_Info, bool) {
+	r := image_table_get(t, id)
+	if r == nil {
+		return {}, false
 	}
-	return {slot_map_insert(&s.entries, Image_Entry{info = info, image = img})}, nil
+	return r.info, true
 }
 
-// An image whose backend storage was made outside the store (a backend's
-// own constructor, such as ovg/gpu's image_borrow_texture); removing it
-// frees the storage through the backend as any other.
-image_store_add :: proc(s: ^Image_Store, info: Image_Info, image: Backend_Image) -> Image_Id {
-	return {slot_map_insert(&s.entries, Image_Entry{info = info, image = image})}
+@(private)
+image_table_alloc :: proc(t: ^Image_Table, info: Image_Info) -> Image_Id {
+	id := image_table_insert(t, {info = info})
+	append(&t.ops, Image_Op{kind = .Alloc, id = id, info = info})
+	return id
 }
 
-// An id with `info` but no backend storage. The layer stack records drawing
-// against such stand-ins and replaces them with real images before the frame
-// reaches the backend.
-image_store_alloc_virtual :: proc(s: ^Image_Store, info: Image_Info) -> Image_Id {
-	return {slot_map_insert(&s.entries, Image_Entry{info = info, virtual = true})}
+// An id with `info` but no storage. The layer stack records drawing against
+// such stand-ins and points them at real images before the frame is handed
+// over.
+@(private)
+image_table_alloc_virtual :: proc(t: ^Image_Table, info: Image_Info) -> Image_Id {
+	return image_table_insert(t, {info = info, virtual = true})
 }
 
-// Points stand-in `id` at image `target`: image_store_get(id) gives
-// target's entry from now on. A recording store logs it, so a player's
-// store resolves the id alike.
-image_store_stand_in :: proc(s: ^Image_Store, id, target: Image_Id) {
-	e := slot_map_get(&s.entries, id.key)
-	if e == nil || !e.virtual {
+// Points stand-in `id` at image `target`, for the renderer to resolve
+// alike.
+@(private)
+image_table_stand_in :: proc(t: ^Image_Table, id, target: Image_Id) {
+	r := image_table_get(t, id)
+	if r == nil || !r.virtual {
 		return
 	}
-	e.stands_for = target
-	if s.recording {
-		append(&s.ops, Image_Op{kind = .Stand_In, id = id, info = e.info, stands_for = target})
-	}
+	r.stands_for = target
+	append(&t.ops, Image_Op{kind = .Stand_In, id = id, info = r.info, stands_for = target})
 }
 
-// An image filled with `src` that players of recorded frames create once
-// under `key` and share (`Shared_Images`); elsewhere a plain image. With
-// `stable`, `src.data` stays valid and unchanged until every recorded frame
-// using it is played, and a recording borrows it instead of copying (as do
-// players on backends that read images from memory).
-image_store_alloc_shared :: proc(s: ^Image_Store, info: Image_Info, src: Image_Source, key: u64, stable: bool) -> (id: Image_Id, err: Error) {
-	if !s.recording {
-		id = image_store_alloc(s, info) or_return
-		if err = image_store_update(s, id, src, 0, 0); err != nil {
-			image_store_remove(s, id)
-			return {}, err
+// A keyed image: the renderer's one backing under `key` for every canvas
+// that names it, made from `src` by whichever canvas's frame it applies
+// first (or empty with no `src`, for state the render writes). With
+// `stable`, `src.data` stays valid and unchanged until every frame naming
+// the key has rendered, and is borrowed instead of copied (the image's
+// level 0 alone: one that builds mips copies, as does one whose rows have a
+// stride).
+@(private)
+image_table_keyed :: proc(t: ^Image_Table, info: Image_Info, src: Maybe(Image_Source), key: u64, stable: bool) -> (id: Image_Id, err: Error) {
+	op := Image_Op{kind = .Keyed, info = info, key = key}
+	if s, has := src.?; has {
+		if s.width != info.width || s.height != info.height || s.format != info.format {
+			return {}, .Image_Update_With_Different_Format
 		}
-		return id, nil
+		op.width, op.height = s.width, s.height
+		if stable && .Generate_Mipmaps not_in info.flags && image_source_stride(s) == s.width * bytes_per_pixel(s.format) {
+			op.borrowed = s.data[:s.width * s.height * bytes_per_pixel(s.format)]
+		} else {
+			op.copied = image_table_copy_pixels(t, s)
+		}
 	}
-	if src.width != info.width || src.height != info.height || src.format != info.format {
-		return {}, .Image_Update_With_Different_Format
-	}
-	id = Image_Id{slot_map_insert(&s.entries, Image_Entry{info = info, borrowed = true})}
-	op := Image_Op{kind = .Share, id = id, info = info, width = src.width, height = src.height, key = key}
-	// Borrowed pixels are level 0 alone: an image with levels copies, and the
-	// player's upload builds them.
-	if stable && .Generate_Mipmaps not_in info.flags && image_source_stride(src) == src.width * bytes_per_pixel(src.format) {
-		op.borrowed = src.data[:src.width * src.height * bytes_per_pixel(src.format)]
-	} else {
-		op.copied = image_store_copy_pixels(s, src)
-	}
-	append(&s.ops, op)
+	id = image_table_insert(t, {info = info, keyed = true, key = key})
+	op.id = id
+	append(&t.ops, op)
 	return id, nil
 }
 
-// Replaces the image's storage with a fresh allocation; contents are lost.
-image_store_realloc :: proc(s: ^Image_Store, id: Image_Id, info: Image_Info) -> Error {
-	entry := slot_map_get(&s.entries, id.key)
-	if entry == nil {
+// A fresh allocation for `id`; contents are lost. A keyed image keeps its
+// backing for every canvas naming it, so it can't change: a new size or
+// format is a new key.
+@(private)
+image_table_realloc :: proc(t: ^Image_Table, id: Image_Id, info: Image_Info) -> Error {
+	r := image_table_get(t, id)
+	if r == nil {
 		return .Image_Id_Not_Found
 	}
-	if s.recording {
-		entry^ = {info = info}
-		append(&s.ops, Image_Op{kind = .Realloc, id = id, info = info})
-		return nil
+	if r.keyed || r.virtual {
+		return .Unsupported_Operation
 	}
-	img, err := s.backend.alloc_image(s.backend.data, info)
-	if err != nil {
-		return err
-	}
-	if !entry.borrowed {
-		s.backend.delete_image(s.backend.data, entry.image, id)
-	}
-	entry^ = {info = info, image = img}
+	r.info = info
+	append(&t.ops, Image_Op{kind = .Realloc, id = id, info = info})
 	return nil
 }
 
-// Image `id`'s entry; a stand-in's (image_store_alloc_virtual) is the
-// entry of the image it stands for once one is set (nil once that is
-// gone), itself until then.
-image_store_get :: proc(s: ^Image_Store, id: Image_Id) -> ^Image_Entry {
-	e := slot_map_get(&s.entries, id.key)
-	if e != nil && e.virtual && e.stands_for != {} {
-		return slot_map_get(&s.entries, e.stands_for.key)
-	}
-	return e
-}
-
-image_store_info :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Info, bool) {
-	entry := slot_map_get(&s.entries, id.key)
-	if entry == nil {
-		return {}, false
-	}
-	return entry.info, true
-}
-
-image_store_update :: proc(s: ^Image_Store, id: Image_Id, src: Image_Source, x, y: u32) -> Error {
-	entry := slot_map_get(&s.entries, id.key)
-	if entry == nil {
+// New sampling flags (Nearest, Repeat_X, Repeat_Y, Flip_Y) for `id`, its
+// backing and pixels kept: the canvas's own entry carries them, so canvases
+// naming one keyed image may sample it differently.
+@(private)
+image_table_set_flags :: proc(t: ^Image_Table, id: Image_Id, flags: Image_Flags) -> Error {
+	r := image_table_get(t, id)
+	if r == nil {
 		return .Image_Id_Not_Found
 	}
-	if x + src.width > entry.info.width || y + src.height > entry.info.height {
+	SAMPLING :: Image_Flags{.Nearest, .Repeat_X, .Repeat_Y, .Flip_Y}
+	r.info.flags = r.info.flags - SAMPLING + (flags & SAMPLING)
+	append(&t.ops, Image_Op{kind = .Set_Flags, id = id, info = r.info})
+	return nil
+}
+
+@(private)
+image_table_update :: proc(t: ^Image_Table, id: Image_Id, src: Image_Source, x, y: u32) -> Error {
+	r := image_table_get(t, id)
+	if r == nil {
+		return .Image_Id_Not_Found
+	}
+	if x + src.width > r.info.width || y + src.height > r.info.height {
 		return .Image_Update_Out_Of_Bounds
 	}
-	if src.format != entry.info.format {
+	if src.format != r.info.format {
 		return .Image_Update_With_Different_Format
 	}
 	// Levels come from the whole of level 0.
-	if .Generate_Mipmaps in entry.info.flags && (x != 0 || y != 0 || src.width != entry.info.width || src.height != entry.info.height) {
+	if .Generate_Mipmaps in r.info.flags && (x != 0 || y != 0 || src.width != r.info.width || src.height != r.info.height) {
 		return .Unsupported_Operation
 	}
-	if s.recording {
-		append(&s.ops, Image_Op{kind = .Update, id = id, info = entry.info, x = x, y = y, width = src.width, height = src.height, copied = image_store_copy_pixels(s, src)})
-		return nil
-	}
-	return s.backend.update_image(s.backend.data, &entry.image, entry.info, src, x, y)
+	append(&t.ops, Image_Op{kind = .Update, id = id, info = r.info, x = x, y = y, width = src.width, height = src.height, copied = image_table_copy_pixels(t, src)})
+	return nil
 }
 
-image_store_remove :: proc(s: ^Image_Store, id: Image_Id) {
-	entry, ok := slot_map_remove(&s.entries, id.key)
-	if !ok {
-		return
-	}
-	if entry.virtual {
-		// A player's store holds a stand-in once it was logged.
-		if s.recording && entry.stands_for != {} {
-			append(&s.ops, Image_Op{kind = .Remove, id = id})
-		}
-		return
-	}
-	if s.recording {
-		append(&s.ops, Image_Op{kind = .Remove, id = id})
-	} else if !entry.borrowed {
-		s.backend.delete_image(s.backend.data, entry.image, id)
-	}
-}
-
-image_store_destroy :: proc(s: ^Image_Store) {
-	if !s.recording {
-		for &slot, idx in s.entries.slots {
-			if slot.occupied && !slot.value.virtual && !slot.value.borrowed {
-				s.backend.delete_image(s.backend.data, slot.value.image, {Key{u32(idx), slot.gen}})
-			}
-		}
-	}
-	slot_map_destroy(&s.entries)
-	delete(s.ops)
-	delete(s.pixels)
-}
-
-// Appends `src`'s rows tightly packed to the store's pixels.
 @(private)
-image_store_copy_pixels :: proc(s: ^Image_Store, src: Image_Source) -> Range {
+image_table_remove :: proc(t: ^Image_Table, id: Image_Id) {
+	r, ok := slot_map_remove(&t.entries, image_id_slot(id))
+	if !ok || image_id_owner(id) != t.owner {
+		return
+	}
+	// A stand-in reaches the renderer only once it is pointed at an image.
+	if r.virtual && r.stands_for == {} {
+		return
+	}
+	append(&t.ops, Image_Op{kind = .Remove, id = id})
+}
+
+// Appends `src`'s rows tightly packed to the table's pixels.
+@(private)
+image_table_copy_pixels :: proc(t: ^Image_Table, src: Image_Source) -> Range {
 	row := int(src.width * bytes_per_pixel(src.format))
 	stride := int(image_source_stride(src))
-	start := len(s.pixels)
-	if need := start + row * int(src.height); need > cap(s.pixels) {
-		reserve(&s.pixels, max(need, 2 * cap(s.pixels)))
+	start := len(t.pixels)
+	if need := start + row * int(src.height); need > cap(t.pixels) {
+		reserve(&t.pixels, max(need, 2 * cap(t.pixels)))
 	}
-	resize(&s.pixels, start + row * int(src.height))
+	resize(&t.pixels, start + row * int(src.height))
 	for y in 0 ..< int(src.height) {
-		copy(s.pixels[start + y * row:][:row], src.data[y * stride:][:row])
+		copy(t.pixels[start + y * row:][:row], src.data[y * stride:][:row])
 	}
 	return {u32(start), u32(row * int(src.height))}
+}
+
+// ---- a renderer's images -------------------------------------------------------------
+
+Image_Entry :: struct {
+	info:     Image_Info,
+	image:    Backend_Image,
+	// No storage: a stand-in, resolved to the image it stands for.
+	virtual:  bool,
+	stands_for: Image_Id,
+	// A keyed image's alias: its backing is the keyed table's entry under
+	// `key` (`at` caches where it was last found).
+	keyed:    bool,
+	key:      u64,
+	at:       Key,
+	// Storage owned elsewhere (a caller's texture, borrowed pixels): never
+	// freed through the store.
+	borrowed: bool,
+}
+
+// The images a renderer backs, for every canvas that feeds it: a slot table
+// per owner (renderer_target), indexed by the ids' slots, and the keyed
+// images (create_image_shared, vgg.borrow_texture) by key. Backends
+// receive it in `render` to resolve the images a frame names.
+Image_Store :: struct {
+	backend: Backend,
+	owners:  [dynamic]Slot_Map(Image_Entry),
+	keyed:   Slot_Map(Image_Entry),
+	keys:    map[u64]Key,
+}
+
+@(private)
+image_store_init :: proc(s: ^Image_Store, backend: Backend, allocator := context.allocator) {
+	s.backend = backend
+	s.owners = make([dynamic]Slot_Map(Image_Entry), allocator)
+	slot_map_init(&s.keyed, allocator)
+	s.keys = make(map[u64]Key, allocator)
+}
+
+// Image `id`'s entry: a stand-in's is the entry of the image it stands for
+// once one is set, and a keyed image's alias resolves to its backing's,
+// its info (sampling flags) the alias's own. Nil for an id the store
+// doesn't hold.
+image_store_get :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Entry, bool) {
+	e := image_store_entry(s, id)
+	if e == nil {
+		return {}, false
+	}
+	if e.virtual {
+		if e.stands_for == {} {
+			return e^, true
+		}
+		target := image_store_entry(s, e.stands_for)
+		if target == nil {
+			return {}, false
+		}
+		e = target
+	}
+	if e.keyed {
+		backing := image_store_backing(s, e)
+		if backing == nil {
+			return {}, false
+		}
+		out := backing^
+		out.info = e.info
+		return out, true
+	}
+	return e^, true
+}
+
+image_store_info :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Info, bool) {
+	e, ok := image_store_get(s, id)
+	return e.info, ok
+}
+
+// The entry stored under `id` itself (no stand-in or alias followed).
+@(private)
+image_store_entry :: proc(s: ^Image_Store, id: Image_Id) -> ^Image_Entry {
+	o := image_id_owner(id)
+	if int(o) >= len(s.owners) {
+		return nil
+	}
+	return slot_map_get(&s.owners[o], image_id_slot(id))
+}
+
+// A keyed alias's backing, found again by key when where it was cached
+// no longer holds it (the key was released and made again).
+@(private)
+image_store_backing :: proc(s: ^Image_Store, alias: ^Image_Entry) -> ^Image_Entry {
+	if b := slot_map_get(&s.keyed, alias.at); b != nil && b.key == alias.key {
+		return b
+	}
+	at, found := s.keys[alias.key]
+	if !found {
+		return nil
+	}
+	alias.at = at
+	return slot_map_get(&s.keyed, at)
 }
 
 // ---- mip levels -------------------------------------------------------------------

@@ -16,7 +16,7 @@ void_backend :: proc(b: ^Void_Backend) -> Backend {
 			b := (^Void_Backend)(data)
 			b.width, b.height = width, height
 		},
-		render = proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Frame) {
+		render = proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
 			b := (^Void_Backend)(data)
 			b.last_frame_commands = len(frame.commands)
 		},

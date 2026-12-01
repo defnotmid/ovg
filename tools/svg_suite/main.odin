@@ -9,8 +9,8 @@
 //     odin run tools/svg_suite -collection:deps=.. -o:speed -- -bench:file.svg [-n:20]
 //
 // `-dump:dir` writes the failing renders there (for debugging; keep it out
-// of the repository). `-bench` times parsing, recording (draw calls on a
-// recording canvas) and a full software render of one file.
+// of the repository). `-bench` times parsing, recording (draw calls, the
+// frames taken and not rendered) and a full software render of one file.
 package svg_suite
 
 import "core:fmt"
@@ -118,8 +118,11 @@ main :: proc() {
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
 	defer vg.software_backend_destroy(&sw)
+	vr: vg.Renderer
+	vg.renderer_init(&vr, vg.software_backend(&sw))
+	defer vg.renderer_destroy(&vr)
 	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw))
+	vg.canvas_init(&c, vg.renderer_target(&vr))
 	defer vg.canvas_destroy(&c)
 	r: svg.Renderer
 	defer svg.renderer_destroy(&r, &c)
@@ -133,7 +136,7 @@ main :: proc() {
 		opts.root = root
 	}
 	for f in files {
-		res := run_one(f, &c, &sw, &r, &fonts, opts)
+		res := run_one(f, &vr, &c, &sw, &r, &fonts, opts)
 		rel := f
 		if root != "" {
 			rel, _ = filepath.rel(root, f)
@@ -214,7 +217,7 @@ collect :: proc(path: string, files: ^[dynamic]string) {
 	}
 }
 
-run_one :: proc(svg_path: string, c: ^vg.Canvas, sw: ^vg.Software_Backend, r: ^svg.Renderer, fonts: ^vg.Font_Collection, opts: Options) -> (res: Result) {
+run_one :: proc(svg_path: string, vr: ^vg.Renderer, c: ^vg.Canvas, sw: ^vg.Software_Backend, r: ^svg.Renderer, fonts: ^vg.Font_Collection, opts: Options) -> (res: Result) {
 	png_path := strings.concatenate({svg_path[:len(svg_path) - 4], ".png"}, context.temp_allocator)
 	png, perr := os.read_entire_file(png_path, context.temp_allocator)
 	if perr != nil {
@@ -247,7 +250,7 @@ run_one :: proc(svg_path: string, c: ^vg.Canvas, sw: ^vg.Software_Backend, r: ^s
 	if perr2 == .None && doc.width > 0 && doc.height > 0 {
 		svg.draw(c, r, &doc, &text, vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height))
 	}
-	vg.flush(c)
+	vg.renderer_flush(vr, c)
 	svg.renderer_unbind(r, c)
 	px := sw.pixels
 	refpx := ref[:w * h * 4]
@@ -312,9 +315,17 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	h := u32(f32(w) * doc.height / doc.width)
 	xf := vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height)
 
-	// Recording: the CPU side of drawing (shapes, commands).
+	sw: vg.Software_Backend
+	vg.software_backend_init(&sw)
+	defer vg.software_backend_destroy(&sw)
+	vr: vg.Renderer
+	vg.renderer_init(&vr, vg.software_backend(&sw))
+	defer vg.renderer_destroy(&vr)
+
+	// Recording: the CPU side of drawing (shapes, commands), frames taken
+	// and not rendered.
 	rc: vg.Canvas
-	vg.canvas_init_recording(&rc)
+	vg.canvas_init(&rc, vg.renderer_target(&vr))
 	defer vg.canvas_destroy(&rc)
 	rr: svg.Renderer
 	defer svg.renderer_destroy(&rr, &rc)
@@ -322,8 +333,8 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	text: svg.Layout
 	svg.layout(&doc, fonts, &text)
 	defer svg.layout_destroy(&text)
-	frame: vg.Recorded_Frame
-	defer vg.recorded_frame_destroy(&frame)
+	frame: vg.Frame
+	defer vg.frame_destroy(&frame)
 	record_best := max(f64)
 	for _ in 0 ..< n {
 		t0 := time.tick_now()
@@ -333,11 +344,8 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 		record_best = min(record_best, time.duration_milliseconds(time.tick_since(t0)))
 	}
 
-	sw: vg.Software_Backend
-	vg.software_backend_init(&sw)
-	defer vg.software_backend_destroy(&sw)
 	c: vg.Canvas
-	vg.canvas_init(&c, vg.software_backend(&sw))
+	vg.canvas_init(&c, vg.renderer_target(&vr))
 	defer vg.canvas_destroy(&c)
 	r: svg.Renderer
 	defer svg.renderer_destroy(&r, &c)
@@ -348,7 +356,7 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 		vg.set_size(&c, w, h)
 		vg.clear_rect(&c, 0, 0, w, h, vg.WHITE)
 		svg.draw(&c, &r, &doc, &text, xf)
-		vg.flush(&c)
+		vg.renderer_flush(&vr, &c)
 		sw_best = min(sw_best, time.duration_milliseconds(time.tick_since(t0)))
 	}
 	fmt.printfln("%s: %d bytes, %d nodes, %d shapes, %d path segments, %d servers", path, len(data), len(doc.nodes), len(doc.shapes), len(doc.geometry.kinds), len(doc.servers))

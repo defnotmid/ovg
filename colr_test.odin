@@ -12,6 +12,7 @@ COLR_TEST_FONT :: #load("assets/colr_test.ttf")
 @(private = "file")
 Colr_Fx :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 	font:    Font,
 	path:    Path,
@@ -20,7 +21,8 @@ Colr_Fx :: struct {
 @(private = "file")
 fx_open :: proc(s: ^Colr_Fx) {
 	software_backend_init(&s.backend)
-	canvas_init(&s.canvas, software_backend(&s.backend))
+	renderer_init(&s.renderer, software_backend(&s.backend))
+	canvas_init(&s.canvas, renderer_target(&s.renderer))
 	s.font, _ = font_load(COLR_TEST_FONT)
 }
 
@@ -29,6 +31,7 @@ fx_close :: proc(s: ^Colr_Fx) {
 	path_destroy(&s.path)
 	font_destroy(&s.font)
 	canvas_destroy(&s.canvas)
+	renderer_destroy(&s.renderer)
 	software_backend_destroy(&s.backend)
 }
 
@@ -39,7 +42,7 @@ fx_draw :: proc(s: ^Colr_Fx, r: rune, fg: Paint) {
 	clear_rect(&s.canvas, 0, 0, 100, 100, WHITE)
 	g := [1]Positioned_Glyph{{font_glyph_index(&s.font, r), 0, 80}}
 	fill_glyph_outlines(&s.canvas, &s.font, g[:], 0.1, fg, &s.path)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 }
 
 @(private = "file")
@@ -152,7 +155,10 @@ test_colr_emoji_fallback :: proc(t: ^testing.T) {
 	software_backend_init(&sw)
 	defer software_backend_destroy(&sw)
 	c: Canvas
-	canvas_init(&c, software_backend(&sw))
+	r: Renderer
+	renderer_init(&r, software_backend(&sw))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 140, 140)
 	clear_rect(&c, 0, 0, 140, 140, WHITE)
@@ -162,7 +168,7 @@ test_colr_emoji_fallback :: proc(t: ^testing.T) {
 	for run in l.runs {
 		fill_glyph_outlines(&c, text_layout_font(&l, run), l.glyphs[run.first:][:run.count], run.em, paint_color(BLACK), &path)
 	}
-	flush(&c)
+	renderer_flush(&r, &c)
 	orange := 0
 	for i := 0; i < len(sw.pixels); i += 4 {
 		r, g, b := sw.pixels[i], sw.pixels[i + 1], sw.pixels[i + 2]

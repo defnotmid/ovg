@@ -15,19 +15,22 @@ import ft "deps:oglyph/font"
 @(private = "file")
 Sw :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 }
 
 @(private = "file")
 sw_open :: proc(s: ^Sw, w, h: u32) {
 	software_backend_init(&s.backend)
-	canvas_init(&s.canvas, software_backend(&s.backend))
+	renderer_init(&s.renderer, software_backend(&s.backend))
+	canvas_init(&s.canvas, renderer_target(&s.renderer))
 	set_size(&s.canvas, w, h)
 }
 
 @(private = "file")
 sw_close :: proc(s: ^Sw) {
 	canvas_destroy(&s.canvas)
+	renderer_destroy(&s.renderer)
 	software_backend_destroy(&s.backend)
 }
 
@@ -132,7 +135,10 @@ test_path_shapes :: proc(t: ^testing.T) {
 test_path_queries :: proc(t: ^testing.T) {
 	vb: Void_Backend
 	c: Canvas
-	canvas_init(&c, void_backend(&vb))
+	r: Renderer
+	renderer_init(&r, void_backend(&vb))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 100, 100)
 	p: Path
@@ -191,7 +197,10 @@ test_gradient_synthesize :: proc(t: ^testing.T) {
 test_canvas_void :: proc(t: ^testing.T) {
 	vb: Void_Backend
 	c: Canvas
-	canvas_init(&c, void_backend(&vb))
+	r: Renderer
+	renderer_init(&r, void_backend(&vb))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 200, 200)
 	p: Path
@@ -202,7 +211,7 @@ test_canvas_void :: proc(t: ^testing.T) {
 	sp.stroke.line_width = 2
 	stroke_path(&c, &p, sp)
 	clear_rect(&c, 0, 0, 10, 10, WHITE)
-	flush(&c)
+	renderer_flush(&r, &c)
 	// The fill and the stroke are shapes in one draw (after the frame's
 	// render target), then the clear.
 	testing.expect_value(t, vb.last_frame_commands, 3)
@@ -224,7 +233,7 @@ test_sw_clear :: proc(t: ^testing.T) {
 	defer sw_close(&s)
 	clear_rect(&s.canvas, 0, 0, 16, 16, rgb(255, 0, 0))
 	clear_rect(&s.canvas, 4, 4, 2, 2, rgb(0, 0, 255))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 0, 0), [4]u8{255, 0, 0, 255})
 	testing.expect_value(t, px(&s, 15, 15), [4]u8{255, 0, 0, 255})
 	testing.expect_value(t, px(&s, 5, 5), [4]u8{0, 0, 255, 255})
@@ -241,7 +250,7 @@ test_sw_fill_rect :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 8, 8, 16, 16)
 	fill_path(&s.canvas, &p, paint_color(rgb(0, 0, 255)))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 16, 16), [4]u8{0, 0, 255, 255})
 	testing.expect_value(t, px(&s, 8, 8), [4]u8{0, 0, 255, 255})
 	testing.expect_value(t, px(&s, 23, 23), [4]u8{0, 0, 255, 255})
@@ -262,7 +271,7 @@ test_sw_no_seams :: proc(t: ^testing.T) {
 	fp := paint_color({0, 0, 0, 0.5})
 	fp.anti_alias = false
 	fill_path(&s.canvas, &p, fp)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	want := px(&s, 6, 20)
 	for i in u32(4) ..< 28 {
 		testing.expectf(t, px(&s, i, i) == want, "diagonal pixel %d: %v != %v", i, px(&s, i, i), want)
@@ -279,7 +288,7 @@ test_sw_rounded_rect_aa :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rounded_rect(&p, 8, 8, 48, 48, 12)
 	fill_path(&s.canvas, &p, paint_color(rgb(0, 0, 255)))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{0, 0, 255, 255})
 	testing.expect_value(t, px(&s, 2, 2), [4]u8{255, 255, 255, 255})
 	testing.expect(t, px(&s, 8, 8).r > 200)
@@ -309,7 +318,7 @@ test_sw_concave_star :: proc(t: ^testing.T) {
 	}
 	path_close(&p)
 	fill_path(&s.canvas, &p, paint_color(BLACK))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{0, 0, 0, 255})
 	testing.expect_value(t, px(&s, 1, 1), [4]u8{255, 255, 255, 255})
 	testing.expect_value(t, px(&s, 32, 56), [4]u8{255, 255, 255, 255})
@@ -329,13 +338,13 @@ test_sw_fill_rules :: proc(t: ^testing.T) {
 	eo := paint_color(BLACK)
 	eo.fill_rule = .Even_Odd
 	fill_path(&s.canvas, &p, eo)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 10, 10), [4]u8{0, 0, 0, 255})
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{255, 255, 255, 255})
 
 	clear_rect(&s.canvas, 0, 0, 64, 64, WHITE)
 	fill_path(&s.canvas, &p, paint_color(BLACK))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{0, 0, 0, 255})
 
 	// A hole contour cuts out under non-zero.
@@ -345,7 +354,7 @@ test_sw_fill_rules :: proc(t: ^testing.T) {
 	path_rect(&p, 20, 20, 24, 24)
 	path_solidity(&p, .Hole)
 	fill_path(&s.canvas, &p, paint_color(BLACK))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 10, 10), [4]u8{0, 0, 0, 255})
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{255, 255, 255, 255})
 }
@@ -361,7 +370,7 @@ test_sw_scissor :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 32, 32)
 	fill_path(&s.canvas, &p, paint_color(rgb(255, 0, 0)))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 4, 16), [4]u8{255, 0, 0, 255})
 	testing.expect_value(t, px(&s, 24, 16), [4]u8{255, 255, 255, 255})
 }
@@ -388,7 +397,7 @@ test_sw_rotated_scissor :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 64, 64)
 	fill_path(&s.canvas, &p, paint_color(BLACK))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{0, 0, 0, 255})
 	// Inside the axis-aligned bounds of the diamond but outside the diamond.
 	testing.expect_value(t, px(&s, 21, 21), [4]u8{255, 255, 255, 255})
@@ -410,7 +419,7 @@ test_sw_image_paint :: proc(t: ^testing.T) {
 	ip := paint_image(id, 0, 0, 32, 32, 0)
 	ip.anti_alias = false
 	fill_path(&s.canvas, &p, ip)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 4, 4), [4]u8{255, 0, 0, 255})
 	testing.expect_value(t, px(&s, 24, 4), [4]u8{0, 255, 0, 255})
 	testing.expect_value(t, px(&s, 4, 24), [4]u8{0, 0, 255, 255})
@@ -428,15 +437,15 @@ test_sw_multi_stop_gradient :: proc(t: ^testing.T) {
 	path_rect(&p, 0, 0, 64, 16)
 	stops := []Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgb(0, 255, 0)}, {1, rgb(0, 0, 255)}}
 	fill_path(&s.canvas, &p, paint_linear_gradient_stops(0, 0, 64, 0, stops))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	l, m, r := px(&s, 4, 8), px(&s, 32, 8), px(&s, 60, 8)
 	testing.expect(t, l.r > 200 && l.g < 64 && l.b < 64)
 	testing.expect(t, m.g > 150 && m.r < 128)
 	testing.expect(t, r.b > 200 && r.r < 64)
 	// The ramp texture survives one unused frame, then is freed.
 	testing.expect_value(t, len(s.canvas.gradients.prev_frame), 1)
-	flush(&s.canvas)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, len(s.canvas.gradients.prev_frame) + len(s.canvas.gradients.this_frame), 0)
 }
 
@@ -449,7 +458,7 @@ test_sw_radial_gradient :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 64, 64)
 	fill_path(&s.canvas, &p, paint_radial_gradient(32, 32, 8, 24, WHITE, BLACK))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{255, 255, 255, 255})
 	testing.expect_value(t, px(&s, 2, 2), [4]u8{0, 0, 0, 255})
 	// Halfway between the radii is mid grey.
@@ -472,7 +481,7 @@ test_sw_gradient_t_exact :: proc(t: ^testing.T) {
 		set_transform(&s.canvas, transform_scaling(W, W))
 		paint := paint_radial_gradient(0.5, 0.5, 0.2, 0.9, BLACK, WHITE) if radial else paint_linear_gradient(0, 0, 1, 0, BLACK, WHITE)
 		fill_path(&s.canvas, &p, paint)
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 		worst: f32
 		for y in 0 ..< W {
 			for x in 0 ..< W {
@@ -501,7 +510,7 @@ test_sw_gradient_clip :: proc(t: ^testing.T) {
 	draw :: proc(s: ^Sw, p: ^Path, paint: Paint) {
 		clear_rect(&s.canvas, 0, 0, 64, 64, TRANSPARENT)
 		fill_path(&s.canvas, p, paint)
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 	}
 	lin := paint_linear_gradient(16, 0, 48, 0, rgb(255, 0, 0), rgb(0, 0, 255))
 	draw(&s, &p, lin)
@@ -549,7 +558,7 @@ test_sw_radial_inward :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 64, 64)
 	fill_path(&s.canvas, &p, paint_radial_gradient(32, 32, 24, 8, WHITE, BLACK))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 32, 32), [4]u8{0, 0, 0, 255})
 	testing.expect_value(t, px(&s, 2, 2), [4]u8{255, 255, 255, 255})
 	// t = 0.47 at the pixel center 16.5 out (135), 0.84 at 10.5 (41).
@@ -578,7 +587,7 @@ test_sw_mask_luminance :: proc(t: ^testing.T) {
 		layer_mask_end(c)
 		fill_path(c, &p, paint_color(WHITE))
 		layer_pop(c)
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		a := px(&s, 8, 8).a
 		testing.expectf(t, abs(int(a) - int(want)) <= 1, "%v: alpha %d want %d", weights, a, want)
 	}
@@ -607,7 +616,7 @@ test_sw_mask_luminance_translucent :: proc(t: ^testing.T) {
 			layer_mask_end(c)
 			fill_path(c, &p, paint_color(WHITE))
 			layer_pop(c)
-			flush(c)
+			renderer_flush(&s.renderer, c)
 			w := weights_of[weights]
 			lum := (w[0] * f64(m.r) + w[1] * f64(m.g) + w[2] * f64(m.b)) / 255
 			want := lum * f64(m.a)
@@ -648,7 +657,7 @@ test_sw_blend_layer_window :: proc(t: ^testing.T) {
 		if nested {
 			layer_pop(c)
 		}
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		for y in 0 ..< H {
 			for x in 0 ..< W {
 				b := back[0] if x < W / 2 else back[1]
@@ -683,7 +692,7 @@ test_sw_destination_over :: proc(t: ^testing.T) {
 	rp := paint_color(rgb(255, 0, 0))
 	rp.anti_alias = false
 	fill_path(&s.canvas, &full, rp)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 4, 8), [4]u8{255, 255, 255, 255})
 	testing.expect_value(t, px(&s, 24, 8), [4]u8{255, 0, 0, 255})
 }
@@ -703,7 +712,7 @@ test_sw_stroke_once :: proc(t: ^testing.T) {
 	sp := paint_color(rgba(0, 0, 0, 128))
 	sp.stroke.line_width = 6
 	stroke_path(&s.canvas, &p, sp)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	single, crossing := px(&s, 20, 20), px(&s, 32, 32)
 	testing.expectf(t, abs(int(single.r) - int(crossing.r)) <= 2, "single %v crossing %v", single, crossing)
 	testing.expect(t, single.r > 100 && single.r < 150)
@@ -719,7 +728,7 @@ test_sw_conic :: proc(t: ^testing.T) {
 	path_rect(&p, 0, 0, 64, 64)
 	stops := []Gradient_Stop{{0, rgb(255, 0, 0)}, {1, rgb(0, 0, 255)}}
 	fill_path(&s.canvas, &p, paint_conic_gradient_stops(32, 32, stops))
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	top, bottom, left, right := px(&s, 32, 4), px(&s, 32, 60), px(&s, 4, 32), px(&s, 60, 32)
 	testing.expect(t, top.r > 200 && top.b < 64)
 	testing.expect(t, bottom.r > 80 && bottom.r < 180 && bottom.b > 80 && bottom.b < 180)
@@ -747,7 +756,7 @@ test_sw_text :: proc(t: ^testing.T) {
 	defer path_destroy(&scratch)
 	run := l.runs[0]
 	fill_glyph_outlines(&s.canvas, text_layout_font(&l, run), l.glyphs[:], run.em, paint_color(BLACK), &scratch)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	// The stem of the "H" is solid; the counter between its stems is not.
 	dark := 0
 	for x in u32(8) ..< 40 {
@@ -881,8 +890,8 @@ test_layout_instance :: proc(t: ^testing.T) {
 		testing.expect(t, unique < inked)
 		testing.expectf(t, framed == inked && built == unique, "%d of %d glyphs drawn from frame words, %d of %d built", framed, inked, built, unique)
 		testing.expect(t, font.shapes == nil || len(font.shapes.glyphs) == 0)
-		flush(&a.canvas)
-		flush(&b.canvas)
+		renderer_flush(&a.renderer, &a.canvas)
+		renderer_flush(&b.renderer, &b.canvas)
 		differ, most := 0, 0
 		for v, i in a.backend.pixels {
 			if d := abs(int(v) - int(b.backend.pixels[i])); d > 0 {
@@ -933,7 +942,7 @@ test_layout_instance :: proc(t: ^testing.T) {
 		for run in lt.runs {
 			fill_glyph_outlines(&s.canvas, text_layout_font(&lt, run), lt.glyphs[run.first:][:run.count], run.em, paint_color(BLACK), &scratch)
 		}
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 	}
 	testing.expect_value(t, track.total_allocation_count, warm)
 	text_layout_destroy(&lt)
@@ -959,7 +968,7 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	ip := paint_image(img, 0, 0, 16, 16, 0)
 	ip.anti_alias = false
 	fill_path(&s.canvas, &p, ip)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	// The red band drawn at the top of the image shows up at the top.
 	testing.expect_value(t, px(&s, 8, 1), [4]u8{255, 0, 0, 255})
 	testing.expect_value(t, px(&s, 8, 12), [4]u8{0, 0, 0, 255})
@@ -994,7 +1003,7 @@ test_inverted_mask_no_pass :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, passes, 0)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	// The left half is masked out, the right half shows.
 	testing.expect_value(t, px(&s, 16, 32), [4]u8{0, 0, 0, 0})
 	testing.expect_value(t, px(&s, 48, 32), [4]u8{255, 0, 0, 255})
@@ -1039,8 +1048,8 @@ test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, on_screen == 0, "%d commands draw to the screen", on_screen)
-	flush(c)
-	pixels, rerr := read_image(c, img, context.temp_allocator)
+	renderer_flush(&s.renderer, c)
+	pixels, rerr := renderer_read_image(&s.renderer, img, context.temp_allocator)
 	testing.expect_value(t, rerr, Error.None)
 	at := (24 * 32 + 24) * 4
 	testing.expect_value(t, [4]u8{pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]}, [4]u8{255, 0, 0, 255})
@@ -1068,12 +1077,12 @@ test_external_reads_layer_image :: proc(t: ^testing.T) {
 	layer_image_end(c)
 	run_external(c, proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
 		pr := (^Probe)(user)
-		if e := image_store_get(images, pr.id); e != nil && len(e.image.pixels) >= 4 {
+		if e, ok := image_store_get(images, pr.id); ok && len(e.image.pixels) >= 4 {
 			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
 			pr.found = true
 		}
 	}, &probe)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	testing.expect(t, probe.found, "the external finds the layer image's pixels")
 	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
 }
@@ -1107,20 +1116,20 @@ test_layer_image_after_draw_scene :: proc(t: ^testing.T) {
 	fill_path(c, &p, ip)
 	run_external(c, proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
 		pr := (^Probe)(user)
-		if e := image_store_get(images, pr.id); e != nil && len(e.image.pixels) >= 4 {
+		if e, ok := image_store_get(images, pr.id); ok && len(e.image.pixels) >= 4 {
 			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
 		}
 	}, &probe)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
 	testing.expect_value(t, px(&s, 4, 4), [4]u8{32, 64, 128, 255})
 }
 
-// A recorded frame played back resolves the same stand-in: the player's
+// A taken frame rendered later resolves the same stand-in: the renderer's
 // store learns what the id stands for from the frame's image ops, and the
 // next frame's ops remove it (onimite renders every video this way).
 @(test)
-test_external_reads_layer_image_played :: proc(t: ^testing.T) {
+test_external_reads_layer_image_taken :: proc(t: ^testing.T) {
 	Probe :: struct {
 		id:    Image_Id,
 		pixel: [4]u8,
@@ -1128,20 +1137,20 @@ test_external_reads_layer_image_played :: proc(t: ^testing.T) {
 	}
 	read :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
 		pr := (^Probe)(user)
-		if e := image_store_get(images, pr.id); e != nil && len(e.image.pixels) >= 4 {
+		if e, ok := image_store_get(images, pr.id); ok && len(e.image.pixels) >= 4 {
 			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
 			pr.found = true
 		}
 	}
-	c: Canvas
-	canvas_init_recording(&c)
-	defer canvas_destroy(&c)
 	played: Software_Backend
 	software_backend_init(&played)
 	defer software_backend_destroy(&played)
-	p: Player
-	player_init(&p, software_backend(&played))
-	defer player_destroy(&p)
+	r: Renderer
+	renderer_init(&r, software_backend(&played))
+	defer renderer_destroy(&r)
+	c: Canvas
+	canvas_init(&c, renderer_target(&r))
+	defer canvas_destroy(&c)
 	ids: [2]Image_Id
 	for frame in 0 ..< 2 {
 		set_size(&c, 16, 16)
@@ -1151,17 +1160,17 @@ test_external_reads_layer_image_played :: proc(t: ^testing.T) {
 		clear_rect(&c, 0, 0, 8, 8, rgb(32, 64, 128))
 		layer_image_end(&c)
 		run_external(&c, read, &probe)
-		rec: Recorded_Frame
-		canvas_take(&c, &rec)
-		player_apply(&p, &rec)
-		player_render(&p, &rec)
-		recorded_frame_destroy(&rec)
-		testing.expectf(t, probe.found, "frame %d: the played external finds the layer image", frame)
+		f: Frame
+		canvas_take(&c, &f)
+		renderer_render(&r, &f)
+		frame_destroy(&f)
+		testing.expectf(t, probe.found, "frame %d: the external finds the layer image", frame)
 		testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
 	}
 	// Frame 0's stand-in went with frame 1's ops.
 	if ids[0] != ids[1] {
-		testing.expect(t, slot_map_get(&p.images.entries, ids[0].key) == nil, "the player keeps a stand-in past its frame")
+		_, kept := image_store_get(&r.images, ids[0])
+		testing.expect(t, !kept, "the renderer keeps a stand-in past its frame")
 	}
 }
 
@@ -1177,8 +1186,9 @@ test_sw_blur :: proc(t: ^testing.T) {
 	src_id, _ := create_image(&s.canvas, image_source_rgba(src[:], W, W), {.Premultiplied})
 	dst_id, _ := create_image_empty(&s.canvas, W, W, .RGBA8, {.Premultiplied})
 	filter_image(&s.canvas, dst_id, Gaussian_Blur{2}, src_id)
-	flush(&s.canvas)
-	d := image_store_get(&s.canvas.images, dst_id).image.pixels
+	renderer_flush(&s.renderer, &s.canvas)
+	d_src, _ := renderer_image_pixels(&s.renderer, dst_id)
+	d := d_src.data
 	testing.expect(t, d[c + 3] < 200 && d[c + 3] > 0)
 	testing.expect(t, d[(16 * W + 18) * 4 + 3] > 0)
 	testing.expect(t, d[(2 * W + 2) * 4 + 3] == 0)
@@ -1211,7 +1221,7 @@ test_sw_layer_global_alpha :: proc(t: ^testing.T) {
 	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
 	layer_pop(c)
 	set_global_alpha(c, 1)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	near(t, px(&s, 8, 8), {127, 0, 0, 127})
 
 	// Blended: the rest of the backdrop is untouched.
@@ -1221,7 +1231,7 @@ test_sw_layer_global_alpha :: proc(t: ^testing.T) {
 	fill_path(c, &p, paint_color(rgb(255, 0, 0)))
 	layer_pop(c)
 	set_global_alpha(c, 1)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	near(t, px(&s, 8, 8), {0, 0, 128, 255})
 	near(t, px(&s, 24, 8), {0, 0, 255, 255})
 }
@@ -1247,7 +1257,7 @@ test_layer_backdrop_blur :: proc(t: ^testing.T) {
 		}
 		fill_path(c, p, paint_color(BLACK))
 	}
-	frame :: proc(c: ^Canvas, p: ^Path, root: bool) {
+	frame :: proc(r: ^Renderer, c: ^Canvas, p: ^Path, root: bool) {
 		stripes(c, p)
 		path_reset(p)
 		path_rounded_rect(p, 16, 8, 32, 24, 6)
@@ -1255,9 +1265,9 @@ test_layer_backdrop_blur :: proc(t: ^testing.T) {
 		path_reset(p)
 		path_rect(p, 0, 30, 10, 10)
 		layer_backdrop_blur(c, p, 2)
-		flush(c)
+		renderer_flush(r, c)
 	}
-	frame(c, &p, true)
+	frame(&s.renderer, c, &p, true)
 	mid := px(&s, 32, 20)
 	testing.expect(t, mid.r > 100 && mid.r < 156 && mid.a == 255)
 	testing.expect_value(t, px(&s, 8, 20), [4]u8{0, 0, 0, 255})
@@ -1268,7 +1278,7 @@ test_layer_backdrop_blur :: proc(t: ^testing.T) {
 
 	// Without root_layer too: the frame's Scene draws in a root layer
 	// wherever a backdrop is read.
-	frame(c, &p, false)
+	frame(&s.renderer, c, &p, false)
 	testing.expect_value(t, px(&s, 32, 20), mid)
 }
 
@@ -1294,7 +1304,7 @@ test_layer_opacity_group :: proc(t: ^testing.T) {
 	canvas_prepare(c)
 	d, ok := c.commands[len(c.commands) - 1].type.(Cmd_Draw_Shapes)
 	testing.expect(t, ok && d.group != 0 && d.instances.count == 2)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	for x in ([2]u32{4, 16}) {
 		want := [4]u8{255, 128, 128, 255} if x == 4 else {128, 128, 255, 255}
 		got := px(&s, x, 8)
@@ -1351,7 +1361,7 @@ test_layer_opacity_group :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expectf(t, grouped == (n * words <= LAYER_GROUP_MAX_WORDS), "%d copies: grouped %v", n, grouped)
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		for v, i in ([4]u8{255, 128, 128, 255}) {
 			testing.expectf(t, abs(int(px(&s, 4, 8)[i]) - int(v)) <= 1, "%d copies: got %v", n, px(&s, 4, 8))
 		}
@@ -1397,7 +1407,7 @@ test_layer_scissor :: proc(t: ^testing.T) {
 		fill_path(c, &p, paint_color(WHITE))
 		layer_pop(c)
 		restore(c)
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		got := px(&s, 25, 50)
 		for i in 0 ..< 4 {
 			testing.expectf(t, abs(int(got[i]) - int(k.inside[i])) <= 1, "%s inside: got %v, want %v", k.name, got, k.inside)
@@ -1422,7 +1432,7 @@ test_layer_scissor :: proc(t: ^testing.T) {
 			layer_pop(c)
 		}
 		restore(c)
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		edge[i] = px(&s, 50, 50)
 	}
 	testing.expectf(t, edge[0] == edge[1] && edge[1][3] > 0 && edge[1][3] < 255, "the cut pixel: layered %v, drawn %v", edge[0], edge[1])
@@ -1471,7 +1481,7 @@ test_layer_image_rgba16f :: proc(t: ^testing.T) {
 		m.m[18] = 64
 		filter_image(c, scaled, m, faint)
 		fill_path(c, &p, paint_image(scaled, 0, 0, 16, 16, 0))
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		want: u8 = 13 if deep else 0
 		got := px(&s, 4, 8)
 		testing.expectf(t, got == {want, want, want, want}, "%v layer: got %v, want %d", format, got, want)
@@ -1487,7 +1497,7 @@ test_layer_image_rgba16f :: proc(t: ^testing.T) {
 		set_composite_operation(c, .Source_Over)
 		layer_image_end(c)
 		fill_path(c, &p, paint_image(sum, 0, 0, 16, 16, 0, 0.5))
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		want = 191 if deep else 128
 		got = px(&s, 8, 8)
 		testing.expectf(t, got == {want, want, want, want}, "%v: got %v, want %d", format, got, want)
@@ -1515,8 +1525,8 @@ test_rgba16f_target_levels :: proc(t: ^testing.T) {
 	path_rect(&p, 0, 2, 10.3, 2)
 	fill_path(c, &p, paint_color({1, 1, 1, 0.12}))
 	set_render_target(c, nil)
-	flush(c)
-	bytes, rerr := read_image(c, img)
+	renderer_flush(&s.renderer, c)
+	bytes, rerr := renderer_read_image(&s.renderer, img)
 	defer delete(bytes)
 	testing.expect_value(t, rerr, nil)
 	texels := slice.reinterpret([][4]f16, bytes)
@@ -1535,8 +1545,8 @@ test_rgba16f_target_levels :: proc(t: ^testing.T) {
 	testing.expect_value(t, nerr, nil)
 	turbulence := Turbulence{{{0.05, 0.05}, 2, true, false}, {}, {1, 1}, {0, 0, 64, 4}}
 	filter_image(c, noise, turbulence, layer_turbulence_lattice(&c.build.layers, c, 3))
-	flush(c)
-	nbytes, nrerr := read_image(c, noise)
+	renderer_flush(&s.renderer, c)
+	nbytes, nrerr := renderer_read_image(&s.renderer, noise)
 	defer delete(nbytes)
 	testing.expect_value(t, nrerr, nil)
 	between = 0
@@ -1555,8 +1565,8 @@ test_sw_screenshot :: proc(t: ^testing.T) {
 	sw_open(&s, 4, 4)
 	defer sw_close(&s)
 	clear_rect(&s.canvas, 0, 0, 4, 4, rgb(12, 34, 56))
-	flush(&s.canvas)
-	shot, err := screenshot(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
+	shot, err := renderer_screenshot(&s.renderer)
 	defer delete(shot.pixels)
 	testing.expect_value(t, err, Error.None)
 	testing.expect(t, shot.width == 4 && len(shot.pixels) == 64)
@@ -1596,11 +1606,11 @@ add_square :: proc(p: ^Path, x0, y0, x1, y1: f32, clockwise: bool) {
 
 @(private = "file")
 fill_ink :: proc(s: ^Sw, p: ^Path, rule: Fill_Rule) -> (f32, int) {
-	clear_rect(&s.canvas, 0, 0, s.backend.width, s.backend.height, WHITE)
+	clear_rect(&s.canvas, 0, 0, s.canvas.width, s.canvas.height, WHITE)
 	fp := paint_color(BLACK)
 	fp.fill_rule = rule
 	fill_path(&s.canvas, p, fp)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	return ink(s)
 }
 
@@ -1719,7 +1729,7 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 	defer font_collection_destroy(&fonts)
 	l: Text_Layout
 	defer text_layout_destroy(&l)
-	frame :: proc(c: ^Canvas, p: ^Path, fonts: ^Font_Collection, l: ^Text_Layout, i: int) {
+	frame :: proc(r: ^Renderer, c: ^Canvas, p: ^Path, fonts: ^Font_Collection, l: ^Text_Layout, i: int) {
 		clear_rect(c, 0, 0, 64, 64, WHITE)
 		stops := [?]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgba(0, 255, 0, 128)}, {1, rgb(0, 0, 255)}}
 		layer_push(c, {opacity = 0.8})
@@ -1738,10 +1748,10 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 		for run in l.runs {
 			fill_glyph_outlines(c, text_layout_font(l, run), l.glyphs[run.first:][:run.count], run.em, paint_color(BLACK), p)
 		}
-		flush(c)
+		renderer_flush(r, c)
 	}
 	for i in 0 ..< 30 {
-		frame(c, &p, &fonts, &l, i)
+		frame(&s.renderer, c, &p, &fonts, &l, i)
 	}
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -1749,7 +1759,7 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 	{
 		context.allocator = mem.tracking_allocator(&track)
 		for i in 0 ..< 30 {
-			frame(c, &p, &fonts, &l, i)
+			frame(&s.renderer, c, &p, &fonts, &l, i)
 		}
 	}
 	testing.expect_value(t, track.total_allocation_count, 0)
@@ -1771,7 +1781,7 @@ test_sw_zero_length_mixed_caps :: proc(t: ^testing.T) {
 	st.stroke.line_cap_start, st.stroke.line_cap_end = .Butt, .Round
 	clear_rect(&s.canvas, 0, 0, 64, 64, WHITE)
 	stroke_path(&s.canvas, &p, st)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, px(&s, 36, 32), [4]u8{0, 0, 0, 255}) // ahead: the round end
 	testing.expect_value(t, px(&s, 27, 32), [4]u8{255, 255, 255, 255}) // behind: butt
 }
@@ -1786,9 +1796,10 @@ test_canvas_uses_its_allocator :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&other, context.allocator)
 	defer mem.tracking_allocator_destroy(&other)
 	{
+		// No renderer: its frames are taken and dropped.
 		c: Canvas
-		canvas_init_recording(&c, mem.tracking_allocator(&own))
-		rec: Recorded_Frame
+		canvas_init(&c, Target{owner = 1, programs = true}, mem.tracking_allocator(&own))
+		rec: Frame
 		red := [4]u8{255, 0, 0, 255}
 		prog, _ := create_program(&c, {cpu = test_program_fill, cpu_user = &red})
 		src, _ := create_image_empty(&c, 4, 4, .RGBA8, {.Premultiplied})
@@ -1810,20 +1821,10 @@ test_canvas_uses_its_allocator :: proc(t: ^testing.T) {
 		testing.expect_value(t, other.total_allocation_count, 0)
 		context.allocator = mem.tracking_allocator(&own)
 		path_destroy(&p)
-		recorded_frame_destroy(&rec)
+		frame_destroy(&rec)
 		canvas_destroy(&c)
 	}
 	testing.expect_value(t, len(own.allocation_map), 0)
-}
-
-// A recording canvas renders nothing to read back.
-@(test)
-test_recording_screenshot :: proc(t: ^testing.T) {
-	c: Canvas
-	canvas_init_recording(&c)
-	defer canvas_destroy(&c)
-	_, err := screenshot(&c)
-	testing.expect_value(t, err, Error.Unsupported_Operation)
 }
 
 // Small scales are invertible: only a singular matrix falls back to the
@@ -1852,7 +1853,7 @@ test_sw_zero_length_round_half_smooth :: proc(t: ^testing.T) {
 	st.stroke.line_cap_start, st.stroke.line_cap_end = .Square, .Round
 	clear_rect(&s.canvas, 0, 0, 256, 256, WHITE)
 	stroke_path(&s.canvas, &p, st)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	// On the round side (x > 128), points just inside / outside the radius
 	// at 40 degrees, where a 16-sided polygon's chord would cut in.
 	inside := Vec2{128, 128} + Vec2{math.cos(f32(0.7)), math.sin(f32(0.7))} * 97
@@ -1905,7 +1906,10 @@ test_path_dash_zero_initial_and_extreme_phase :: proc(t: ^testing.T) {
 test_scissor_as_rect_scaled :: proc(t: ^testing.T) {
 	vb: Void_Backend
 	c: Canvas
-	canvas_init(&c, void_backend(&vb))
+	r: Renderer
+	renderer_init(&r, void_backend(&vb))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 200, 200)
 	scale(&c, 2, 3)
@@ -1928,8 +1932,9 @@ test_morphology_erode_outside_valid :: proc(t: ^testing.T) {
 	src_id, _ := create_image(c, image_source_rgba(src_px[:], 16, 16), {.Premultiplied})
 	dst_id, _ := create_image_empty(c, 16, 16, .RGBA8, {.Premultiplied})
 	filter_image(c, dst_id, Morphology{radius = {1, 1}, dilate = false, valid = {4, 4, 8, 8}}, src_id)
-	flush(c)
-	d := image_store_get(&c.images, dst_id).image.pixels
+	renderer_flush(&s.renderer, c)
+	d_src, _ := renderer_image_pixels(&s.renderer, dst_id)
+	d := d_src.data
 	// Inside valid and away from its boundary: opaque white.
 	testing.expect_value(t, d[(8 * 16 + 8) * 4 + 3], 255)
 	// Outside valid: eroded to transparent 0, not 1.
@@ -1950,7 +1955,10 @@ test_software_pixels_aligned :: proc(t: ^testing.T) {
 	software_backend_init(&b, odd)
 	defer software_backend_destroy(&b)
 	c: Canvas
-	canvas_init(&c, software_backend(&b))
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	set_size(&c, 8, 8)
 	odd_next :: proc(a: mem.Allocator) {
@@ -1971,11 +1979,13 @@ test_software_pixels_aligned :: proc(t: ^testing.T) {
 	odd_next(odd)
 	dst, _ := create_image_empty(&c, 8, 8, .RGBA16F)
 	filter_image(&c, dst, Gaussian_Blur{sigma = 1}, src)
-	flush(&c)
+	renderer_flush(&r, &c)
 	for id in ([?]Image_Id{src, dst}) {
-		testing.expect_value(t, uintptr(raw_data(image_store_get(&c.images, id).image.pixels)) % 64, 0)
+		e, _ := image_store_get(&r.images, id)
+		testing.expect_value(t, uintptr(raw_data(e.image.pixels)) % 64, 0)
 	}
-	got := (^[4]f16)(&image_store_get(&c.images, dst).image.pixels[(4 * 8 + 4) * 8])^
+	dst_e, _ := image_store_get(&r.images, dst)
+	got := (^[4]f16)(&dst_e.image.pixels[(4 * 8 + 4) * 8])^
 	testing.expect_value(t, got, [4]f16{1, 0.5, 0.25, 1})
 }
 
@@ -2001,7 +2011,7 @@ test_animated_gradient_ramps :: proc(t: ^testing.T) {
 	most: u32
 	for k in 0 ..< 20 {
 		draw(&s.canvas, k)
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 		most = max(most, s.canvas.images.entries.len)
 	}
 	// The frame's three ramps, kept into the next, and the three spares the
@@ -2011,19 +2021,19 @@ test_animated_gradient_ramps :: proc(t: ^testing.T) {
 	sw_open(&fresh, 64, 16)
 	defer sw_close(&fresh)
 	draw(&fresh.canvas, 19)
-	flush(&fresh.canvas)
+	renderer_flush(&fresh.renderer, &fresh.canvas)
 	testing.expect(t, slice.equal(s.backend.pixels, fresh.backend.pixels))
 	// With no gradients drawn, the ramps and spares are freed within a few
 	// frames.
 	for _ in 0 ..< 5 {
 		clear_rect(&s.canvas, 0, 0, 64, 16, WHITE)
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 	}
 	testing.expect_value(t, s.canvas.images.entries.len, 0)
 	// Still stops reuse their ramp: nothing new after the first frame.
 	for _ in 0 ..< 4 {
 		draw(&fresh.canvas, 19)
-		flush(&fresh.canvas)
+		renderer_flush(&fresh.renderer, &fresh.canvas)
 	}
 	testing.expect_value(t, fresh.canvas.images.entries.len, 3)
 }
@@ -2045,7 +2055,7 @@ test_sw_feather :: proc(t: ^testing.T) {
 	paint := paint_color(WHITE)
 	paint.feather = 4
 	fill_shape(c, &shape, paint)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	testing.expectf(t, px(&s, 16, 32)[3] > 10, "outside the edge: %v", px(&s, 16, 32))
 	testing.expectf(t, abs(int(px(&s, 20, 32)[3]) - 128) < 40, "on the edge: %v", px(&s, 20, 32))
 	testing.expectf(t, px(&s, 24, 32)[3] < 250 && px(&s, 24, 32)[3] > 128, "inside the edge: %v", px(&s, 24, 32))
@@ -2072,7 +2082,7 @@ test_sw_feather_eases :: proc(t: ^testing.T) {
 	fill_shape(c, &shape, paint)
 	canvas_prepare(c)
 	inst := c.shapes[0]
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	u, v := instance_footprint(inst)
 	inv := transform_inverse(inst.transform)
 	for x in u32(12) ..< 30 {
@@ -2085,7 +2095,7 @@ test_sw_feather_eases :: proc(t: ^testing.T) {
 	hairline_shape(c, &shape, paint, 1.5)
 	canvas_prepare(c)
 	hl := c.shapes[0]
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	hu, hv := instance_footprint(hl)
 	for x in u32(16) ..< 25 {
 		want := cv.hairline(shape.data, transform_point(inv, f32(x) + 0.5, 32.5), hu, hv, 1.5)
@@ -2127,7 +2137,7 @@ test_layer_group_hairlines :: proc(t: ^testing.T) {
 	layer_pop(c)
 	canvas_prepare(c)
 	testing.expect_value(t, groups(c), 1)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 }
 
 // A font collection says when its fallback isn't a font.
@@ -2155,7 +2165,7 @@ test_sw_coverage_edge_cases :: proc(t: ^testing.T) {
 	path_rect(&p, -1e4, -1e4, 2e4, 2e4)
 	clear_rect(c, 0, 0, 32, 32, BLACK)
 	fill_path(c, &p, paint_color(WHITE))
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	testing.expect_value(t, px(&s, 0, 0), [4]u8{255, 255, 255, 255})
 	testing.expect_value(t, px(&s, 31, 31), [4]u8{255, 255, 255, 255})
 
@@ -2178,7 +2188,7 @@ test_sw_coverage_edge_cases :: proc(t: ^testing.T) {
 	fill_shape(c, &shape, ep)
 	canvas_prepare(c)
 	inst := c.shapes[0]
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	u, v := instance_footprint(inst)
 	inv := transform_inverse(inst.transform)
 	worst := 0
@@ -2198,7 +2208,7 @@ test_sw_coverage_edge_cases :: proc(t: ^testing.T) {
 	path_rect(&p, 10, 10, 12, 12)
 	fill_path(c, &p, paint_color(WHITE))
 	restore(c)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	testing.expect_value(t, px(&s, 2, 2), [4]u8{40, 80, 120, 255})
 	testing.expect_value(t, px(&s, 15, 15), [4]u8{255, 255, 255, 255})
 
@@ -2209,7 +2219,7 @@ test_sw_coverage_edge_cases :: proc(t: ^testing.T) {
 	ap := paint_color(WHITE)
 	ap.anti_alias = false
 	fill_path(c, &p, ap)
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	testing.expect_value(t, px(&s, 15, 16), [4]u8{255, 255, 255, 255})
 	testing.expect_value(t, px(&s, 15, 17), [4]u8{0, 0, 0, 255})
 }
@@ -2345,7 +2355,7 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 			restore(c)
 		}
 
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		compiled_inside = s.backend.programs[.Shape_Inside][0].module != nil
 
 		// A 1:1 image off whole pixels (shaded) + clipped opacity layer
@@ -2396,7 +2406,7 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 			restore(c)
 		}
 
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		copy(pixels[:], s.backend.pixels)
 
 		// Motion blur solid-fill parity (RGBA8 + velocity buffer).
@@ -2408,7 +2418,7 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 		path_circle(&p, 32, 32, 16)
 		fill_path(c, &p, paint_color(rgba(180, 90, 210, 200)))
 		restore(c)
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		sv, _ := software_backend_velocity(&s.backend)
 		copy(vel[:], sv)
 		return
@@ -2461,7 +2471,7 @@ test_sw_blit_straight_flipped :: proc(t: ^testing.T) {
 	defer path_destroy(&p)
 	path_rect(&p, 7, 5, IW, IH)
 	fill_path(c, &p, paint_image(img, 7, 5, IW, IH, 0))
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	worst: f64
 	for y in 0 ..< H {
 		for x in 0 ..< W {
@@ -2510,7 +2520,7 @@ test_sw_image_mipmaps :: proc(t: ^testing.T) {
 		path_rect(&p, 0, 0, 16, 16)
 		clear_rect(c, 0, 0, 16, 16, BLACK)
 		fill_path(c, &p, paint_image(id, 0, 0, 16, 16, 0))
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		w := 0
 		for y in u32(0) ..< 16 {
 			for x in u32(0) ..< 16 {
@@ -2575,7 +2585,7 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 	p: Path
 	path_init(&p)
 	defer path_destroy(&p)
-	frame :: proc(c: ^Canvas, p: ^Path, x, y, w, h: f32) {
+	frame :: proc(r: ^Renderer, c: ^Canvas, p: ^Path, x, y, w, h: f32) {
 		if w > 0 {
 			layer_push(c, {opacity = 0.5, blur = 1.5})
 			path_reset(p)
@@ -2583,13 +2593,13 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 			fill_path(c, p, paint_color(rgb(200, 90, 30)))
 			layer_pop(c)
 		}
-		flush(c)
+		renderer_flush(r, c)
 	}
 	// Bytes pooled after each frame against what each frame used (the
 	// pools of the layer stack the canvas records with).
 	most_held, most_used := 0, 0
 	for f in 0 ..< 40 {
-		frame(c, &p, f32(f) * 2, f32(f), 20 + f32(f) * 4, 16 + f32(f) * 3)
+		frame(&s.renderer, c, &p, f32(f) * 2, f32(f), 20 + f32(f) * 4, 16 + f32(f) * 3)
 		held, used := 0, 0
 		for l in c.build.layers.pool {
 			n := int(l.w * l.h * 4)
@@ -2602,8 +2612,8 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, most_held <= 3 * most_used, "a moving layer left %d bytes pooled; a frame uses at most %d", most_held, most_used)
 
-	frame(c, &p, 10, 10, 60, 40)
-	frame(c, &p, 10, 10, 60, 40)
+	frame(&s.renderer, c, &p, 10, 10, 60, 40)
+	frame(&s.renderer, c, &p, 10, 10, 60, 40)
 	// An image the layer used (not one the moving layer left).
 	id: Image_Id
 	for l in c.build.layers.pool {
@@ -2611,16 +2621,16 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 			id = l.id
 		}
 	}
-	frame(c, &p, 0, 0, 0, 0)
-	frame(c, &p, 10, 10, 60, 40)
+	frame(&s.renderer, c, &p, 0, 0, 0, 0)
+	frame(&s.renderer, c, &p, 10, 10, 60, 40)
 	found := false
 	for l in c.build.layers.pool {
 		found ||= l.id == id
 	}
 	testing.expect(t, found, "a layer missing for one frame lost its image")
-	frame(c, &p, 0, 0, 0, 0)
-	frame(c, &p, 0, 0, 0, 0)
-	frame(c, &p, 0, 0, 0, 0)
+	frame(&s.renderer, c, &p, 0, 0, 0, 0)
+	frame(&s.renderer, c, &p, 0, 0, 0, 0)
+	frame(&s.renderer, c, &p, 0, 0, 0, 0)
 	testing.expectf(t, len(c.build.layers.pool) == 0, "%d images kept after three frames with no layer", len(c.build.layers.pool))
 }
 
@@ -2658,7 +2668,7 @@ test_sw_glyph_table :: proc(t: ^testing.T) {
 			fill_shape(c, &shape, paint_color(rgba(20, 30, 60, 230)))
 			restore(c)
 		}
-		flush(c)
+		renderer_flush(&s.renderer, c)
 		copy(out, s.backend.pixels)
 		return len(s.backend.glyph_rects)
 	}
@@ -2712,7 +2722,7 @@ test_sw_transient_by_lifetime :: proc(t: ^testing.T) {
 		fill_path(c, &p, paint_color(rgb(200, 90, 30)))
 		layer_pop(c)
 	}
-	flush(c)
+	renderer_flush(&s.renderer, c)
 	apart, largest := 0, 0
 	for &slot in c.images.entries.slots {
 		if e := &slot.value; slot.occupied && .Transient in e.info.flags {

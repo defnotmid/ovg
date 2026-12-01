@@ -8,6 +8,7 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 
 import vg ".."
 import xml "xml"
@@ -297,6 +298,9 @@ Document :: struct {
 	// Size in user units of the outer coordinate system (`draw` draws
 	// into `width x height`).
 	width, height: f32,
+	// Taken from a counter when parsed, never again in the process: what
+	// shared bitmaps are keyed by (renderer_bind with `shared`).
+	serial:        u64,
 	nodes:         [dynamic]Node,
 	shapes:        [dynamic]Shape,
 	texts:         [dynamic]Text,
@@ -463,9 +467,13 @@ placed_in :: proc(doc: ^Document, i: i32) -> i32 {
 
 // Parses SVG markup. Warnings about unsupported features land in
 // `doc.warnings`; the document draws what is supported.
+@(private)
+document_serials: u64
+
 parse :: proc(data: []u8, opts: Parse_Options = {}, allocator := context.allocator) -> (doc: Document, err: Error) {
 	context.allocator = allocator
 	doc.allocator = allocator
+	doc.serial = sync.atomic_add(&document_serials, 1) + 1
 	doc.arena = new(virtual.Arena)
 	if virtual.arena_init_growing(doc.arena) != nil {
 		free(doc.arena)

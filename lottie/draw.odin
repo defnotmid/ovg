@@ -104,18 +104,31 @@ renderer_destroy :: proc(r: ^Renderer, c: ^vg.Canvas) {
 	r^ = {}
 }
 
+// The keys of shared image assets (renderer_bind with `shared`): the top
+// two bits set, apart from a caller's own keys and SVG's, then the
+// document's serial and the asset's index.
+LOTTIE_BITMAP_KEYS :: u64(3) << 62
+
 // Makes the canvas images of `doc`'s image assets for drawing it on `c`,
 // releasing those of the document bound before and the shapes its paints
 // kept (render the frames that drew them first). A host drawing several
-// documents keeps a renderer for each.
-renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document) {
+// documents keeps a renderer for each. The images are the canvas's own,
+// which renderer_unbind frees, unless `shared`: then they are keyed images
+// (vg.create_image_shared) every canvas of a vg.Renderer naming the
+// document shares, freed with that renderer (vg.renderer_destroy). Share
+// only where the document lives as long as the renderer: a backend that
+// reads images from memory draws the document's own pixels.
+renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document, shared := false) {
 	renderer_unbind(r, c)
 	drop_shapes(r)
 	resize(&r.images, len(doc.bitmaps))
 	for &b, i in doc.bitmaps {
-		// Shared by pixel address: players of several recording canvases
-		// share one texture.
-		r.images[i], _ = vg.create_image_shared(c, vg.image_source_rgba(b.pixels, b.width, b.height), u64(uintptr(raw_data(b.pixels))), stable = true)
+		src := vg.image_source_rgba(b.pixels, b.width, b.height)
+		if shared {
+			r.images[i], _ = vg.create_image_shared(c, src, LOTTIE_BITMAP_KEYS | doc.serial << 24 | u64(i), stable = true)
+		} else {
+			r.images[i], _ = vg.create_image(c, src)
+		}
 	}
 }
 

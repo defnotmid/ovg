@@ -11,19 +11,22 @@ import "core:testing"
 @(private = "file")
 Fx2 :: struct {
 	backend: Software_Backend,
+	renderer: Renderer,
 	canvas:  Canvas,
 }
 
 @(private = "file")
 fx2_open :: proc(s: ^Fx2) {
 	software_backend_init(&s.backend)
-	canvas_init(&s.canvas, software_backend(&s.backend))
+	renderer_init(&s.renderer, software_backend(&s.backend))
+	canvas_init(&s.canvas, renderer_target(&s.renderer))
 	set_size(&s.canvas, 8, 8)
 }
 
 @(private = "file")
 fx2_close :: proc(s: ^Fx2) {
 	canvas_destroy(&s.canvas)
+	renderer_destroy(&s.renderer)
 	software_backend_destroy(&s.backend)
 }
 
@@ -35,8 +38,8 @@ row_image :: proc(s: ^Fx2, px: [][4]u8) -> Image_Id {
 
 @(private = "file")
 row_pixels :: proc(s: ^Fx2, id: Image_Id, n: int) -> [][4]u8 {
-	p := image_store_get(&s.canvas.images, id).image.pixels
-	return slice.reinterpret([][4]u8, p)[:n]
+	src, _ := renderer_image_pixels(&s.renderer, id)
+	return slice.reinterpret([][4]u8, src.data)[:n]
 }
 
 @(test)
@@ -73,7 +76,7 @@ test_transfer_functions :: proc(t: ^testing.T) {
 	src := row_image(&s, {{100, 50, 25, 128}})
 	dst := row_image(&s, {{}})
 	filter_image(&s.canvas, dst, Component_Transfer{lut_id}, src)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	got := row_pixels(&s, dst, 1)[0]
 	// R: 0.5 * 200/255 + 0.25 -> 163 straight; B -> 255; then * 128/255.
 	want := [4]u8{82, 50, 128, 128}
@@ -92,7 +95,7 @@ test_morphology_radius :: proc(t: ^testing.T) {
 	dot := row_image(&s, {Z, Z, Z, O, Z, Z, Z, Z})
 	dst := row_image(&s, make([][4]u8, 8, context.temp_allocator))
 	filter_image(&s.canvas, dst, Morphology{{2, 0}, true, {0, 0, 8, 1}}, dot)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	got := row_pixels(&s, dst, 8)
 	for x in 0 ..< 8 {
 		want := O if x >= 1 && x <= 5 else Z
@@ -102,7 +105,7 @@ test_morphology_radius :: proc(t: ^testing.T) {
 	// edges of a full row stay; the hole spreads by the radius.
 	holed := row_image(&s, {O, O, O, O, O, O, Z, O})
 	filter_image(&s.canvas, dst, Morphology{{1, 0}, false, {0, 0, 8, 1}}, holed)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	got = row_pixels(&s, dst, 8)
 	for x in 0 ..< 8 {
 		want := Z if x >= 5 else O
@@ -110,7 +113,7 @@ test_morphology_radius :: proc(t: ^testing.T) {
 	}
 	// Radius 0 copies.
 	filter_image(&s.canvas, dst, Morphology{{0, 0}, false, {0, 0, 8, 1}}, holed)
-	flush(&s.canvas)
+	renderer_flush(&s.renderer, &s.canvas)
 	got = row_pixels(&s, dst, 8)
 	testing.expect(t, got[6] == Z && got[5] == O && got[7] == O)
 }
@@ -153,7 +156,7 @@ test_lighting_normals :: proc(t: ^testing.T) {
 		l := l
 		l.valid = {0, 0, f32(len(alphas)), 1}
 		filter_image(&s.canvas, dst, l, src)
-		flush(&s.canvas)
+		renderer_flush(&s.renderer, &s.canvas)
 		return row_pixels(s, dst, len(alphas))
 	}
 	// A flat surface lit from straight above: full diffuse and specular.
