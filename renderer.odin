@@ -347,6 +347,30 @@ renderer_apply_canvas :: proc(r: ^Renderer, c: ^Canvas, failures: ^[dynamic]Rend
 	return err
 }
 
+// An image of canvas `c` holding `src`, made now on the renderer's thread:
+// created empty on the canvas, the canvas's logged work applied
+// (renderer_apply_canvas, its failures to `failures`) and `src` written by
+// the renderer (renderer_update_image). The pixels are copied once and the
+// canvas's frame never holds them, where create_image copies them into
+// the frame, the render copies them again, and the frame keeps that much
+// capacity for the canvas's life. For a canvas recording on the
+// renderer's thread (a direct caller decoding page or screen images); a
+// canvas on another thread uses create_image. On failure the image is
+// deleted and its error returned.
+renderer_create_image :: proc(r: ^Renderer, c: ^Canvas, src: Image_Source, flags: Image_Flags = {}, failures: ^[dynamic]Render_Failure = nil) -> (Image_Id, Error) {
+	id, err := create_image_empty(c, src.width, src.height, src.format, flags)
+	if err != nil {
+		return {}, err
+	}
+	applied := renderer_apply_canvas(r, c, failures)
+	if err = renderer_update_image(r, id, src, 0, 0); err != nil {
+		delete_image(c, id)
+		// Not made: the apply's failure says why.
+		return {}, applied if err == .Image_Id_Not_Found && applied != nil else err
+	}
+	return id, nil
+}
+
 // renderer_apply, then renderer_draw.
 renderer_render :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0, failures: ^[dynamic]Render_Failure = nil) -> Error {
 	err := renderer_apply(r, f, failures)

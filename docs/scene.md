@@ -1447,7 +1447,8 @@ The preview's direct renderers and `render_frame` keep working through
 **Settled in review (2026-11-30, a pasted review of the draft):**
 - Names: the renderer lives in core, with its procs in the flat namespace
   (`Renderer`, `renderer_render`, `renderer_apply`, `renderer_draw`,
-  `renderer_flush`, `renderer_apply_canvas`, `renderer_target`, `renderer_release`,
+  `renderer_flush`, `renderer_apply_canvas`, `renderer_create_image`,
+  `renderer_target`, `renderer_release`,
   `renderer_release_canvas`, `renderer_screenshot`, `renderer_read_image`,
   `renderer_update_image`, `renderer_image_pixels`), as canvas_*, path_*
   and scene_* are. A package of its own (`ovg/renderer`) was decided and

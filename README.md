@@ -283,14 +283,16 @@ vg.renderer_render(&r, &f)              // back on the backend's thread:
   stay (for programs whose CPU side lives as long as the renderer).
 - A canvas's non-stable uploads (`create_image`, `update_image`) are copied
   into its frame and uploaded from there when it renders, so a frame's
-  uploads are held twice until it draws. `renderer_apply_canvas(&r, &c)`
-  applies a canvas's logged work early, on the render thread: a direct
-  caller creates an image empty, applies, and writes it with
-  `renderer_update_image` (copied once, nothing held in the frame), or in
-  place through `renderer_image_pixels` on the software backend (whole
-  images, outside `Generate_Mipmaps`, whose levels an update builds). It
-  also gives an image's texture or a failed creation before the frame
-  draws. Deletes apply with the next work too, so a caller that frees a
+  uploads are held twice until it draws, and the frame keeps that much
+  capacity for the canvas's life. A direct caller makes such an image with
+  `renderer_create_image(&r, &c, src, flags)` on the render thread
+  instead: created on the canvas, made by the renderer at once and
+  written once, the frame holding none of it. `renderer_apply_canvas(&r,
+  &c)`, which it calls, applies a canvas's logged work early: then an
+  image can be written in place through `renderer_image_pixels` on the
+  software backend (whole images, outside `Generate_Mipmaps`, whose levels
+  an update builds), and its texture or a failed creation is known before
+  the frame draws. Deletes apply with the next work too, so a caller that frees a
   page's images after its render applies again to let them go then.
 - `renderer_screenshot`, `renderer_read_image` (texels as stored, RGBA16F
   four f16 a pixel) and, on the software backend, `renderer_image_pixels`

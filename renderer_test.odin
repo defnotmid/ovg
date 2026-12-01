@@ -261,3 +261,36 @@ test_renderer_apply_canvas :: proc(t: ^testing.T) {
 	testing.expect_value(t, renderer_update_image(&r, mips, image_source_rgba(blue[:16], 2, 2), 1, 1), Error.Unsupported_Operation)
 	testing.expect_value(t, renderer_update_image(&r, mips, image_source_rgba(blue[:], 4, 4), 0, 0), Error.None)
 }
+
+// renderer_create_image makes a direct canvas's image now, written once:
+// the canvas's frame never holds its pixels, and it draws as create_image's
+// does.
+@(test)
+test_renderer_create_image :: proc(t: ^testing.T) {
+	b: Software_Backend
+	software_backend_init(&b)
+	defer software_backend_destroy(&b)
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	c: Canvas
+	canvas_init(&c, renderer_target(&r))
+	defer canvas_destroy(&c)
+	set_size(&c, 4, 4)
+	green: [4 * 4 * 4]u8
+	for i := 0; i < len(green); i += 4 {
+		green[i + 1], green[i + 3] = 200, 255
+	}
+	id, err := renderer_create_image(&r, &c, image_source_rgba(green[:], 4, 4), {.Premultiplied})
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, cap(c.images.pixels), 0)
+	src, made := renderer_image_pixels(&r, id)
+	testing.expect(t, made && src.data[1] == 200)
+	p: Path
+	defer path_destroy(&p)
+	path_rect(&p, 0, 0, 4, 4)
+	fill_path(&c, &p, paint_image(id, 0, 0, 4, 4, 0))
+	testing.expect_value(t, renderer_flush(&r, &c), Error.None)
+	testing.expect_value(t, [4]u8{b.pixels[0], b.pixels[1], b.pixels[2], b.pixels[3]}, [4]u8{0, 200, 0, 255})
+	testing.expect_value(t, cap(c.images.pixels), 0)
+}
