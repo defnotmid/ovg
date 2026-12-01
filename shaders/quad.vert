@@ -9,7 +9,11 @@
 
 layout(location = 0) out vec2 ftcoord;
 layout(location = 1) out vec2 fpos;
+// The quad's block (not written for units whose fragment stage doesn't read
+// it: NO_FPAINT).
+#ifndef NO_FPAINT
 layout(location = 2) flat out uint fpaint;
+#endif
 
 void main() {
     // Two triangles: (0,0) (1,0) (1,1), (0,0) (1,1) (0,1).
@@ -22,7 +26,9 @@ void main() {
     uint paint = q.block;
     ftcoord = tcoord;
     fpos = vertex;
+#ifndef NO_FPAINT
     fpaint = paint;
+#endif
     vec2 p = vertex - ovg_push.view.zw;
     gl_Position = vec4(2.0 * p.x / ovg_push.view.x - 1.0, 1.0 - 2.0 * p.y / ovg_push.view.y, 0.0, 1.0);
 }

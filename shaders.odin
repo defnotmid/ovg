@@ -35,24 +35,28 @@ Shader_Unit :: enum u8 {
 }
 
 // A unit's source, whether it reads shapes (curves.glsl and shapes.glsl
-// ahead of it, after common.glsl), its #defines and whether it has a
-// motion variant (MOTION defined too).
+// ahead of it, after common.glsl), its #defines, whether it has a motion
+// variant (MOTION defined too), and its vertex shader's #defines: the
+// outputs its fragment stage doesn't read, which the vertex shader then
+// doesn't write (an output nothing reads is a pipeline's mismatch, and a
+// Vulkan validation warning).
 Shader_Source :: struct {
 	source:  string,
 	shapes:  bool,
 	defines: string,
 	motion:  bool,
+	vertex_defines: string,
 }
 
 SHADER_SOURCES := [Shader_Unit]Shader_Source {
-	.Main               = {#load("shaders/main.frag", string), false, "", true},
-	.Filter             = {#load("shaders/filter.frag", string), false, "", false},
-	.Shape              = {#load("shaders/shape.frag", string), true, "", true},
-	.Shape_Box          = {#load("shaders/shape.frag", string), true, "#define SHAPE_BOX\n", true},
-	.Shape_Group        = {#load("shaders/group.frag", string), true, "", true},
-	.Marker_Group       = {#load("shaders/markers.frag", string), true, "", true},
-	.Composite_Velocity = {#load("shaders/velocity.frag", string), false, "", false},
-	.Resolve_Velocity   = {#load("shaders/velocity.frag", string), false, "#define RESOLVE\n", false},
+	.Main               = {#load("shaders/main.frag", string), false, "", true, ""},
+	.Filter             = {#load("shaders/filter.frag", string), false, "", false, ""},
+	.Shape              = {#load("shaders/shape.frag", string), true, "", true, ""},
+	.Shape_Box          = {#load("shaders/shape.frag", string), true, "#define SHAPE_BOX\n", true, ""},
+	.Shape_Group        = {#load("shaders/group.frag", string), true, "", true, "#define NO_FSTATE\n"},
+	.Marker_Group       = {#load("shaders/markers.frag", string), true, "", true, "#define NO_FSTATE\n"},
+	.Composite_Velocity = {#load("shaders/velocity.frag", string), false, "", false, ""},
+	.Resolve_Velocity   = {#load("shaders/velocity.frag", string), false, "#define RESOLVE\n", false, "#define NO_FPAINT\n"},
 }
 
 // The gpu backend's vertex shaders: quads and shape instances, pulled from
@@ -90,5 +94,6 @@ shader_prelude :: proc(u: Shader_Unit, motion, cpu: bool, allocator := context.a
 // (shader_vertex), declaring the unit's push block (shaders/push.glsl); in
 // `allocator`.
 shader_vertex_prelude :: proc(u: Shader_Unit, allocator := context.allocator) -> string {
-	return strings.concatenate({"" if SHADER_SOURCES[u].shapes else "#define QUAD_UNIT\n", SHADER_PUSH}, allocator)
+	src := SHADER_SOURCES[u]
+	return strings.concatenate({"" if src.shapes else "#define QUAD_UNIT\n", src.vertex_defines, SHADER_PUSH}, allocator)
 }

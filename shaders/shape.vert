@@ -17,8 +17,11 @@ layout(location = 2) flat out vec4 fuv;
 // The instance's data, its w the instance's index, with bit 31 set when its
 // quad reaches out of its scissor.
 layout(location = 3) flat out uvec4 fdata;
-// The instance's state row.
+// The instance's state row (not written for units whose fragment stage
+// doesn't read it: NO_FSTATE).
+#ifndef NO_FSTATE
 layout(location = 4) flat out uint fstate;
+#endif
 
 void main() {
     uint id = uint(gl_VertexID) / 6u;
@@ -44,7 +47,9 @@ void main() {
     vec2 qmax = max(max(c0, c0 + ex), max(c0 + ey, c0 + ex + ey));
     bool cut = any(lessThan(qmin, s.clip.xy)) || any(greaterThan(qmax, s.clip.zw));
     fdata = uvec4(s.data.xyz, id | (cut ? 0x80000000u : 0u));
+#ifndef NO_FSTATE
     fstate = s.state.x;
+#endif
     vec2 p = d - ovg_push.view.zw;
     gl_Position = vec4(2.0 * p.x / ovg_push.view.x - 1.0, 1.0 - 2.0 * p.y / ovg_push.view.y, 0.0, 1.0);
 }
