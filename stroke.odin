@@ -1,6 +1,7 @@
 package ovg
 
 import "core:math"
+import "core:math/linalg"
 
 import cv "deps:ocurves"
 
@@ -105,7 +106,7 @@ Outliner :: struct {
 
 @(private = "file")
 add_line :: proc(o: ^Outliner, segs: ^[dynamic]Stroke_Seg, p0, p1: Vec2, corner: bool) {
-	if l := math.hypot(p1.x - p0.x, p1.y - p0.y); l > o.tol * 0.01 {
+	if l := linalg.length(p1 - p0); l > o.tol * 0.01 {
 		d := (p1 - p0) / l
 		append(segs, Stroke_Seg{p0, (p0 + p1) * 0.5, p1, d, d, true, corner})
 	}
@@ -122,10 +123,10 @@ add_quad :: proc(o: ^Outliner, segs: ^[dynamic]Stroke_Seg, p0, c, p1: Vec2, corn
 	// Its greatest curvature, where it moves slowest: |a x b| / 2 |q'/2|^3.
 	t := clamp(-dot(a, b) / dot(b, b), 0, 1)
 	v := a + t * b
-	speed := math.hypot(v.x, v.y)
+	speed := linalg.length(v)
 	if abs(cross(a, b)) * o.hw > speed * speed * speed {
 		// Bends tighter than twice the half width: lines within tol.
-		n := clamp(int(math.ceil(math.sqrt(math.hypot(b.x, b.y) / (4 * o.tol)))), 1, 256)
+		n := clamp(int(math.ceil(math.sqrt(linalg.length(b) / (4 * o.tol)))), 1, 256)
 		from := p0
 		for i in 1 ..= n {
 			u := f32(i) / f32(n)
@@ -135,7 +136,7 @@ add_quad :: proc(o: ^Outliner, segs: ^[dynamic]Stroke_Seg, p0, c, p1: Vec2, corn
 		}
 		return
 	}
-	append(segs, Stroke_Seg{p0, c, p1, unit(c - p0), unit(p1 - c), false, corner})
+	append(segs, Stroke_Seg{p0, c, p1, linalg.normalize(c - p0), linalg.normalize(p1 - c), false, corner})
 }
 
 @(private = "file")
@@ -175,10 +176,6 @@ dot :: #force_inline proc "contextless" (a, b: Vec2) -> f32 {
 	return a.x * b.x + a.y * b.y
 }
 
-@(private = "file")
-unit :: #force_inline proc "contextless" (v: Vec2) -> Vec2 {
-	return v / math.hypot(v.x, v.y)
-}
 
 // The segment's directions at its start and end.
 @(private = "file")
@@ -262,7 +259,7 @@ side :: proc(o: ^Outliner, segs: []Stroke_Seg, closed, reverse: bool) {
 // about 45 degrees or misses the true offset at its middle by over tol.
 @(private = "file")
 offset_quad :: proc(o: ^Outliner, p0, c, p1: Vec2, depth: int) {
-	d0, d1 := unit(c - p0), unit(p1 - c)
+	d0, d1 := linalg.normalize(c - p0), linalg.normalize(p1 - c)
 	n0, n1 := perp(d0), perp(d1)
 	dt := dot(d0, d1)
 	ctrl := c + (n0 + n1) * (o.hw / (1 + dt))
@@ -270,9 +267,9 @@ offset_quad :: proc(o: ^Outliner, p0, c, p1: Vec2, depth: int) {
 		split := dt < 0.7
 		if !split {
 			// The offset's middle against the true offset there.
-			mid := (p0 + 2 * c + p1) * 0.25 + perp(unit(p1 - p0)) * o.hw
+			mid := (p0 + 2 * c + p1) * 0.25 + perp(linalg.normalize(p1 - p0)) * o.hw
 			got := (p0 + n0 * o.hw + 2 * ctrl + p1 + n1 * o.hw) * 0.25
-			split = math.hypot(got.x - mid.x, got.y - mid.y) > o.tol
+			split = linalg.length(got - mid) > o.tol
 		}
 		if split {
 			m := (p0 + 2 * c + p1) * 0.25
@@ -301,8 +298,8 @@ join :: proc(o: ^Outliner, p, d0, d1: Vec2, a, b: Stroke_Seg) {
 		// The inside of the turn: between lines, the offsets' crossing when
 		// both reach it; else through p (the outline loops back over the
 		// stroke).
-		reach := math.hypot(miter.x - from.x, miter.y - from.y)
-		if a.line && b.line && dt > -1 && reach <= math.hypot(a.p1.x - a.p0.x, a.p1.y - a.p0.y) && reach <= math.hypot(b.p1.x - b.p0.x, b.p1.y - b.p0.y) {
+		reach := linalg.length(miter - from)
+		if a.line && b.line && dt > -1 && reach <= linalg.length(a.p1 - a.p0) && reach <= linalg.length(b.p1 - b.p0) {
 			emit(o, miter)
 		} else {
 			emit(o, from)
@@ -357,7 +354,7 @@ cap :: proc(o: ^Outliner, p, d: Vec2, style: Line_Cap) {
 // `mid`, as quadratics of at most 45 degrees.
 @(private = "file")
 arc :: proc(o: ^Outliner, p, u, v, mid: Vec2) {
-	m := unit(mid)
+	m := linalg.normalize(mid)
 	half := math.acos(clamp(dot(u, m), -1, 1))
 	k := max(1, int(math.ceil(2 * half / (math.PI / 4))))
 	step := 2 * half / f32(k) * (1 if cross(u, m) > 0 else -1)
@@ -431,12 +428,12 @@ stroke_dots :: proc(p: ^Path, s: Stroke_Settings, tol: f32, dots: ^Path) {
 			q := s.p
 			coords := q[3:4] if s.kind == .Line else q[1:4]
 			d := coords[0] - last
-			if l := math.hypot(d.x, d.y); l > 0 && dir == {} {
+			if l := linalg.length(d); l > 0 && dir == {} {
 				dir = d / l
 			}
 			for q in coords {
 				e := q - last
-				length += math.hypot(e.x, e.y)
+				length += linalg.length(e)
 				last = q
 			}
 		}

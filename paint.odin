@@ -1,6 +1,6 @@
 package ovg
 
-import "core:math"
+import "core:math/linalg"
 
 Gradient_Stop :: struct {
 	offset: f32,
@@ -195,7 +195,7 @@ paint_radial_gradient_stops :: proc "contextless" (cx, cy, in_radius, out_radius
 // 1.1 / resvg).
 paint_radial_gradient_focal_stops :: proc "contextless" (cx, cy, r, fx, fy, fr: f32, stops: []Gradient_Stop) -> Paint {
 	f := Vec2{fx - cx, fy - cy}
-	if d := math.hypot(f.x, f.y); d > r * 0.999 && d > 0 {
+	if d := linalg.length(f); d > r * 0.999 && d > 0 {
 		f *= r * 0.999 / d
 	}
 	return paint_from_flavor(Paint_Radial_Gradient{center = {cx, cy}, in_radius = fr, out_radius = r, colors = gradient_colors_from_stops(stops), focal = f})

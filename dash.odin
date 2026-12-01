@@ -1,6 +1,7 @@
 package ovg
 
 import "core:math"
+import "core:math/linalg"
 
 import cv "deps:ocurves"
 
@@ -122,7 +123,7 @@ dash_length :: #force_inline proc "contextless" (d: ^Dasher) -> f32 {
 // parts that draw go to the path as lines or cubics.
 @(private = "file")
 dash_segment :: proc(d: ^Dasher, c: [4]Vec2, samples: []Vec2, cubic := false) -> bool {
-	seg := vec_len(c[3] - c[0])
+	seg := linalg.length(c[3] - c[0])
 	// Arc length and t at each sample (at most 256 a cubic).
 	lengths: [257]Vec2
 	steps := 1
@@ -131,7 +132,7 @@ dash_segment :: proc(d: ^Dasher, c: [4]Vec2, samples: []Vec2, cubic := false) ->
 		seg = 0
 		prev := c[0]
 		for q, k in samples {
-			seg += vec_len(q - prev)
+			seg += linalg.length(q - prev)
 			lengths[k + 1] = {seg, f32(k + 1) / f32(steps)}
 			prev = q
 		}
@@ -244,7 +245,7 @@ path_flatten_contours :: proc(p: ^Path, first, count: int, out: ^Flat_Path, segm
 				continue
 			}
 			q := s.p
-			approx := vec_len(q[1] - q[0]) + vec_len(q[2] - q[1]) + vec_len(q[3] - q[2])
+			approx := linalg.length(q[1] - q[0]) + linalg.length(q[2] - q[1]) + linalg.length(q[3] - q[2])
 			n := clamp(int(approx / max(segment, 1e-4)), 2, 256)
 			append(&out.segs, Flat_Segment{u32(len(out.points)), u32(n)})
 			for k in 1 ..= n {
@@ -261,7 +262,7 @@ flat_path_length :: proc(f: ^Flat_Path) -> f32 {
 	for ct in f.contours {
 		pts := f.points[ct.first:][:ct.count]
 		for k in 1 ..< len(pts) {
-			length += vec_len(pts[k] - pts[k - 1])
+			length += linalg.length(pts[k] - pts[k - 1])
 		}
 	}
 	return length

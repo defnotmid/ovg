@@ -1,6 +1,7 @@
 package ovg
 
 import "core:math"
+import "core:math/linalg"
 import "core:slice"
 
 // Shape tweening between two arbitrary paths, as flubber / MorphSVG do.
@@ -375,7 +376,7 @@ morph_params :: proc(out: ^[dynamic]f32, pts: []Vec2) {
 	total: f32 = 0
 	for q, k in pts {
 		append(out, total)
-		total += vec_len(pts[(k + 1) % len(pts)] - q)
+		total += linalg.length(pts[(k + 1) % len(pts)] - q)
 	}
 	ps := out[start:]
 	for &p, k in ps {

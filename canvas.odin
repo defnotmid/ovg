@@ -2,6 +2,7 @@ package ovg
 
 import "base:runtime"
 import "core:math"
+import "core:math/linalg"
 import "core:mem"
 import "core:sync"
 
@@ -1187,7 +1188,7 @@ params_linear :: proc "contextless" (start, end: Vec2, colors: Gradient_Colors, 
 	p := default_params()
 	dx := end.x - start.x
 	dy := end.y - start.y
-	d := math.hypot(dx, dy)
+	d := linalg.length(end - start)
 	if d > 0.0001 {
 		dx /= d
 		dy /= d

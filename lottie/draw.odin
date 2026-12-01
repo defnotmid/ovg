@@ -1,6 +1,7 @@
 package lottie
 
 import "core:math"
+import "core:math/linalg"
 
 import vg ".."
 import cv "deps:ocurves"
@@ -376,7 +377,7 @@ spatial_point :: proc "contextless" (p0, p1, p2, p3: vg.Vec2, e: f32) -> vg.Vec2
 	prev := p0
 	for i in 1 ..= N {
 		q := cv.cubic_at([4]vg.Vec2{p0, p1, p2, p3}, f32(i) / N)
-		lens[i] = lens[i - 1] + vg.vec_len(q - prev)
+		lens[i] = lens[i - 1] + linalg.length(q - prev)
 		prev = q
 	}
 	total := lens[N]
@@ -960,7 +961,7 @@ build_geometry :: proc(d: ^Draw, sh: ^Shape, t: f32) {
 		vert :: proc "contextless" (c: vg.Vec2, rad, ang, perim, round: f32) -> (v, tin, tout: vg.Vec2) {
 			v = {rad * math.cos(ang), rad * math.sin(ang)}
 			o: vg.Vec2
-			if l := vg.vec_len(v); l > 0 {
+			if l := linalg.length(v); l > 0 {
 				o = {v.y / l, -v.x / l}
 			}
 			v += c
@@ -1095,7 +1096,7 @@ cubic_length :: proc "contextless" (p0, p1, p2, p3: vg.Vec2) -> f32 {
 	prev := p0
 	for i in 1 ..= N {
 		q := cv.cubic_at([4]vg.Vec2{p0, p1, p2, p3}, f32(i) / N)
-		total += vg.vec_len(q - prev)
+		total += linalg.length(q - prev)
 		prev = q
 	}
 	return total
@@ -1119,7 +1120,7 @@ cubic_param :: proc "contextless" (p0, p1, p2, p3: vg.Vec2, l, total: f32) -> f3
 	prev := p0
 	for i in 1 ..= N {
 		q := cv.cubic_at([4]vg.Vec2{p0, p1, p2, p3}, f32(i) / N)
-		seg := vg.vec_len(q - prev)
+		seg := linalg.length(q - prev)
 		if acc + seg >= l {
 			f := (l - acc) / seg if seg > 0 else 0
 			return (f32(i - 1) + f) / N
@@ -1739,7 +1740,7 @@ gradient :: proc(d: ^Draw, sh: ^Shape, t: f32, opacity: f32) -> (vg.Paint, bool)
 	if .Radial not_in sh.flags {
 		return vg.paint_linear_gradient_stops(s.x, s.y, e.x, e.y, r.stops[:]), true
 	}
-	rad := vg.vec_len(e - s)
+	rad := linalg.length(e - s)
 	h := clamp(eval1(doc, sh.props[HIGHLIGHT], t, 0) / 100, -0.99, 0.99)
 	a := eval1(doc, sh.props[HIGHLIGHT_ANGLE], t, 0) * math.RAD_PER_DEG
 	ang := math.atan2(e.y - s.y, e.x - s.x) + a

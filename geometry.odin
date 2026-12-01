@@ -1,6 +1,7 @@
 package ovg
 
 import "core:math"
+import "core:math/linalg"
 
 // 2D point or direction. Positions and vectors share one type so array
 // arithmetic (`p + v * s`) works directly.
@@ -34,7 +35,7 @@ angle :: #force_inline proc "contextless" (v: Vec2) -> f32 {
 // Normalizes `v` in place and returns its previous length. Vectors shorter
 // than 1e-6 are left untouched.
 normalize :: proc "contextless" (v: ^Vec2) -> f32 {
-	d := math.hypot(v.x, v.y)
+	d := linalg.length(v^)
 	if d > 1e-6 {
 		v^ *= 1.0 / d
 	}
@@ -128,11 +129,6 @@ transform_inverse :: proc "contextless" (t: Transform2D) -> Transform2D {
 		f32((c * y - d * x) * inv),
 		f32((b * x - a * y) * inv),
 	}
-}
-
-// A vector's length.
-vec_len :: #force_inline proc "contextless" (v: Vec2) -> f32 {
-	return math.sqrt(v.x * v.x + v.y * v.y)
 }
 
 transform_point :: #force_inline proc "contextless" (t: Transform2D, x, y: f32) -> Vec2 {
