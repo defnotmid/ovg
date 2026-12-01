@@ -51,8 +51,8 @@ Added in ovg:
   vectors (Noto Color Emoji bundled as an optional fallback).
 - **Custom shader programs**: register compiled shaders (oksl's SkSL or Shadertoy GLSL) and run them
   as layers, with image, video or group children.
-- **Recording and playback**: record a frame's commands on one thread and play
-  them on the GPU thread, for parallel frame building.
+- **Canvases and renderers**: a canvas records its frame on any thread and a
+  renderer on the backend's thread draws it, for parallel frame building.
 - **Motion blur input**: each frame's velocity and nearness per pixel, from
   how each draw moves (`set_motion`), through groups and layers, for a
   motion blur pass such as o3d's (see Motion blur below).
@@ -947,15 +947,20 @@ every part follows:
   `filter.frag` and `velocity.frag`'s composite) on
   [oksl](https://github.com/defnotmid/oksl)'s CPU program, over 2x2 quads
   of each instance's or pass's pixels as a GPU rasterizes them, compiled
-  from the same sources the first time a frame draws with them, an
-  instance's `uv` and `data` (the same at each of its pixels) passed as
-  uniforms where the GPU interpolates them flat, and `rc`, `fpos` and a
-  quad's texture coordinates worked out from the pixel's position where the
-  GPU interpolates them across the quad, and a filter pass's paint as uniforms
-  where the GPU reads it from a buffer (`shader_cpu_defines`). Textures are
-  bound to oksl as images, which it filters by the GPU's rule (RADV's), and
-  it uses the top-left fill rule. Only clears, blending into the target and
-  the velocity resolve (a copy out of the screen's twin) are its own Odin.
+  under oplat's layout from the same sources the first time a frame draws
+  with them. What gpu/'s vertex shader works out per instance or quad goes
+  in a CPU push block set per call (`Sw_Shape_Push`: `uv`, `data`, the
+  state row and the map from a pixel's centre to its shape units, from
+  which both backends work out `rc` and `fpos`; `Sw_Quad_Push`: a quad's
+  map to its texture coordinates and its block). Textures are bound to
+  oksl as images, which it filters by the GPU's rule (RADV's), and it uses
+  the top-left fill rule. Its own Odin: clears, blending into the target,
+  the velocity resolve (a copy out of the screen's twin), and direct paths
+  that give the shaders' answers faster: a fill's coverage accumulated
+  over its pieces (the area the shader integrates over each pixel's box,
+  `sw_coverage`), solid fills on RGBA8 under Source_Over or Copy
+  (`sw_fill_solid`), and 1:1 image blits at whole pixels
+  (`sw_blit_image`).
   `tools/gpu_parity` renders the scenes in `tools/scenes` on both backends
   and diffs them, again with motion blur, and the truth scenes
   (`tools/scene_truth`) against their exact answers; on an RX 9070 XT
