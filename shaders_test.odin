@@ -68,7 +68,7 @@ test_sw_push_blocks :: proc(t: ^testing.T) {
 			return
 		}
 		defer oksl.destroy(m)
-		info := runtime.type_info_base(type_info_of(T)).variant.(runtime.Type_Info_Struct)
+		info := runtime.type_info_base(type_info_of(T)).variant.(^runtime.Type_Info_Struct)
 		testing.expectf(t, m.push.size == size_of(T) && len(m.push.fields) == int(info.field_count), "%v: %v bytes in %v fields, push block %v in %v", typeid_of(T), size_of(T), info.field_count, m.push.size, len(m.push.fields))
 		for f in m.push.fields {
 			k := 0

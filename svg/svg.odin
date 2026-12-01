@@ -2,6 +2,7 @@ package svg
 
 import "base:runtime"
 import "core:encoding/base64"
+import "core:encoding/xml"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -11,7 +12,6 @@ import "core:strings"
 import "core:sync"
 
 import vg ".."
-import xml "xml"
 
 // SVG import: `parse` turns SVG markup into a `Document`, a
 // render-ready, data-oriented copy (like usvg's tree): a `<use>` draws
@@ -631,7 +631,7 @@ prepare_source :: proc(data: []u8, allocator: mem.Allocator) -> []u8 {
 parser_open :: proc(p: ^Parser, doc: ^Document, data: []u8, opts: Parse_Options, sa, tmp: mem.Allocator, warned: ^map[string]bool) -> Error {
 	silent :: proc(pos: xml.Pos, msg: string, args: ..any) {}
 	src := prepare_source(data, tmp)
-	x, xerr := xml.parse_bytes(src, {flags = {.Ignore_Unsupported, .Unbox_CDATA, .Decode_SGML_Entities, .Input_May_Be_Modified}}, "", silent, tmp)
+	x, xerr := xml.parse_bytes(src, {flags = {.Ignore_Unsupported, .Decode_SGML_Entities, .Input_May_Be_Modified}}, "", silent, tmp)
 	if xerr != .None || x == nil || x.element_count == 0 {
 		return .Xml
 	}

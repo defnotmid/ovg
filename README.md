@@ -71,23 +71,23 @@ by [oksl](https://github.com/defnotmid/oksl), and the GPU reached through
 [oplat](https://github.com/defnotmid/oplat)'s `gpu/` (all Odin, MIT), read
 through the `deps` collection: clone them next to ovg and build with
 `-collection:deps=..` (the directory holding all six). ovg builds with Odin
-dev-2026-11a, as CI does, and needs nothing else:
+dev-2026-12, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.5), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.4), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.10), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.22) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.16), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.24) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
-| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.12); Vulkan 1.3 or Metal 3 at runtime |
+| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.13); Vulkan 1.3 or Metal 3 at runtime |
 
 ## Use
 
 ```sh
 git clone https://github.com/defnotmid/ovg
-git clone -b v0.1.5 https://github.com/defnotmid/oglyph
-git clone -b v0.1.4 https://github.com/defnotmid/ocurves
-git clone -b v0.1.10 https://github.com/defnotmid/oicut
-git clone -b v0.1.22 https://github.com/defnotmid/oksl
-git clone -b v0.1.12 https://github.com/defnotmid/oplat   # for ovg/gpu
+git clone -b v0.1.6 https://github.com/defnotmid/oglyph
+git clone -b v0.1.5 https://github.com/defnotmid/ocurves
+git clone -b v0.1.16 https://github.com/defnotmid/oicut
+git clone -b v0.1.24 https://github.com/defnotmid/oksl
+git clone -b v0.1.13 https://github.com/defnotmid/oplat   # for ovg/gpu
 ```
 
 ```odin
@@ -515,12 +515,9 @@ for run in layout.runs {
 
 ## SVG import
 
-`ovg/svg` parses SVG markup (`svg/svg.odin`, with a copy of
-`core:encoding/xml` in `svg/xml`: Odin dev-2026-11's drops an element's
-attributes past its 8th in a small file and never returns from a `<![` that
-doesn't start CDATA, and the copy fixes both until Odin's does) into
-an `svg.Document`, a render-ready, data-oriented copy in the spirit of usvg:
-flat tables of nodes (parent / first child / next indices, local transform,
+`ovg/svg` parses SVG markup (`svg/svg.odin`, on Odin's `core:encoding/xml`)
+into an `svg.Document`, a render-ready, data-oriented copy in the spirit of
+usvg: flat tables of nodes (parent / first child / next indices, local transform,
 object bounding box, effects by index), shapes (path data stored once in
 one contour table, `geometry`, each shape a range of it; computed style),
 text chunks and pieces,

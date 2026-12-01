@@ -386,8 +386,8 @@ test_svg_css_colors :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 }
 
-// An element keeps every attribute in a small file (Odin dev-2026-11's
-// core:encoding/xml kept the first 8 in a file under 2 KB).
+// An element keeps every attribute in a small file (core:encoding/xml
+// before Odin dev-2026-12 kept the first 8 in a file under 2 KB).
 @(test)
 test_svg_many_attributes :: proc(t: ^testing.T) {
 	s: Fx
