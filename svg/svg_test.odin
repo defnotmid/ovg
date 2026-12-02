@@ -1504,3 +1504,246 @@ test_svg_convolve_and_morphology_spec :: proc(t: ^testing.T) {
 		testing.expectf(t, slice.equal(s.backend.pixels, conv_ref.backend.pixels), "feConvolveMatrix fallback %s", fe)
 	}
 }
+
+@(test)
+test_svg_transform_origin_parse :: proc(t: ^testing.T) {
+	Valid_Case :: struct {
+		src:  string,
+		want: Transform_Origin,
+	}
+	valid := [?]Valid_Case {
+		// 1 value: keyword or <length-percentage>, other axis defaults to 50%.
+		{"center", {{50, .Percent}, {50, .Percent}}},
+		{"LEFT", {{0, .Percent}, {50, .Percent}}},
+		{"right", {{100, .Percent}, {50, .Percent}}},
+		{"top", {{50, .Percent}, {0, .Percent}}},
+		{"Bottom", {{50, .Percent}, {100, .Percent}}},
+		{"25%", {{25, .Percent}, {50, .Percent}}},
+		{"12px", {{12, .Px}, {50, .Percent}}},
+		{"0", {{0, .None}, {50, .Percent}}},
+		// 2 values: ordered and swapped keywords.
+		{"left top", {{0, .Percent}, {0, .Percent}}},
+		{"right bottom", {{100, .Percent}, {100, .Percent}}},
+		{"top left", {{0, .Percent}, {0, .Percent}}},
+		{"bottom right", {{100, .Percent}, {100, .Percent}}},
+		{"top center", {{50, .Percent}, {0, .Percent}}},
+		{"center left", {{0, .Percent}, {50, .Percent}}},
+		{"center right", {{100, .Percent}, {50, .Percent}}},
+		{"25% top", {{25, .Percent}, {0, .Percent}}},
+		{"left 2em", {{0, .Percent}, {2, .Em}}},
+		{"100px 50%", {{100, .Px}, {50, .Percent}}},
+		// 3 values: optional Z <length> (not percentage).
+		{"center center 10px", {{50, .Percent}, {50, .Percent}}},
+		{"20 30 -5mm", {{20, .None}, {30, .None}}},
+	}
+	for c in valid {
+		got, ok := parse_transform_origin(c.src)
+		testing.expectf(t, ok && got == c.want, "parse_transform_origin(%q): got %v ok=%v, want %v", c.src, got, ok, c.want)
+	}
+
+	invalid := [?]string {
+		"",
+		"bogus",
+		"top 25%",
+		"25% left",
+		"10px right",
+		"left right",
+		"top bottom",
+		"50%, 50%",
+		"center center 10%",
+		"center center top",
+		"10px 20px 30px 40px",
+	}
+	for s in invalid {
+		_, ok := parse_transform_origin(s)
+		testing.expectf(t, !ok, "parse_transform_origin(%q) should fail", s)
+	}
+}
+
+@(test)
+test_svg_transform_origin_spec :: proc(t: ^testing.T) {
+	render :: proc(t: ^testing.T, s: ^Fx, markup: string) {
+		err := fx_open(s, markup)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(s)
+	}
+	expect_same :: proc(t: ^testing.T, label, want_svg, got_svg: string) {
+		a, b: Fx
+		defer fx_close(&a)
+		defer fx_close(&b)
+		render(t, &a, want_svg)
+		render(t, &b, got_svg)
+		testing.expectf(t, slice.equal(a.backend.pixels, b.backend.pixels), "%s pixels mismatch", label)
+	}
+
+	// Keywords, percentages, lengths, em, CSS style / <style> rule on shapes.
+	Shape_Case :: struct {
+		label, attr_str, ox, oy: string,
+		want_pt:                 vg.Vec2,
+	}
+	shape_cases := [?]Shape_Case {
+		{"center", `transform="rotate(45)" transform-origin="center"`, "50", "50", {50, 50}},
+		{"bottom", `transform="rotate(45)" transform-origin="bottom"`, "50", "100", {50, 100}},
+		{"right bottom", `transform="rotate(45)" transform-origin="right bottom"`, "100", "100", {100, 100}},
+		{"top left", `transform="rotate(45)" transform-origin="top left"`, "0", "0", {0, 0}},
+		{"25% top", `transform="rotate(45)" transform-origin="25% top"`, "25", "0", {25, 0}},
+		{"50% 50%", `transform="rotate(45)" transform-origin="50% 50%"`, "50", "50", {50, 50}},
+		{"px", `transform="rotate(45)" transform-origin="60px 40px"`, "60", "40", {60, 40}},
+		{"user units", `transform="rotate(45)" transform-origin="60 40"`, "60", "40", {60, 40}},
+		{"em", `font-size="10" transform="rotate(45)" transform-origin="2em 3em"`, "20", "30", {20, 30}},
+		{"style attr", `style="transform: rotate(45); transform-origin: 60px 40px"`, "60", "40", {60, 40}},
+	}
+	for c in shape_cases {
+		want := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+			<rect id="r" x="30" y="30" width="40" height="40" fill="green" transform="translate(%s %s) rotate(45) translate(-%s -%s)"/>
+		</svg>`, c.ox, c.oy, c.ox, c.oy)
+		got := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+			<rect id="r" x="30" y="30" width="40" height="40" fill="green" %s/>
+		</svg>`, c.attr_str)
+		expect_same(t, c.label, want, got)
+
+		// Verify exact folded transform matrix fixes the origin point.
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, got)
+		testing.expect_value(t, err, Error.None)
+		rn := find(&s.doc, "r")
+		testing.expect(t, rn >= 0)
+		if rn >= 0 {
+			mapped := vg.transform_point(s.doc.nodes[rn].transform, c.want_pt.x, c.want_pt.y)
+			testing.expectf(t, abs(mapped.x - c.want_pt.x) < 1e-4 && abs(mapped.y - c.want_pt.y) < 1e-4, "%s fixed point: got %v want %v", c.label, mapped, c.want_pt)
+		}
+	}
+
+	// CSS <style> rule, inherit (with em resolved on parent), non-inheritance,
+	// invalid fallback, and no-op when transform is absent.
+	expect_same(t, "style rule & inherit", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<rect x="20" y="20" width="20" height="20" fill="red" transform="translate(30 30) rotate(90) translate(-30 -30)"/>
+		<rect x="20" y="20" width="20" height="20" fill="blue" transform="rotate(90)"/>
+		<rect x="60" y="60" width="10" height="10" fill="black"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<style>.o { transform-origin: 3em 3em; }</style>
+		<g font-size="10" class="o">
+			<rect x="20" y="20" width="20" height="20" fill="red" font-size="20" transform="rotate(90)" transform-origin="inherit"/>
+			<rect x="20" y="20" width="20" height="20" fill="blue" transform="rotate(90)" transform-origin="invalid"/>
+			<rect x="60" y="60" width="10" height="10" fill="black" transform-origin="center"/>
+		</g>
+	</svg>`)
+
+	// Gradients: objectBoundingBox ([0, 1] space) and userSpaceOnUse (viewport).
+	expect_same(t, "gradient objectBoundingBox 0.5 0.5", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<radialGradient id="g" gradientTransform="translate(0.5 0.5) scale(2) translate(-0.5 -0.5)">
+			<stop offset="0" stop-color="black"/><stop offset="0.375" stop-color="green"/>
+		</radialGradient>
+		<rect x="10" y="10" width="80" height="80" fill="url(#g)"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<radialGradient id="g" gradientTransform="scale(2)" transform-origin="0.5 0.5">
+			<stop offset="0" stop-color="black"/><stop offset="0.375" stop-color="green"/>
+		</radialGradient>
+		<rect x="10" y="10" width="80" height="80" fill="url(#g)"/>
+	</svg>`)
+	expect_same(t, "gradient objectBoundingBox center", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<radialGradient id="g" gradientTransform="translate(0.5 0.5) scale(2) translate(-0.5 -0.5)">
+			<stop offset="0" stop-color="black"/><stop offset="0.375" stop-color="green"/>
+		</radialGradient>
+		<rect x="10" y="10" width="80" height="80" fill="url(#g)"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<radialGradient id="g" gradientTransform="scale(2)" transform-origin="center">
+			<stop offset="0" stop-color="black"/><stop offset="0.375" stop-color="green"/>
+		</radialGradient>
+		<rect x="10" y="10" width="80" height="80" fill="url(#g)"/>
+	</svg>`)
+	expect_same(t, "gradient userSpaceOnUse", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<radialGradient id="g" gradientUnits="userSpaceOnUse" gradientTransform="translate(50 50) scale(2) translate(-50 -50)">
+			<stop offset="0" stop-color="black"/><stop offset="0.3" stop-color="green"/>
+		</radialGradient>
+		<rect x="10" y="10" width="80" height="80" fill="url(#g)"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<radialGradient id="g" gradientUnits="userSpaceOnUse" gradientTransform="scale(2)" transform-origin="center">
+			<stop offset="0" stop-color="black"/><stop offset="0.3" stop-color="green"/>
+		</radialGradient>
+		<rect x="10" y="10" width="80" height="80" fill="url(#g)"/>
+	</svg>`)
+
+	// Patterns: both objectBoundingBox and userSpaceOnUse operate in user space (viewport).
+	expect_same(t, "pattern objectBoundingBox", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<pattern id="p" patternUnits="objectBoundingBox" patternContentUnits="objectBoundingBox" width="1" height="1"
+		         patternTransform="translate(50 50) scale(2) translate(-50 -50)">
+			<rect x="0" y="0" width="0.5" height="0.5" fill="grey"/>
+			<rect x="0.5" y="0.5" width="0.5" height="0.5" fill="green"/>
+		</pattern>
+		<rect x="10" y="10" width="80" height="80" fill="url(#p)"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<pattern id="p" patternUnits="objectBoundingBox" patternContentUnits="objectBoundingBox" width="1" height="1"
+		         patternTransform="scale(2)" transform-origin="center">
+			<rect x="0" y="0" width="0.5" height="0.5" fill="grey"/>
+			<rect x="0.5" y="0.5" width="0.5" height="0.5" fill="green"/>
+		</pattern>
+		<rect x="10" y="10" width="80" height="80" fill="url(#p)"/>
+	</svg>`)
+	expect_same(t, "pattern userSpaceOnUse", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<pattern id="p" patternUnits="userSpaceOnUse" width="100" height="100"
+		         patternTransform="translate(50 50) scale(2) translate(-50 -50)">
+			<rect x="25" y="25" width="25" height="25" fill="grey"/>
+			<rect x="50" y="50" width="25" height="25" fill="green"/>
+		</pattern>
+		<rect x="10" y="10" width="80" height="80" fill="url(#p)"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<pattern id="p" patternUnits="userSpaceOnUse" width="100" height="100"
+		         patternTransform="scale(2)" transform-origin="center">
+			<rect x="25" y="25" width="25" height="25" fill="grey"/>
+			<rect x="50" y="50" width="25" height="25" fill="green"/>
+		</pattern>
+		<rect x="10" y="10" width="80" height="80" fill="url(#p)"/>
+	</svg>`)
+
+	// clipPath: userSpaceOnUse and objectBoundingBox (cl.transform applies after bbox).
+	expect_same(t, "clipPath userSpaceOnUse", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<clipPath id="c" transform="translate(50 50) rotate(36) translate(-50 -50)">
+			<rect x="30" y="30" width="40" height="40"/>
+		</clipPath>
+		<rect width="100" height="100" fill="green" clip-path="url(#c)"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<clipPath id="c" transform="rotate(36)" transform-origin="center">
+			<rect x="30" y="30" width="40" height="40"/>
+		</clipPath>
+		<rect width="100" height="100" fill="green" clip-path="url(#c)"/>
+	</svg>`)
+	expect_same(t, "clipPath objectBoundingBox", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<clipPath id="c" clipPathUnits="objectBoundingBox" transform="translate(50 50) scale(2) translate(-50 -50)">
+			<rect x="0.3" y="0.3" width="0.4" height="0.4"/>
+		</clipPath>
+		<rect width="100" height="100" fill="green" clip-path="url(#c)"/>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<clipPath id="c" clipPathUnits="objectBoundingBox" transform="scale(2)" transform-origin="center">
+			<rect x="0.3" y="0.3" width="0.4" height="0.4"/>
+		</clipPath>
+		<rect width="100" height="100" fill="green" clip-path="url(#c)"/>
+	</svg>`)
+
+	// textPath referencing a <path> with transform + transform-origin.
+	expect_same(t, "textPath ref", `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100">
+		<path id="tp" d="M 20 50 L 80 50" fill="none" stroke="gray" transform="translate(50 50) rotate(90) translate(-50 -50)"/>
+		<text font-size="14"><textPath xlink:href="#tp">Hello</textPath></text>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100">
+		<path id="tp" d="M 20 50 L 80 50" fill="none" stroke="gray" transform="rotate(90)" transform-origin="center"/>
+		<text font-size="14"><textPath xlink:href="#tp">Hello</textPath></text>
+	</svg>`)
+
+	// Root <svg> with viewBox + transform: explicit transform-origin and
+	// omitted transform-origin (defaults to 50% 50% of {w, h} per CSS Transforms 1).
+	expect_same(t, "root svg transform-origin with viewBox", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<g transform="translate(25 75) scale(0.5) translate(-25 -75) scale(2)">
+			<rect x="10" y="10" width="30" height="30" fill="blue"/>
+		</g>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 50 50" transform="scale(0.5)" transform-origin="25% 75%">
+		<rect x="10" y="10" width="30" height="30" fill="blue"/>
+	</svg>`)
+	expect_same(t, "root svg transform default 50% 50%", `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<g transform="translate(50 50) scale(0.5) translate(-50 -50) scale(2) translate(-10 -20)">
+			<rect x="30" y="50" width="20" height="10" fill="blue"/>
+		</g>
+	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="10 20 50 50" transform="scale(0.5)">
+		<rect x="30" y="50" width="20" height="10" fill="blue"/>
+	</svg>`)
+}

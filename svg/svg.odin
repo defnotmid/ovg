@@ -583,6 +583,7 @@ parse :: proc(data: []u8, opts: Parse_Options = {}, allocator := context.allocat
 	if has_vb {
 		root_xform = view_box_transform(vb, aspect(root), w, h)
 	}
+	root_xform = vg.transform_multiply(root_xform, element_transform_in(&p, root, &st, {w, h}))
 	n := new_node(&p, .Group, -1)
 	doc.nodes[n].transform = root_xform
 	node_effects(&p, n, 0, &st, true)
@@ -951,6 +952,7 @@ Computed :: struct {
 	mask_alpha:       bool,
 	overflow_visible: bool,
 	css_transform:    string,
+	transform_origin: Transform_Origin,
 	baseline_set:     bool,
 	// SVG 2 wrapped text: shape-inside's value, shape-padding and
 	// inline-size in pixels.
@@ -1232,7 +1234,12 @@ compute_style :: proc(p: ^Parser, el: u32, parent: ^Computed) -> Computed {
 	}
 	st.baseline_set = false
 	e := &p.x.elements[el]
-	if el != 0 {
+	if el == 0 {
+		// CSS Transforms 1 transform-origin: the outermost <svg> has a CSS
+		// layout box, so its initial value is 50% 50% (inner SVG elements
+		// without a CSS layout box default to 0 0).
+		st.transform_origin = {{50, .Percent}, {50, .Percent}}
+	} else {
 		switch local_name(e.ident) {
 		case "svg", "symbol", "marker", "pattern":
 			st.overflow_visible = false
@@ -1502,6 +1509,17 @@ props := [Prop]Prop_Info {
 	.Transform = {"transform", false, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.css_transform = v
 		}, proc(st, from: ^Computed) {st.css_transform = from.css_transform}},
+	.Transform_Origin = {"transform-origin", false, proc(p: ^Parser, st, parent: ^Computed, v: string) {
+			if o, ok := parse_transform_origin(v); ok {
+				resolve :: proc "contextless" (l: Length, font_size: f32) -> Length {
+					if l.unit == .Percent {
+						return l
+					}
+					return {length_px(l, 0, font_size), .Px}
+				}
+				st.transform_origin = {resolve(o.x, st.font_size), resolve(o.y, st.font_size)}
+			}
+		}, proc(st, from: ^Computed) {st.transform_origin = from.transform_origin}},
 	.Marker = {"marker", true, apply_nothing, copy_nothing},
 	.Marker_Start = {"marker-start", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.marker_start = "" if v == "none" else v
@@ -1833,9 +1851,25 @@ link_node :: proc(p: ^Parser, n, parent: i32) {
 	par.last_child = n
 }
 
-// The element's own transform: the attribute, or a CSS transform.
+// Conjugates `t` by `origin` resolved against `ref_box` (translate(o) * t * translate(-o)),
+// per CSS Transforms 1 transform-origin (with SVG's initial transform-box: view-box).
 @(private)
-element_transform :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed, name := "transform") -> vg.Transform2D {
+apply_transform_origin :: proc "contextless" (t: vg.Transform2D, origin: Transform_Origin, ref_box: vg.Vec2) -> vg.Transform2D {
+	if t == vg.TRANSFORM_IDENTITY || (origin.x.v == 0 && origin.y.v == 0) {
+		return t
+	}
+	ox := origin.x.v * ref_box.x / 100 if origin.x.unit == .Percent else origin.x.v
+	oy := origin.y.v * ref_box.y / 100 if origin.y.unit == .Percent else origin.y.v
+	out := t
+	out[4] += ox - ox * t[0] - oy * t[2]
+	out[5] += oy - ox * t[1] - oy * t[3]
+	return out
+}
+
+// The element's own transform (CSS transform, or attribute `name`) around
+// its transform-origin in `ref_box`.
+@(private)
+element_transform_in :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed, ref_box: vg.Vec2, name := "transform") -> vg.Transform2D {
 	src := st.css_transform
 	if src == "" {
 		src, _ = attr(e, name)
@@ -1847,7 +1881,14 @@ element_transform :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed, name := "t
 	if !ok {
 		warn(p, "invalid transform %q", src)
 	}
-	return t
+	return apply_transform_origin(t, st.transform_origin, ref_box)
+}
+
+// The element's own transform around its transform-origin in the nearest
+// SVG viewport.
+@(private)
+element_transform :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed, name := "transform") -> vg.Transform2D {
+	return element_transform_in(p, e, st, viewport(p), name)
 }
 
 // Sets the node's id, visibility and effects from the element and its
@@ -2755,6 +2796,10 @@ convert_svg_image :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32, data:
 		return
 	}
 	vt := view_box_transform(vb, aspect, w, h)
+	root_t := element_transform_in(&sub, &sub.x.elements[0], &sst, {w, h})
+	if root_t != vg.TRANSFORM_IDENTITY && invertible(root_t) {
+		vt = vg.transform_multiply(vt, root_t)
+	}
 	inner := new_node(p, .Group, n)
 	doc.nodes[inner].transform = vg.transform_multiply(vt, vg.transform_translation(img.x, img.y))
 	doc.nodes[inner].flags += {.Clip_Rect, .Fill_Inherited, .Stroke_Inherited, .Visibility_Inherited}
@@ -3519,10 +3564,22 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 		if sp, _, ok := chain_attr(p, chain, "spreadMethod"); ok {
 			s.spread = .Reflect if sp == "reflect" else (.Repeat if sp == "repeat" else .Pad)
 		}
-		if tr, _, ok := chain_attr(p, chain, "gradientTransform"); ok {
-			t, tok := vg.transform_svg(tr)
-			if tok && invertible(t) {
-				s.transform = t
+		gst := style_chain(p, el)
+		tr := gst.css_transform
+		has_tr := tr != ""
+		if !has_tr {
+			tr, _, has_tr = chain_attr(p, chain, "gradientTransform")
+		}
+		if has_tr {
+			if t, tok := vg.transform_svg(tr); tok {
+				// ovg's choice: for objectBoundingBox gradients, resolve
+				// transform-origin percentages/keywords against [0, 1] x [0, 1],
+				// the coordinate space gradientTransform operates in.
+				ref_box := vg.Vec2{1, 1} if s.bbox_units else viewport(p)
+				t = apply_transform_origin(t, gst.transform_origin, ref_box)
+				if invertible(t) {
+					s.transform = t
+				}
 			}
 		}
 		coord :: proc(p: ^Parser, chain: []u32, tag, name: string, axis: int, def: string, bbox: bool) -> f32 {
@@ -3563,7 +3620,7 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 			if gt != "linearGradient" && gt != "radialGradient" {
 				continue
 			}
-			gst := style_chain(p, g)
+			g_st := style_chain(p, g)
 			start := len(doc.stops)
 			last: f32 = 0
 			for v in ge.value {
@@ -3572,7 +3629,7 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 					continue
 				}
 				ce := &p.x.elements[c]
-				sst := compute_style(p, c, &gst)
+				sst := compute_style(p, c, &g_st)
 				off: f32
 				if os, has := attr(ce, "offset"); has {
 					if l, lok := parse_length(strings.trim_space(os)); lok && (l.unit == .None || l.unit == .Percent) {
@@ -3607,9 +3664,20 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 		s.bbox_units = units != "userSpaceOnUse"
 		cunits, _, _ := chain_attr(p, chain, "patternContentUnits", "pattern")
 		s.content_bbox = cunits == "objectBoundingBox"
-		if tr, _, ok := chain_attr(p, chain, "patternTransform", "pattern"); ok {
-			if t, tok := vg.transform_svg(tr); tok && invertible(t) {
-				s.transform = t
+		pst := style_chain(p, el)
+		tr := pst.css_transform
+		has_tr := tr != ""
+		if !has_tr {
+			tr, _, has_tr = chain_attr(p, chain, "patternTransform", "pattern")
+		}
+		if has_tr {
+			if t, tok := vg.transform_svg(tr); tok {
+				// patternTransform operates in user space, so transform-origin
+				// resolves against the nearest SVG viewport.
+				t = apply_transform_origin(t, pst.transform_origin, viewport(p))
+				if invertible(t) {
+					s.transform = t
+				}
 			}
 		}
 		num :: proc(p: ^Parser, chain: []u32, name: string, axis: int, bbox: bool) -> f32 {
@@ -3668,7 +3736,7 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 		saved_clip := p.in_clip
 		p.in_clip = false
 		p.depth += 1
-		cst := style_chain(p, content_el)
+		cst := pst if content_el == el else style_chain(p, content_el)
 		cst.fill_decl, cst.stroke_decl, cst.visible_decl = false, false, false
 		s.content = new_node(p, .Group, -1)
 		convert_children(p, content_el, &cst, s.content)

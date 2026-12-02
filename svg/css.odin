@@ -60,6 +60,7 @@ Prop :: enum u8 {
 	Overflow,
 	Color_Interpolation_Filters,
 	Transform,
+	Transform_Origin,
 	Marker,
 	Marker_Start,
 	Marker_Mid,
@@ -244,6 +245,84 @@ length_px :: proc "contextless" (l: Length, percent_of, font_size: f32) -> f32 {
 		return l.v * 16
 	}
 	return l.v
+}
+
+// Parsed CSS Transforms 1 `transform-origin` (2D x, y). Zero value is
+// SVG's initial `0 0`.
+@(private)
+Transform_Origin :: struct {
+	x, y: Length,
+}
+
+// Parses CSS Transforms 1 `transform-origin`:
+//   1 value: keyword or <length-percentage> (the other axis defaults to 50%)
+//   2 values: [left|center|right|<length-percentage>] [top|center|bottom|<length-percentage>]
+//             or swapped keywords [[center|left|right] && [center|top|bottom]]
+//   optional 3rd <length> (Z offset, validated and ignored in 2D; percentages rejected).
+@(private)
+parse_transform_origin :: proc(v: string) -> (origin: Transform_Origin, ok: bool) {
+	Kind :: enum u8 {
+		Invalid,
+		Length,
+		Left,
+		Right,
+		Top,
+		Bottom,
+		Center,
+	}
+	classify :: proc(tok: string) -> (Kind, Length) {
+		if strings.equal_fold(tok, "left") {return .Left, {0, .Percent}}
+		if strings.equal_fold(tok, "right") {return .Right, {100, .Percent}}
+		if strings.equal_fold(tok, "top") {return .Top, {0, .Percent}}
+		if strings.equal_fold(tok, "bottom") {return .Bottom, {100, .Percent}}
+		if strings.equal_fold(tok, "center") {return .Center, {50, .Percent}}
+		if !strings.contains(tok, ",") {
+			if l, lok := parse_length(tok); lok {
+				return .Length, l
+			}
+		}
+		return .Invalid, {}
+	}
+	kinds: [4]Kind
+	lens: [4]Length
+	n := 0
+	rest := v
+	for tok in strings.fields_iterator(&rest) {
+		if n >= 3 {
+			return {}, false
+		}
+		kinds[n], lens[n] = classify(tok)
+		if kinds[n] == .Invalid {
+			return {}, false
+		}
+		n += 1
+	}
+	if n == 0 {
+		return {}, false
+	}
+	if n == 3 && (kinds[2] != .Length || lens[2].unit == .Percent) {
+		return {}, false
+	}
+	if n == 1 {
+		switch kinds[0] {
+		case .Top, .Bottom:
+			return {{50, .Percent}, lens[0]}, true
+		case .Left, .Right, .Center, .Length:
+			return {lens[0], {50, .Percent}}, true
+		case .Invalid:
+			return {}, false
+		}
+	}
+	is_horiz :: proc(k: Kind) -> bool {return k == .Left || k == .Right || k == .Center}
+	is_vert :: proc(k: Kind) -> bool {return k == .Top || k == .Bottom || k == .Center}
+	k0, k1 := kinds[0], kinds[1]
+	if (is_horiz(k0) || k0 == .Length) && (is_vert(k1) || k1 == .Length) {
+		return {lens[0], lens[1]}, true
+	}
+	if is_vert(k0) && is_horiz(k1) {
+		return {lens[1], lens[0]}, true
+	}
+	return {}, false
 }
 
 // ---- stylesheets -----------------------------------------------------------------
