@@ -185,3 +185,111 @@ test_lighting_normals :: proc(t: ^testing.T) {
 	l.spot_exponent = 1
 	testing.expect_value(t, lit(&s, l, flat)[1], [4]u8{0, 0, 0, 255})
 }
+
+@(private = "file")
+render_filter_layer :: proc(prims: []Filter_Primitive, values: []f32 = nil, srgb := true, region := Filter_Region{units = .None}) -> [32 * 32 * 4]u8 {
+	sw: Software_Backend
+	software_backend_init(&sw)
+	defer software_backend_destroy(&sw)
+	r: Renderer
+	renderer_init(&r, software_backend(&sw))
+	defer renderer_destroy(&r)
+	c: Canvas
+	canvas_init(&c, renderer_target(&r))
+	defer canvas_destroy(&c)
+	set_size(&c, 32, 32)
+	clear_rect(&c, 0, 0, 32, 32, TRANSPARENT)
+	f := Filter {
+		primitives = prims,
+		srgb       = srgb,
+		region     = region,
+		values     = values,
+	}
+	if len(prims) > 0 {
+		layer_push(&c, {filter = &f})
+	}
+	p: Path
+	defer path_destroy(&p)
+	path_rect(&p, 10, 10, 12, 12)
+	fill_path(&c, &p, paint_color(rgba(200, 100, 50, 220)))
+	if len(prims) > 0 {
+		layer_pop(&c)
+	}
+	renderer_flush(&r, &c)
+	out: [32 * 32 * 4]u8
+	copy(out[:], sw.pixels)
+	return out
+}
+
+@(test)
+test_filter_morphology_passthrough :: proc(t: ^testing.T) {
+	want := render_filter_layer(nil)
+	for radius in ([3][2]f32{{0, 0}, {-2, 3}, {4, 0}}) {
+		for dilate in ([2]bool{false, true}) {
+			for srgb in ([2]bool{true, false}) {
+				prims := [1]Filter_Primitive{{op = .Morphology, radius = radius, dilate = dilate}}
+				got := render_filter_layer(prims[:], srgb = srgb)
+				testing.expectf(t, got == want, "morphology pass-through radius=%v dilate=%v srgb=%v", radius, dilate, srgb)
+				f := Filter{primitives = prims[:]}
+				reach, bounded := filter_reach(&f, TRANSFORM_IDENTITY)
+				testing.expect_value(t, reach, Vec2{0, 0})
+				testing.expect(t, bounded)
+			}
+		}
+	}
+}
+
+@(test)
+test_filter_convolve_passthrough_and_divisor :: proc(t: ^testing.T) {
+	want := render_filter_layer(nil)
+	vals: [49]f32
+	for &v in vals {
+		v = 0.1
+	}
+	invalid_cases := [?]Filter_Primitive {
+		{op = .Convolve_Matrix, order = {0, 0}, edge = .Wrap, bias = 1},
+		{op = .Convolve_Matrix, order = {3, 3}, target = {1, 1}, kernel_count = 5, edge = .Wrap, bias = 1},
+		{op = .Convolve_Matrix, order = {3, 3}, target = {3, 1}, kernel_count = 9, edge = .Wrap, bias = 1},
+		{op = .Convolve_Matrix, order = {7, 7}, target = {3, 3}, kernel_count = 49, edge = .Wrap, bias = 1},
+	}
+	for prim in invalid_cases {
+		prims := [1]Filter_Primitive{prim}
+		got := render_filter_layer(prims[:], vals[:], srgb = true)
+		testing.expectf(t, got == want, "convolve pass-through srgb=true order=%v count=%d target=%v", prim.order, prim.kernel_count, prim.target)
+		got_lin := render_filter_layer(prims[:], vals[:], srgb = false)
+		testing.expectf(t, got_lin == want, "convolve pass-through srgb=false order=%v", prim.order)
+		f := Filter{primitives = prims[:], values = vals[:]}
+		reach, bounded := filter_reach(&f, TRANSFORM_IDENTITY)
+		testing.expect_value(t, reach, Vec2{0, 0})
+		testing.expect(t, bounded)
+	}
+
+	// Chained invalid convolution passes in1 through (not SourceGraphic).
+	region := Filter_Region{units = .User_Space_On_Use, x = 4, y = 4, w = 16, h = 16}
+	flood_only := [1]Filter_Primitive{{op = .Flood, color = rgba(40, 180, 90, 255)}}
+	flood_chained := [2]Filter_Primitive {
+		{op = .Flood, color = rgba(40, 180, 90, 255)},
+		{op = .Convolve_Matrix, order = {0, 0}, in1 = {kind = .Previous}},
+	}
+	testing.expect(t, render_filter_layer(flood_chained[:], region = region) == render_filter_layer(flood_only[:], region = region))
+
+	// divisor == 0 uses the kernel's sum, or 1 when the sum is 0.
+	k_pos := [9]f32{0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1}
+	c_auto := [1]Filter_Primitive{{op = .Convolve_Matrix, order = {3, 3}, target = {1, 1}, kernel_count = 9, divisor = 0}}
+	c_exp := [1]Filter_Primitive{{op = .Convolve_Matrix, order = {3, 3}, target = {1, 1}, kernel_count = 9, divisor = 0.9}}
+	testing.expect(t, render_filter_layer(c_auto[:], k_pos[:]) == render_filter_layer(c_exp[:], k_pos[:]))
+
+	k_zero := [9]f32{-1, 0, 1, 0, 0, 0, 0, 0, 0}
+	c_zero := [1]Filter_Primitive{{op = .Convolve_Matrix, order = {3, 3}, target = {1, 1}, kernel_count = 9, divisor = 0}}
+	c_one := [1]Filter_Primitive{{op = .Convolve_Matrix, order = {3, 3}, target = {1, 1}, kernel_count = 9, divisor = 1}}
+	testing.expect(t, render_filter_layer(c_zero[:], k_zero[:]) == render_filter_layer(c_one[:], k_zero[:]))
+
+	// Cancellation near-zero sum uses divisor = 1, while small genuine
+	// non-zero sums keep their exact sum instead of rounding at 1e-6.
+	k_cancel := [9]f32{0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, -0.8}
+	testing.expect(t, render_filter_layer(c_zero[:], k_cancel[:]) == render_filter_layer(c_one[:], k_cancel[:]))
+
+	k_small := [9]f32{1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7}
+	c_small_exp := [1]Filter_Primitive{{op = .Convolve_Matrix, order = {3, 3}, target = {1, 1}, kernel_count = 9, divisor = 9e-7}}
+	testing.expect(t, render_filter_layer(c_zero[:], k_small[:]) == render_filter_layer(c_small_exp[:], k_small[:]))
+}

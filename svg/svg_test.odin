@@ -1352,3 +1352,155 @@ test_svg_paint_order_spec :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, red_ordered > red_normal && red_ordered > 50, "text paint-order: normal red=%d, ordered red=%d", red_normal, red_ordered)
 }
+
+@(test)
+test_svg_convolve_and_morphology_spec :: proc(t: ^testing.T) {
+	render :: proc(t: ^testing.T, s: ^Fx, markup: string) {
+		err := fx_open(s, markup)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(s)
+	}
+
+	base: Fx
+	defer fx_close(&base)
+	render(t, &base, `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+		<rect x="8" y="8" width="24" height="24" fill="#2080c0" opacity="0.8"/>
+	</svg>`)
+
+	// feMorphology: omitted, zero, negative, single-axis zero, extra values,
+	// or unit-suffixed radii all disable the primitive and pass the input through.
+	morph_cases := [?]string {
+		`<feMorphology/>`,
+		`<feMorphology radius=""/>`,
+		`<feMorphology radius="0"/>`,
+		`<feMorphology radius="-3"/>`,
+		`<feMorphology radius="5 0"/>`,
+		`<feMorphology radius="1 2 3"/>`,
+		`<feMorphology radius="5px"/>`,
+	}
+	for fe in morph_cases {
+		s: Fx
+		defer fx_close(&s)
+		markup := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+			<filter id="f">%s</filter>
+			<rect x="8" y="8" width="24" height="24" fill="#2080c0" opacity="0.8" filter="url(#f)"/>
+		</svg>`, fe)
+		render(t, &s, markup)
+		testing.expect_value(t, len(s.doc.filter_prims), 1)
+		if len(s.doc.filter_prims) == 1 {
+			testing.expect_value(t, s.doc.filter_prims[0].op, vg.Filter_Op.Morphology)
+			testing.expect_value(t, s.doc.filter_prims[0].radius, vg.Vec2{0, 0})
+		}
+		testing.expectf(t, slice.equal(s.backend.pixels, base.backend.pixels), "feMorphology pass-through %s", fe)
+	}
+
+	// feConvolveMatrix: mismatched kernelMatrix count and 8-value kernels with
+	// defaulted order parse as .Convolve_Matrix and pass the input through.
+	k9 := `kernelMatrix="0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1"`
+	k8 := `kernelMatrix="0.1 0.1 0.1 0.1 0.1 0.1 0.1 0.1"`
+	convolve_invalid := [?]string {
+		fmt.tprintf(`<feConvolveMatrix order="0" %s/>`, k8),
+		fmt.tprintf(`<feConvolveMatrix order="-2" %s/>`, k8),
+		fmt.tprintf(`<feConvolveMatrix order="4 -2" %s/>`, k8),
+		`<feConvolveMatrix order="3 3"/>`,
+		`<feConvolveMatrix order="3 3" kernelMatrix=""/>`,
+		`<feConvolveMatrix order="3 3" kernelMatrix="1 2"/>`,
+		`<feConvolveMatrix order="3 3" kernelMatrix="1 2 3 4 5 6 7 8 9 10"/>`,
+	}
+	for fe in convolve_invalid {
+		s: Fx
+		defer fx_close(&s)
+		markup := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+			<filter id="f">%s</filter>
+			<rect x="8" y="8" width="24" height="24" fill="#2080c0" opacity="0.8" filter="url(#f)"/>
+		</svg>`, fe)
+		render(t, &s, markup)
+		testing.expect_value(t, len(s.doc.filter_prims), 1)
+		if len(s.doc.filter_prims) == 1 {
+			testing.expect_value(t, s.doc.filter_prims[0].op, vg.Filter_Op.Convolve_Matrix)
+		}
+		testing.expectf(t, slice.equal(s.backend.pixels, base.backend.pixels), "feConvolveMatrix pass-through %s", fe)
+	}
+
+	// Kernel larger than CONVOLVE_MAX_KERNEL warns, stays .Convolve_Matrix, and passes through.
+	{
+		sb := strings.builder_make(context.temp_allocator)
+		for i in 0 ..< 49 {
+			if i > 0 {strings.write_byte(&sb, ' ')}
+			strings.write_string(&sb, "0.1")
+		}
+		s: Fx
+		defer fx_close(&s)
+		markup := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+			<filter id="f"><feConvolveMatrix order="7 7" kernelMatrix="%s"/></filter>
+			<rect x="8" y="8" width="24" height="24" fill="#2080c0" opacity="0.8" filter="url(#f)"/>
+		</svg>`, strings.to_string(sb))
+		render(t, &s, markup)
+		testing.expect(t, len(s.doc.warnings) > 0)
+		testing.expect_value(t, len(s.doc.filter_prims), 1)
+		if len(s.doc.filter_prims) == 1 {
+			testing.expect_value(t, s.doc.filter_prims[0].op, vg.Filter_Op.Convolve_Matrix)
+		}
+		testing.expect(t, slice.equal(s.backend.pixels, base.backend.pixels))
+	}
+
+	// Chained invalid convolution passes in1 (feFlood) through.
+	{
+		s: Fx
+		defer fx_close(&s)
+		render(t, &s, `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+			<filter id="f"><feFlood flood-color="#0080ff"/><feConvolveMatrix/></filter>
+			<rect x="8" y="8" width="24" height="24" fill="black" filter="url(#f)"/>
+		</svg>`)
+		testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 128, 255, 255})
+	}
+
+	// Default 3x3 convolution reference: unparseable order (SVG 2 syntax),
+	// out-of-range order and targetX (ovg's choice), and divisor="0" all match.
+	conv_ref: Fx
+	defer fx_close(&conv_ref)
+	render(t, &conv_ref, fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+		<filter id="f"><feConvolveMatrix %s/></filter>
+		<rect x="8" y="8" width="24" height="24" fill="#2080c0" opacity="0.8" filter="url(#f)"/>
+	</svg>`, k9))
+	for fe in ([5]string {
+		fmt.tprintf(`<feConvolveMatrix order="1.5" %s/>`, k9),
+		fmt.tprintf(`<feConvolveMatrix order="3 3 3" %s/>`, k9),
+		// ovg's choice: out-of-range integer order takes the initial value 3.
+		fmt.tprintf(`<feConvolveMatrix order="0" %s/>`, k9),
+		fmt.tprintf(`<feConvolveMatrix order="-2" %s/>`, k9),
+		fmt.tprintf(`<feConvolveMatrix order="3 -1" %s/>`, k9),
+	}) {
+		s: Fx
+		defer fx_close(&s)
+		markup := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+			<filter id="f">%s</filter>
+			<rect x="8" y="8" width="24" height="24" fill="#2080c0" opacity="0.8" filter="url(#f)"/>
+		</svg>`, fe)
+		render(t, &s, markup)
+		testing.expect_value(t, len(s.doc.filter_prims), 1)
+		if len(s.doc.filter_prims) == 1 {
+			testing.expect_value(t, s.doc.filter_prims[0].order, [2]u8{3, 3})
+		}
+		testing.expectf(t, slice.equal(s.backend.pixels, conv_ref.backend.pixels), "feConvolveMatrix order fallback %s", fe)
+	}
+	for fe in ([3]string {
+		fmt.tprintf(`<feConvolveMatrix divisor="0" %s/>`, k9),
+		fmt.tprintf(`<feConvolveMatrix targetX="-1" %s/>`, k9),
+		fmt.tprintf(`<feConvolveMatrix targetX="3" %s/>`, k9),
+	}) {
+		s: Fx
+		defer fx_close(&s)
+		markup := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+			<filter id="f">%s</filter>
+			<rect x="8" y="8" width="24" height="24" fill="#2080c0" opacity="0.8" filter="url(#f)"/>
+		</svg>`, fe)
+		render(t, &s, markup)
+		testing.expect_value(t, len(s.doc.filter_prims), 1)
+		if len(s.doc.filter_prims) == 1 {
+			testing.expect_value(t, s.doc.filter_prims[0].divisor, f32(0))
+			testing.expect_value(t, s.doc.filter_prims[0].target, [2]u8{1, 1})
+		}
+		testing.expectf(t, slice.equal(s.backend.pixels, conv_ref.backend.pixels), "feConvolveMatrix fallback %s", fe)
+	}
+}

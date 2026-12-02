@@ -4224,6 +4224,22 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 		n, nok := parse_number(strings.trim_space(v))
 		return n if nok else def
 	}
+	number_optional_number :: proc(s: string) -> (a, b: f32, ok: bool) {
+		sc := vg.Css_Scanner{s = s}
+		x, xok := vg.css_scan_number(&sc)
+		if !xok {
+			return 0, 0, false
+		}
+		y := x
+		if yv, yok := vg.css_scan_number(&sc); yok {
+			y = yv
+		}
+		vg.css_skip_ws(&sc, false)
+		if sc.pos < len(s) {
+			return 0, 0, false
+		}
+		return x, y, true
+	}
 	for v in e.value {
 		c, ok := v.(xml.Element_ID)
 		if !ok || p.x.elements[c].kind != .Element {
@@ -4413,30 +4429,11 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 			prim.op = .Morphology
 			op, _ := attr(ce, "operator")
 			prim.dilate = strings.trim_space(op) == "dilate"
-			// As usvg: a zero radius counts as 1, a negative one leaves
-			// the default (1).
-			prim.radius = {1, 1}
+			// Filter Effects 1 feMorphology radius: defaults to 0, and a negative
+			// or zero value disables the primitive (pass through); treating a
+			// single zero axis the same way is ovg's choice.
 			if r, has := attr(ce, "radius"); has {
-				sc := vg.Css_Scanner{s = r}
-				vals: [3]f32
-				n := 0
-				for n < 3 {
-					x, xok := vg.css_scan_number(&sc)
-					if !xok {
-						break
-					}
-					vals[n] = x
-					n += 1
-				}
-				rx, ry: f32
-				if n == 2 {
-					rx, ry = vals[0], vals[1]
-				} else if n == 1 {
-					rx, ry = vals[0], vals[0]
-				}
-				if rx == 0 {rx = 1}
-				if ry == 0 {ry = 1}
-				if rx > 0 && ry > 0 {
+				if rx, ry, rok := number_optional_number(r); rok && rx > 0 && ry > 0 {
 					prim.radius = {rx, ry}
 				}
 			}
@@ -4560,50 +4557,51 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 				}
 			}
 		case "feConvolveMatrix":
+			// Filter Effects 1 feConvolveMatrix + SVG 2 attribute syntax: unparseable
+			// order or targetX/targetY takes its initial value (3, floor(order/2));
+			// out-of-range values take the same initial value as ovg's choice. A
+			// mismatched kernelMatrix count leaves kernel_count zero so apply_filter
+			// passes the input through; a kernel beyond CONVOLVE_MAX_KERNEL warns and
+			// passes through as ovg's choice. divisor == 0 uses the kernel sum (or 1)
+			// in filter_convolve.
 			prim.op = .Convolve_Matrix
 			ox, oy := 3, 3
 			if o, has := attr(ce, "order"); has {
-				sc := vg.Css_Scanner{s = o}
-				x, xok := vg.css_scan_number(&sc)
-				y, yok := vg.css_scan_number(&sc)
-				xi := int(x) if xok else 3
-				yi := int(y) if yok else xi
-				if xi > 0 && yi > 0 {
-					ox, oy = xi, yi
-				}
-			}
-			order_ok := ox <= 255 && oy <= 255
-			sum: f32
-			if km, has := attr(ce, "kernelMatrix"); has && order_ok {
-				mark := len(doc.filter_values)
-				prim.kernel_first, prim.kernel_count = number_list(doc, value_start, km)
-				if int(prim.kernel_count) != ox * oy {
-					resize(&doc.filter_values, mark)
-					prim.kernel_count = 0
-				}
-				for k in doc.filter_values[mark:] {
-					sum += k
-				}
-			}
-			sum = math.round(sum * 1e6) / 1e6
-			if sum == 0 {
-				sum = 1
-			}
-			prim.divisor = num(ce, "divisor", sum)
-			prim.bias = num(ce, "bias", 0)
-			target :: proc(e: ^xml.Element, name: string, order: int) -> (int, bool) {
-				v, has := attr(e, name)
-				t := order / 2
-				if has {
-					n, nok := parse_number(strings.trim_space(v))
-					if nok {
-						t = int(n)
+				if fx, fy, ook := number_optional_number(o); ook && fx > 0 && fy > 0 && fx == math.trunc(fx) && fy == math.trunc(fy) {
+					if fx > f32(vg.CONVOLVE_MAX_KERNEL) || fy > f32(vg.CONVOLVE_MAX_KERNEL) {
+						ox, oy = vg.CONVOLVE_MAX_KERNEL + 1, 1
+					} else {
+						ox, oy = int(fx), int(fy)
 					}
 				}
-				return t, t >= 0 && t < order
 			}
-			tx, txok := target(ce, "targetX", ox)
-			ty, tyok := target(ce, "targetY", oy)
+			if ox * oy > vg.CONVOLVE_MAX_KERNEL {
+				warn(p, "feConvolveMatrix with more than %d kernel values is not supported", vg.CONVOLVE_MAX_KERNEL)
+			} else {
+				if km, has := attr(ce, "kernelMatrix"); has {
+					mark := len(doc.filter_values)
+					prim.kernel_first, prim.kernel_count = number_list(doc, value_start, km)
+					if int(prim.kernel_count) != ox * oy {
+						resize(&doc.filter_values, mark)
+						prim.kernel_count = 0
+					}
+				}
+				target :: proc(e: ^xml.Element, name: string, order: int) -> int {
+					if v, has := attr(e, name); has {
+						if n, nok := parse_number(strings.trim_space(v)); nok && n == math.trunc(n) {
+							ti := int(n)
+							if ti >= 0 && ti < order {
+								return ti
+							}
+						}
+					}
+					return order / 2
+				}
+				prim.order = {u8(ox), u8(oy)}
+				prim.target = {u8(target(ce, "targetX", ox)), u8(target(ce, "targetY", oy))}
+			}
+			prim.divisor = num(ce, "divisor", 0)
+			prim.bias = num(ce, "bias", 0)
 			edge, _ := attr(ce, "edgeMode")
 			switch strings.trim_space(edge) {
 			case "none":
@@ -4613,17 +4611,6 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 			}
 			pa, _ := attr(ce, "preserveAlpha")
 			prim.preserve_alpha = strings.trim_space(pa) == "true"
-			if order_ok && txok && tyok {
-				prim.order = {u8(ox), u8(oy)}
-				prim.target = {u8(tx), u8(ty)}
-				if ox * oy > vg.CONVOLVE_MAX_KERNEL {
-					warn(p, "feConvolveMatrix with more than %d kernel values is not supported", vg.CONVOLVE_MAX_KERNEL)
-				}
-			}
-			if !order_ok || !txok || !tyok || prim.kernel_count == 0 || prim.divisor == 0 {
-				prim.op = .Flood
-				prim.color = {}
-			}
 		case:
 			warn(p, "<%s> is not supported (skipped)", tag)
 			continue

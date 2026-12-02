@@ -114,7 +114,10 @@ Filter_Primitive :: struct {
 	has_subregion: bool,
 	// Component_Transfer: feFuncR, G, B, A (tables in `Filter.values`).
 	transfer:     [4]Transfer_Function,
-	// Morphology radius (x, y) and operator (erode unless `dilate`).
+	// Morphology radius (x, y) and operator (erode unless `dilate`). A
+	// non-positive radius on either axis passes the input through (the
+	// single-zero-axis case is ovg's choice, reading Filter Effects 1
+	// feMorphology radius literally).
 	radius:       [2]f32,
 	dilate:       bool,
 	// Turbulence (`fractal_noise` false: type="turbulence").
@@ -133,7 +136,10 @@ Filter_Primitive :: struct {
 	scale:        f32,
 	channels:     [2]u8,
 	// Convolve_Matrix: order (columns, rows), target cell, kernel (row-major,
-	// `kernel_count` values at `kernel_first` of `Filter.values`).
+	// `kernel_count` values at `kernel_first` of `Filter.values`), `divisor`
+	// (0 uses the kernel's sum, or 1 when that sum is 0). Invalid order,
+	// kernel or target, or a kernel beyond CONVOLVE_MAX_KERNEL, passes the
+	// input through (ovg's choice at the vg API level).
 	order:        [2]u8,
 	target:       [2]u8,
 	kernel_first: u16,
@@ -407,7 +413,10 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 			if r.x > 0 && r.y > 0 {
 				rec_filter_image(c, out, Morphology{{r.x, r.y}, p.dilate, valid}, in1)
 			} else {
-				filter_clear(ls, c, out)
+				// Filter Effects 1 feMorphology radius: a negative or zero value
+				// disables the primitive (passes the input through); treating a
+				// single zero axis the same way is ovg's choice.
+				filter_copy(ls, c, out, in1)
 			}
 		case .Turbulence:
 			filter_turbulence(ls, c, &p, out, xform, axis_scale, region_b)
@@ -425,7 +434,10 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 			if m, ok := filter_convolve(&p, f.values, valid); ok {
 				rec_filter_image(c, out, m, in1)
 			} else {
-				filter_clear(ls, c, out)
+				// Filter Effects 1 feConvolveMatrix kernelMatrix passes through on a
+				// count mismatch; passing through on invalid order/target or kernels
+				// beyond CONVOLVE_MAX_KERNEL is ovg's choice.
+				filter_copy(ls, c, out, in1)
 			}
 		}
 		rects[i] = region_b
@@ -468,6 +480,11 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 filter_clear :: proc(ls: ^Layer_Stack, c: ^Canvas, img: Image_Id) {
 	layer_target_begin(ls, c, img)
 	layer_target_end(ls, c)
+}
+
+@(private = "file")
+filter_copy :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id) {
+	filter_offset_into(ls, c, dst, src, {})
 }
 
 // feTurbulence into `out` (the window) as resvg computes it over the
@@ -567,21 +584,48 @@ filter_lighting :: proc(p: ^Filter_Primitive, xform: Transform2D, win: Layer_Win
 	return l
 }
 
-// The convolution of a feConvolveMatrix primitive; false when it is
-// invalid (it then makes transparent black, as resvg) or too large.
+// Whether a Convolve_Matrix primitive has valid order, kernel and target.
+@(private = "file")
+convolve_valid :: proc "contextless" (p: ^Filter_Primitive, n_values: int) -> bool {
+	n := int(p.order.x) * int(p.order.y)
+	if n == 0 || n > CONVOLVE_MAX_KERNEL || int(p.kernel_count) != n || int(p.kernel_first) + n > n_values {
+		return false
+	}
+	return p.target.x < p.order.x && p.target.y < p.order.y
+}
+
+// The convolution of a feConvolveMatrix primitive; false when its kernel
+// count does not match order (Filter Effects 1 feConvolveMatrix
+// kernelMatrix) or when order/target is invalid or exceeds
+// CONVOLVE_MAX_KERNEL (ovg's choice: pass the input through). divisor == 0
+// uses the kernel's sum, or 1 when that sum is 0 (Filter Effects 1
+// feConvolveMatrix divisor).
 @(private = "file")
 filter_convolve :: proc(p: ^Filter_Primitive, values: []f32, valid: [4]f32) -> (m: Convolve_Matrix, ok: bool) {
+	if !convolve_valid(p, len(values)) {
+		return {}, false
+	}
 	n := int(p.order.x) * int(p.order.y)
-	if n == 0 || n > CONVOLVE_MAX_KERNEL || int(p.kernel_count) != n || int(p.kernel_first) + n > len(values) || p.divisor == 0 {
-		return {}, false
+	kernel := values[p.kernel_first:][:n]
+	divisor := p.divisor
+	if divisor == 0 {
+		sum, abs_sum: f32
+		for k in kernel {
+			sum += k
+			abs_sum += abs(k)
+		}
+		// Treat a sum within f32 cancellation error of zero as zero
+		// (Filter Effects 1 feConvolveMatrix divisor); leave non-zero sums exact.
+		if abs(sum) <= f32(n) * (1.0 / (1 << 24)) * abs_sum {
+			divisor = 1
+		} else {
+			divisor = sum
+		}
 	}
-	if p.target.x >= p.order.x || p.target.y >= p.order.y {
-		return {}, false
-	}
-	copy(m.kernel[:], values[p.kernel_first:][:n])
+	copy(m.kernel[:], kernel)
 	m.order = {i32(p.order.x), i32(p.order.y)}
 	m.target = {i32(p.target.x), i32(p.target.y)}
-	m.divisor = p.divisor
+	m.divisor = divisor
 	m.bias = p.bias
 	m.edge = u8(p.edge)
 	m.preserve_alpha = p.preserve_alpha
@@ -634,14 +678,16 @@ filter_reach :: proc "contextless" (f: ^Filter, xform: Transform2D) -> (reach: V
 		case .Component_Transfer:
 			b = b1 && transfer_value(p.transfer[3], f.values, 0) == 0
 		case .Morphology:
-			if p.dilate {
-				reach += {math.ceil(abs(p.radius.x) * axis.x), math.ceil(abs(p.radius.y) * axis.y)} + 1
+			if p.dilate && p.radius.x > 0 && p.radius.y > 0 {
+				reach += {math.ceil(p.radius.x * axis.x), math.ceil(p.radius.y * axis.y)} + 1
 			}
 		case .Displacement_Map:
 			reach += {abs(p.scale) * axis.x, abs(p.scale) * axis.y} * 0.5 + 1
 		case .Convolve_Matrix:
-			reach += {f32(p.order.x), f32(p.order.y)}
-			b = b1 && (p.preserve_alpha || p.bias <= 0) && p.edge != .Wrap
+			if convolve_valid(&p, len(f.values)) {
+				reach += {f32(p.order.x), f32(p.order.y)}
+				b = b1 && (p.preserve_alpha || p.bias <= 0) && p.edge != .Wrap
+			}
 		case .Color_Matrix:
 			b = b1 && p.color_matrix[19] <= 0
 		case .Blend:
