@@ -16,7 +16,7 @@ import "deps:oksl"
 // (feedback buffers read back by later runs).
 //
 // The GPU backend (gpu/, on oplat) takes the fragment shader alone
-// (`spirv`, `msl`), compiled with oksl's .Oplat layout, whose fixed rule
+// (`spirv`, `msl`), compiled by oksl in oplat's layout, whose fixed rule
 // gives its loose uniforms and channels a push block: a pointer to the
 // uniform block (Odin's struct layout), then each channel's texture and
 // sampler handles. It reads uv 0..1 from the top-left at location 0; the
@@ -27,7 +27,7 @@ import "deps:oksl"
 PROGRAM_MAX_CHANNELS :: 4
 
 // The input images a CPU program reads, channel by channel. An oksl CPU
-// program compiled in oplat's layout (oksl's .Oplat) with loose uniforms
+// program (in oplat's layout, as every oksl compile is) with loose uniforms
 // and channels runs on them through oksl.fixed_push(&fp, module, uniforms,
 // images[:]): channel k is `images[k]`, filtered and wrapped as its image's
 // flags say (Nearest, Repeat_X, Repeat_Y), as the GPU's samplers are, and
@@ -50,7 +50,7 @@ Program_Cpu_Proc :: #type proc(user: rawptr, uniforms: []u8, width, height: int,
 // understand (gpu/: SPIR-V or MSL; software: `cpu`) and copy what they
 // keep, so the blobs only need to live through `create_program`.
 Program_Desc :: struct {
-	// The fragment shader in oksl's .Oplat layout (above); entry point
+	// The fragment shader as oksl compiles it (above); entry point
 	// names nil mean "main".
 	spirv:        []u8,
 	spirv_entry:  cstring,

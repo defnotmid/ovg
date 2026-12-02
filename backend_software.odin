@@ -309,7 +309,7 @@ sw_programs_need :: proc(b: ^Software_Backend, needs: bit_set[Sw_Unit], motion: 
 		inside := "#define SHAPE_INSIDE\n" if u == .Shape_Inside else ""
 		prelude := strings.concatenate({inside, shader_prelude(unit, motion == 1, true, context.temp_allocator)}, context.temp_allocator)
 		context.allocator = b.allocator
-		m, _, ok := oksl.compile(SHADER_SOURCES[unit].source, {profile = .Glsl, prelude = prelude, layout = .Oplat, no_spirv = true, no_msl = true})
+		m, _, ok := oksl.compile(SHADER_SOURCES[unit].source, {profile = .Glsl, prelude = prelude, no_spirv = true, no_msl = true})
 		assert(ok, "ovg's shaders compile for oksl's CPU program")
 		assert(m.push.size == (size_of(Sw_Shape_Push) if SHADER_SOURCES[unit].shapes else size_of(Sw_Quad_Push)) && len(m.stage_inputs) == 0)
 		p^ = {module = m}

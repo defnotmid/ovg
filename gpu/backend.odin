@@ -945,7 +945,7 @@ shaders_init :: proc(b: ^Gpu_Backend) -> vg.Error {
 	for src, u in vg.SHADER_SOURCES {
 		for k in 0 ..< (2 if src.motion else 1) {
 			vp, fp := vg.shader_vertex_prelude(u, context.temp_allocator), vg.shader_prelude(u, k == 1, false, context.temp_allocator)
-			p, _, ok := oksl.compile_pipeline({vertex = vg.shader_vertex(u), fragment = src.source, vertex_prelude = vp, fragment_prelude = fp}, {layout = .Oplat, no_cpu = true})
+			p, _, ok := oksl.compile_pipeline({vertex = vg.shader_vertex(u), fragment = src.source, vertex_prelude = vp, fragment_prelude = fp}, {no_cpu = true})
 			if !ok {
 				oksl.destroy_pipeline(p)
 				return .Shader_Compile
@@ -954,7 +954,7 @@ shaders_init :: proc(b: ^Gpu_Backend) -> vg.Error {
 			oksl.destroy_pipeline(p)
 		}
 	}
-	m, _, ok := oksl.compile(PROGRAM_VERT, {profile = .Glsl, stage = .Vertex, layout = .Oplat, no_cpu = true})
+	m, _, ok := oksl.compile(PROGRAM_VERT, {profile = .Glsl, stage = .Vertex, no_cpu = true})
 	defer oksl.destroy(m)
 	if !ok {
 		return .Shader_Compile

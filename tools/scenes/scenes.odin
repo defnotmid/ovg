@@ -202,7 +202,7 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 	r.panel_out, _ = vg.create_image_empty(c, 80, 80, .RGBA8, {.Premultiplied})
 	// One compile in oplat's layout, its uniforms behind a pointer: the gpu
 	// backend's shader and the software backend's CPU program.
-	frag, _, frag_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl, layout = .Oplat})
+	frag, _, frag_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl})
 	assert(frag_ok && frag.block_size == size_of(Program_Params))
 	r.program_cpu.frag = frag
 	r.program, _ = vg.create_program(

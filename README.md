@@ -75,7 +75,7 @@ dev-2026-12, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.16), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.24) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.16), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.25) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.13); Vulkan 1.3 or Metal 3 at runtime |
 
@@ -86,7 +86,7 @@ git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.6 https://github.com/defnotmid/oglyph
 git clone -b v0.1.5 https://github.com/defnotmid/ocurves
 git clone -b v0.1.16 https://github.com/defnotmid/oicut
-git clone -b v0.1.24 https://github.com/defnotmid/oksl
+git clone -b v0.1.25 https://github.com/defnotmid/oksl
 git clone -b v0.1.13 https://github.com/defnotmid/oplat   # for ovg/gpu
 ```
 
@@ -201,7 +201,7 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
   at `Color_Output` (a reader follows a barrier from it). Textures and slabs
   the backend lets go of wait for its frames and for the device's newest
   submit when let go of, so a device shared between threads needs no table.
-- Custom programs take a fragment shader compiled with oksl's `.Oplat`
+- Custom programs take a fragment shader compiled by oksl, in oplat's
   layout (`Program_Desc.spirv`, `msl`; program.odin), drawn with the
   backend's own vertex shader. A `run_external` callback gets the frame's
   `^gpu.Recorder`, outside any pass, with a barrier before and after it.
@@ -231,8 +231,8 @@ are branched on at runtime, as in femtovg, so one pipeline draws every
 paint. `test_shaders_compile_gpu` compiles every unit under oplat's layout
 for SPIR-V and MSL, linked with its vertex shader, and
 `test_shaders_compile` every unit the software backend shades for oksl's
-CPU program, its samplers and buffers in the order that backend binds
-them, without a GPU.
+CPU program, with that backend's push block and no loose bindings,
+without a GPU.
 
 ### Renderers and canvases
 
@@ -772,7 +772,7 @@ the frame renders, like `filter_image`.
 
 ```odin
 prog, err := vg.create_program(&c, {
-	spirv = spirv, spirv_entry = oksl.SPIRV_ENTRY,   // oksl's .Oplat layout, for gpu/
+	spirv = spirv, spirv_entry = oksl.SPIRV_ENTRY,   // oksl's output, for gpu/
 	msl = msl, msl_entry = oksl.MSL_ENTRY,
 	uniform_size = size_of(Params), num_samplers = 1,
 	cpu = my_cpu_shader, cpu_user = &state,   // software backend
@@ -788,9 +788,9 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   16-byte aligned). Channel `n` samples `channels[n]`; unbound channels read
   transparent black, and a channel may not be the target.
 - gpu/: the program gets its own pass and one quad drawn by the backend's
-  vertex shader, with one pipeline per (target format, opaque). Under
-  oksl's `.Oplat` layout the fragment shader's loose uniforms and channels
-  are its push block: a pointer to the uniform block (Odin's struct
+  vertex shader, with one pipeline per (target format, opaque). In oplat's
+  layout, which oksl compiles to, the fragment shader's loose uniforms and
+  channels are its push block: a pointer to the uniform block (Odin's struct
   layout), then each channel's texture and sampler handles. It reads uv
   (0..1 from the top-left) at location 0. Sampler filtering and wrap
   follow each channel image's `Nearest` / `Repeat_X` / `Repeat_Y` flags.
@@ -803,8 +803,8 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   (`oksl.Channel_Image`): nearest or linear, clamp or repeat by each image's
   flags as the GPU's samplers are, texels as stored, an unbound channel's
   entry empty (oksl reads a transparent black texel there); each image's
-  size is its own (GLSL `textureSize`). An oksl CPU program, compiled in
-  `.Oplat` as for the GPU, runs as `push, opts := oksl.fixed_push(&fp,
+  size is its own (GLSL `textureSize`). An oksl CPU program, compiled as
+  for the GPU, runs as `push, opts := oksl.fixed_push(&fp,
   module, uniforms, sampler.images[:])` then `oksl.run(..., push, ...,
   opts)` (`tools/scenes`' `program_cpu`). It may split the image across
   threads.

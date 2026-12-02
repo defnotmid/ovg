@@ -78,8 +78,7 @@ shader_vertex :: proc "contextless" (u: Shader_Unit) -> string {
 }
 
 // The prelude unit `u`'s fragment shader compiles after (oksl's
-// Options.prelude), under oplat's layout (oksl's .Oplat; oplat's
-// GPU_LAYOUT.md), with `motion` its motion variant's: the gpu backend's,
+// Options.prelude), under oplat's layout (oplat's GPU_LAYOUT.md), with `motion` its motion variant's: the gpu backend's,
 // or with `cpu` the software backend's CPU program's, whose push block
 // holds what the vertex shader would work out (shaders/push.glsl); in
 // `allocator`. A quad unit reads its block (common.glsl's Q), a shape unit

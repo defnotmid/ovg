@@ -1055,7 +1055,7 @@ when it goes.
   programs take a push block of their own (push.glsl's `CPU` variants:
   what gpu/'s vertex shader works out per instance or quad, set per call),
   spans and texture tables; `tools/scenes`' custom program is one
-  `.Oplat` compile for both backends.
+  compile for both backends.
 
 - `Paint_Slot` and `paint_gen`'s slot use: sharing a paint across canvas
   calls. A caller that shares paints builds a Scene (`draw_scene`), which
