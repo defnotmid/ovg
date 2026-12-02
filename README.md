@@ -38,7 +38,8 @@ Added in ovg:
   turbulence, diffuse / specular lighting, tile, displacement map, convolve
   matrix, image), with filter regions, subregions and linearRGB.
 - **SVG import** (`ovg/svg`): `svg.parse` / `svg.draw` with CSS styling, `<use>`, gradients,
-  patterns, masks, filters and text, plus per-element overrides for animation
+  patterns, masks, filters, markers (with context-fill and context-stroke),
+  paint-order and text, plus per-element overrides for animation
   (1419 of the resvg test suite's 1817 tests).
 - **Lottie import** (`ovg/lottie`): `lottie.parse` / `lottie.draw` for After Effects
   (Bodymovin) animations: precomps, mattes, masks, trim paths, eased
