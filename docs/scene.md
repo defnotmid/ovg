@@ -199,8 +199,10 @@ colour for a solid fill or the CPU's direct cases, otherwise a uniform row
 for the shaders, on either backend.
 
 `Image_Paint.sampling` says what to do, not how: nearest, linear, or
-area-averaged when minified (today's mipmaps). The interpolate hint PDF
-carries maps to it.
+area-averaged when minified (mipmaps for store/view images; exact
+texel-footprint integration on axis-aligned `Frame_Image`s and sub-pixel
+sampling otherwise via `Fill_Image_Pattern`, up to 4×4). The interpolate
+hint PDF carries maps to it.
 
 ### Images
 
@@ -566,8 +568,9 @@ the start of the next Scene, so a clip held across a flush still holds.
 return an `Image_Id` the caller paints with at once, while the Scene names
 a `Frame_Image` row. They return a virtual id (as layer stand-ins are
 today), which the builder maps to the frame image when a paint, a program
-channel or a filter names it; a pattern tile is a frame image read nearest
-and repeating. `set_render_target(img)` is a bracket into a store image. An
+channel or a filter names it; `layer_pattern_begin` sets per-tile repeat and
+`Image_Sampling` (`Nearest` or `Area` on the virtual id) from the planner
+rather than from repeat flags. `set_render_target(img)` is a bracket into a store image. An
 image operation while a bracket is open (`filter_image`, `run_program`,
 `run_external`, which ignore the target anyway) closes the bracket and
 opens it again after, so an image can be drawn, filtered and drawn into

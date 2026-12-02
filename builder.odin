@@ -1065,9 +1065,23 @@ layer_image_end :: proc(c: ^Canvas) {
 	b_bracket_end(c, .Bracket)
 }
 
-layer_pattern_begin :: proc(c: ^Canvas, w, h: u32) -> Image_Id {
+layer_pattern_begin :: proc(c: ^Canvas, w, h: u32, repeat: Image_Repeat = {.X, .Y}, sampling: Image_Sampling = .Nearest) -> Image_Id {
 	format := b_format(c)
-	id, row := b_frame_image(c, w, h, format, {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient})
+	flags := Image_Flags{.Premultiplied, .Transient}
+	if .X in repeat {
+		flags += {.Repeat_X}
+	}
+	if .Y in repeat {
+		flags += {.Repeat_Y}
+	}
+	switch sampling {
+	case .Linear:
+	case .Nearest:
+		flags += {.Nearest}
+	case .Area:
+		flags += {.Generate_Mipmaps}
+	}
+	id, row := b_frame_image(c, w, h, format, flags)
 	b_bracket_begin(c, row, .Bracket, format, {w, h})
 	return id
 }

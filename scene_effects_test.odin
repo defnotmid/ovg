@@ -623,17 +623,66 @@ test_scene_targets_rejected :: proc(t: ^testing.T) {
 	id, square, frame, reader = begin(&s)
 	scene_add_image(&s, Frame_Image{0, 4, .RGBA8_Premul})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Invalid_Image, .Images, 1})
-	// scene_record: a bracket inside a layer; a frame image read with
-	// mip levels.
+	// scene_record: a bracket inside a layer.
 	id, square, frame, reader = begin(&s)
 	scene_draw(&s, Layer_Push{opacity = 1, isolated = true})
 	scene_draw(&s, Target_Push{frame})
 	scene_draw(&s, Target_Pop{})
 	scene_draw(&s, Layer_Pop{})
 	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 1})
-	id, square, frame, reader = begin(&s)
-	s.paints[reader.paint - 1] = Scene_Image_Paint{image = frame, transform = id, sampling = .Area, tint = {1, 1, 1, 1}}
-	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Images, 0})
+}
+
+// A Frame_Image sampled with .Area records cleanly and box-averages its
+// texels over the minified pixel footprint rather than sampling one texel.
+@(test)
+test_scene_frame_image_area_sampling :: proc(t: ^testing.T) {
+	W, H :: 4, 4
+	tg: Effects_Target
+	effects_open(&tg, W, H)
+	defer effects_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	down := scene_add_transform(&s, transform_scaling(0.25, 0.25))
+	frame := scene_add_image(&s, Frame_Image{8, 8, .RGBA8_Premul})
+	left := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {4, 0}, {4, 8}, {0, 8}})
+	right := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{4, 0}, {8, 0}, {8, 8}, {4, 8}})
+	dst := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {W, 0}, {W, H}, {0, H}})
+	scene_draw(&s, Target_Push{frame})
+	scene_draw(&s, Scene_Fill{path = left, transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}}))})
+	scene_draw(&s, Scene_Fill{path = right, transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))})
+	scene_draw(&s, Target_Pop{})
+	paint := scene_add_paint(&s, Scene_Image_Paint{image = frame, transform = down, sampling = .Area, tint = {1, 1, 1, 1}})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = dst, transform = id, look = scene_look(paint)})
+	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{})
+	renderer_flush(&tg.renderer, &tg.canvas)
+	// Pixel x=1 spans frame texels [4..8) (all blue); x=0 spans [0..4) (all red).
+	p0, p1 := tg.backend.pixels[0:4], tg.backend.pixels[4:8]
+	testing.expectf(t, p0[0] >= 253 && p0[2] <= 2, "x=0 got %v", p0)
+	testing.expectf(t, p1[0] <= 2 && p1[2] >= 253, "x=1 got %v", p1)
+	// Also verify fractional edge split inside one pixel: draw 4x4 frame with
+	// left half x in [0, 2) red and right half x in [2, 4) blue, minified 4x -> 1x1.
+	s2: Scene
+	scene_init(&s2)
+	defer scene_destroy(&s2)
+	id2 := scene_add_transform(&s2, TRANSFORM_IDENTITY)
+	frame2 := scene_add_image(&s2, Frame_Image{4, 4, .RGBA8_Premul})
+	l2 := scene_add_path(&s2, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {2, 0}, {2, 4}, {0, 4}})
+	r2 := scene_add_path(&s2, {.Move, .Line, .Line, .Line, .Close}, {{2, 0}, {4, 0}, {4, 4}, {2, 4}})
+	dst2 := scene_add_path(&s2, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {1, 0}, {1, 1}, {0, 1}})
+	scene_draw(&s2, Target_Push{frame2})
+	scene_draw(&s2, Scene_Fill{path = l2, transform = id2, look = scene_look(scene_add_paint(&s2, Scene_Solid{{1, 0, 0, 1}}))})
+	scene_draw(&s2, Scene_Fill{path = r2, transform = id2, look = scene_look(scene_add_paint(&s2, Scene_Solid{{0, 0, 1, 1}}))})
+	scene_draw(&s2, Target_Pop{})
+	p2 := scene_add_paint(&s2, Scene_Image_Paint{image = frame2, transform = scene_add_transform(&s2, transform_scaling(0.25, 0.25)), sampling = .Area, tint = {1, 1, 1, 1}})
+	scene_draw(&s2, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s2, Scene_Fill{path = dst2, transform = id2, look = scene_look(p2)})
+	testing.expect_value(t, effects_record(&tg, &s2), Scene_Problem{})
+	renderer_flush(&tg.renderer, &tg.canvas)
+	px := tg.backend.pixels[0:4]
+	testing.expectf(t, abs(int(px[0]) - 128) <= 2 && px[1] == 0 && abs(int(px[2]) - 128) <= 2, "4x minified Area frame pixel got %v", px)
 }
 
 // A frame drawn in a root layer (a blend mode reads its backdrop) that

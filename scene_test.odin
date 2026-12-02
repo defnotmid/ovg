@@ -1,5 +1,6 @@
 package ovg
 
+import "core:math"
 import "core:testing"
 
 // A small scene using every table the check reads: a square path, a solid
@@ -1105,4 +1106,508 @@ test_scene_truth_knockout :: proc(t: ^testing.T) {
 		scene_destroy(&s)
 		target_close(&tg)
 	}
+}
+
+// Interval [a, b] exact overlap fraction over a 1D pixel [x, x+1] under
+// periodic tiling of period `p` (shifted by `off`), assuming intervals fit
+// within one period without overlap.
+@(private = "file")
+interval_periodic_cov :: proc(x: int, p, off, a, b: f32) -> f32 {
+	x0, x1 := f32(x), f32(x + 1)
+	k0 := int(math.floor((x0 - off - b) / p))
+	k1 := int(math.ceil((x1 - off - a) / p))
+	cov: f32
+	for k in k0 ..= k1 {
+		base := off + f32(k) * p
+		lo := max(x0, base + a)
+		hi := min(x1, base + b)
+		if hi > lo {
+			cov += hi - lo
+		}
+	}
+	return clamp(cov, 0, 1)
+}
+
+// Fractional vertical seam (1.5 px stroke on a 40x25 cell scaled 1.5x to a
+// 60x37.5 px device period): the exact area across y = 36, 37, 38 is
+// 0.25, 1.0, 0.25 (64/255/64), not 0/194/0 from 1x nearest rounding.
+@(test)
+test_scene_truth_pattern_fractional_seam :: proc(t: ^testing.T) {
+	W, H :: 64, 96
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	green := scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))
+	border := scene_add_stroke(&s, {width = 1, miter_limit = 4})
+	draws := scene_add_draws(&s, {Scene_Stroke{path = scene_polygon(&s, {{0, 0}, {40, 0}, {40, 25}, {0, 25}}), transform = id, style = border, look = green}})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_scaling(1.5, 1.5)), step = {40, 25}, clip = {0, 0, 40, 25}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	// Interior x = 30 sees only the horizontal seam stripes y mod 37.5 in [0, 0.75) U [36.75, 37.5).
+	for pair in ([3][2]f32{{36, 0.25}, {37, 1.0}, {38, 0.25}}) {
+		got := target_px(&tg, 30, int(pair[0])).g
+		testing.expectf(t, abs(got - pair[1]) * 255 <= 1.5, "seam y=%d: got %.1f/255, want %.1f/255", int(pair[0]), got * 255, pair[1] * 255)
+	}
+	worst: f32
+	for y in 0 ..< H {
+		want := clamp(interval_periodic_cov(y, 37.5, 0, 0, 0.75) + interval_periodic_cov(y, 37.5, 0, 36.75, 37.5), 0, 1)
+		for x in 2 ..< 58 {
+			d := abs(target_px(&tg, x, y).g - want)
+			worst = max(worst, d)
+		}
+	}
+	testing.expectf(t, worst * 255 <= 1.5, "fractional seam row coverage is %.1f levels off", worst * 255)
+}
+
+// Fractional tile sizes (15.495, 11.25 overlapping, and 100/72 dpi = 16.667)
+// match exact periodic rectangle coverage within 2 levels at thirds of a pixel
+// and ~22 levels at arbitrary positions.
+@(test)
+test_scene_truth_pattern_fractional_size :: proc(t: ^testing.T) {
+	W, H :: 64, 64
+	Rect_Case :: struct {
+		label:               string,
+		scale, step, r, max: f32,
+	}
+	for c in ([2]Rect_Case{{"10.33@1.5", 1.5, 10.33, 5.165, 22}, {"12@100/72", 100.0 / 72.0, 12, 6, 2}}) {
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		s: Scene
+		scene_init(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {c.r, 0}, {c.r, c.r}, {0, c.r}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))}})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_scaling(c.scale, c.scale)), step = {c.step, c.step}, clip = {0, 0, c.step, c.step}})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+		p_dev := c.step * c.scale
+		r_dev := c.r * c.scale
+		worst: f32
+		for y in 0 ..< H {
+			cy := interval_periodic_cov(y, p_dev, 0, 0, r_dev)
+			for x in 0 ..< W {
+				want := interval_periodic_cov(x, p_dev, 0, 0, r_dev) * cy
+				worst = max(worst, abs(target_px(&tg, x, y).b - want))
+			}
+		}
+		testing.expectf(t, worst * 255 <= c.max, "%s fractional size is %.1f levels off", c.label, worst * 255)
+		scene_destroy(&s)
+		target_close(&tg)
+	}
+
+	// Overlapping translucent copies at a fractional device step (11.25 px):
+	// four 10x10 squares scaled by 0.75 inside a 15x15 step (same geometry
+	// as scene_pattern_resampled), folded and sampled cleanly without seams.
+	// Per-subregion exact colour in [0, 11.25)^2 (where cell is [0, 15)^2):
+	// Each copy covers [0, 15) x [0, 15), so [0, 3.75) in x gets two copies
+	// (right half [7.5, 11.25) under left half [0, 3.75)).
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	c00 := [4]f32{0.5, 0, 0, 0.5}
+	c10 := [4]f32{0, 0.5, 0, 0.5}
+	c01 := [4]f32{0, 0, 0.5, 0.5}
+	c11 := [4]f32{0.5, 0.5, 0, 0.5}
+	draws := scene_add_draws(&s, {
+		Scene_Fill{path = scene_polygon(&s, {{0, 0}, {10, 0}, {10, 10}, {0, 10}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{c00}))},
+		Scene_Fill{path = scene_polygon(&s, {{10, 0}, {20, 0}, {20, 10}, {10, 10}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{c10}))},
+		Scene_Fill{path = scene_polygon(&s, {{0, 10}, {10, 10}, {10, 20}, {0, 20}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{c01}))},
+		Scene_Fill{path = scene_polygon(&s, {{10, 10}, {20, 10}, {20, 20}, {10, 20}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{c11}))},
+	})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_scaling(0.75, 0.75)), step = {15, 15}, clip = {0, 0, 20, 20}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	// Subregions across one 11.25 period along an axis:
+	//   [0, 3.75): overlap of prior copy [11.25, 15) (quadrant 1) UNDER current copy [0, 3.75) (quadrant 0)
+	//   [3.75, 7.5): single copy [3.75, 7.5) (quadrant 0)
+	//   [7.5, 11.25): single copy [7.5, 11.25) (quadrant 1)
+	over :: proc(top, bot: [4]f32) -> [4]f32 {return top + bot * (1 - top.a)}
+	bands := [3][2]f32{{0, 3.75}, {3.75, 7.5}, {7.5, 11.25}}
+	worst: f32
+	for y in 0 ..< H {
+		wy: [3]f32
+		for j in 0 ..< 3 {
+			wy[j] = interval_periodic_cov(y, 11.25, 0, bands[j][0], bands[j][1])
+		}
+		for x in 0 ..< W {
+			wx: [3]f32
+			for i in 0 ..< 3 {
+				wx[i] = interval_periodic_cov(x, 11.25, 0, bands[i][0], bands[i][1])
+			}
+			want: [4]f32
+			for j in 0 ..< 3 {
+				for i in 0 ..< 3 {
+					w := wx[i] * wy[j]
+					if w == 0 {
+						continue
+					}
+					c: [4]f32
+					switch {
+					case i == 0 && j == 0:
+						c = over(c00, over(c10, over(c01, c11)))
+					case i == 0:
+						top := c00 if j == 1 else c01
+						bot := c10 if j == 1 else c11
+						c = over(top, bot)
+					case j == 0:
+						top := c00 if i == 1 else c10
+						bot := c01 if i == 1 else c11
+						c = over(top, bot)
+					case:
+						c = c00 if i == 1 && j == 1 else c10 if i == 2 && j == 1 else c01 if i == 1 && j == 2 else c11
+					}
+					want += over(c, {0, 0, 0, 1}) * w
+				}
+			}
+			d := target_px(&tg, x, y) - want
+			worst = max(worst, abs(d[0]), abs(d[1]), abs(d[2]), abs(d[3]))
+		}
+	}
+	testing.expectf(t, worst * 255 <= 24, "overlapping 11.25 tile is %.1f levels off", worst * 255)
+}
+
+// Fractional tile phase and 30-degree rotation match exact replicated polygon
+// coverage.
+@(test)
+test_scene_truth_pattern_phase_and_rotation :: proc(t: ^testing.T) {
+	W, H :: 64, 64
+	// 1. Fractional phase on an integer 30x30 tile.
+	{
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		defer target_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {10, 0}, {10, 10}, {0, 10}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))}})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_translation(-0.394, 0.567)), step = {30, 30}, clip = {0, 0, 30, 30}})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+		worst: f32
+		for y in 0 ..< H {
+			cy := interval_periodic_cov(y, 30, 0.567, 0, 10)
+			for x in 0 ..< W {
+				want := interval_periodic_cov(x, 30, -0.394, 0, 10) * cy
+				worst = max(worst, abs(target_px(&tg, x, y).g - want))
+			}
+		}
+		testing.expectf(t, worst * 255 <= 22, "fractional phase is %.1f levels off", worst * 255)
+	}
+	// 2. 30-degree rotated 20x20 checkerboard.
+	{
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		defer target_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		xf := transform_rotation(30 * math.PI / 180)
+		draws := scene_add_draws(&s, {
+			Scene_Fill{path = scene_polygon(&s, {{0, 0}, {10, 0}, {10, 10}, {0, 10}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))},
+			Scene_Fill{path = scene_polygon(&s, {{10, 10}, {20, 10}, {20, 20}, {10, 20}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))},
+		})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, xf), step = {20, 20}, clip = {0, 0, 20, 20}})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+		inv := transform_inverse(xf)
+		// Map canvas corners into pattern space to bound covering copies.
+		lo, hi := Vec2{max(f32), max(f32)}, Vec2{min(f32), min(f32)}
+		for q in ([4]Vec2{{0, 0}, {W, 0}, {0, H}, {W, H}}) {
+			v := transform_point(inv, q.x, q.y)
+			lo = {min(lo.x, v.x), min(lo.y, v.y)}
+			hi = {max(hi.x, v.x), max(hi.y, v.y)}
+		}
+		i0, i1 := int(math.floor(lo.x / 20)) - 1, int(math.ceil(hi.x / 20)) + 1
+		j0, j1 := int(math.floor(lo.y / 20)) - 1, int(math.ceil(hi.y / 20)) + 1
+		worst: f32
+		for y in 0 ..< H {
+			for x in 0 ..< W {
+				want: f32
+				for j in j0 ..= j1 {
+					for i in i0 ..= i1 {
+						ox, oy := f32(i * 20), f32(j * 20)
+						for sub in ([2][2]f32{{0, 0}, {10, 10}}) {
+							sx, sy := ox + sub[0], oy + sub[1]
+							poly := [4]Vec2{
+								transform_point(xf, sx, sy),
+								transform_point(xf, sx + 10, sy),
+								transform_point(xf, sx + 10, sy + 10),
+								transform_point(xf, sx, sy + 10),
+							}
+							want += pixel_area(poly[:], x, y)
+						}
+					}
+				}
+				worst = max(worst, abs(target_px(&tg, x, y).g - clamp(want, 0, 1)))
+			}
+		}
+		testing.expectf(t, worst * 255 <= 22, "30-deg rotated checkerboard is %.1f levels off", worst * 255)
+	}
+}
+
+// A long step (100x100) at a fractional phase (-89.5, 0) stays reach-clipped
+// close to the canvas while its 0.5-texel padding prevents edge wrap.
+@(test)
+test_scene_truth_pattern_long_step_fractional :: proc(t: ^testing.T) {
+	W, H :: 24, 12
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 2}, {8, 2}, {8, 10}, {0, 10}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))}})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_translation(-89.5, 0)), step = {100, 100}, clip = {0, 0, 100, 100}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+	tile := tg.canvas.build.render.tiles[0].size
+	testing.expectf(t, tile.x <= W * 3 + 4 && tile.y <= H, "fractional long step tile is %v", tile)
+	renderer_flush(&tg.renderer, &tg.canvas)
+	// Visible copy lands at x in [10.5, 18.5], y in [2, 10).
+	worst: f32
+	for y in 0 ..< H {
+		cy: f32 = 1 if y >= 2 && y < 10 else 0
+		for x in 0 ..< W {
+			cx := clamp(min(f32(x + 1), 18.5) - max(f32(x), 10.5), 0, 1)
+			worst = max(worst, abs(target_px(&tg, x, y).b - cx * cy))
+		}
+	}
+	testing.expectf(t, worst * 255 <= 2, "fractional long step is %.1f levels off", worst * 255)
+}
+
+// A host Scene_Image_Paint with sampling=.Linear and Repeat stays 1-tap bilinear
+// when minified rather than triggering supersampled box averaging.
+@(test)
+test_scene_image_linear_repeat_stays_bilinear :: proc(t: ^testing.T) {
+	W, H :: 4, 4
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	tex := [4][4]u8 {
+		{255, 0, 0, 255},
+		{0, 0, 0, 255},
+		{0, 0, 0, 255},
+		{0, 0, 0, 255},
+	}
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	img := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = (cast([^]u8)&tex[0][0])[:16], width = 4, height = 1})
+	paint := scene_add_paint(&s, Scene_Image_Paint {
+		image     = img,
+		transform = scene_add_transform(&s, transform_scaling(0.25, 1)),
+		sampling  = .Linear,
+		repeat    = {.X, .Y},
+		tint      = {1, 1, 1, 1},
+	})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	// Pixel x=0 samples u=0.5*4=2.0 (between texels 1 and 2, both black) under
+	// 1-tap bilinear, whereas a 4-tap box filter would average in texel 0's red.
+	px := target_px(&tg, 0, 0)
+	testing.expectf(t, px.r < 0.05 && px.a > 0.99, "host linear repeat sampled box filter: %v", px)
+}
+
+// A fractional 277.78 px shading pattern (matching large PDF shadings) renders
+// cleanly through a 3x tile (whole pixel bounds detect boundary wrap without
+// double-coverage darkening): interior gradient matches within 1 level,
+// edge/corner green avoids double coverage within 2 levels, and RGB stays
+// within 24 levels.
+@(test)
+test_scene_truth_pattern_large_single_copy_shading :: proc(t: ^testing.T) {
+	W, H :: 278, 278
+	tg: Scene_Target
+	target_open(&tg, W, H)
+	defer target_close(&tg)
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	scale :: f32(0.75 * 100.0 / 72.0)
+	cell_w :: f32(266.667)
+	stops := [2]Gradient_Stop{{0, {0, 0, 1, 1}}, {1, {1, 0, 0, 1}}}
+	sr := Range{u32(len(s.stops)), 2}
+	append(&s.stops, stops[0], stops[1])
+	grad := scene_add_paint(&s, Scene_Linear{transform = id, start = {0, 0}, end = {cell_w, cell_w}, stops = sr})
+	draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {cell_w, 0}, {cell_w, cell_w}, {0, cell_w}}), transform = id, look = scene_look(grad)}})
+	append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_scaling(scale, scale)), step = {cell_w, cell_w}, clip = {0, 0, cell_w, cell_w}})
+	paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {1, 1, 1, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {cell_w, 0}, {cell_w, cell_w}, {0, cell_w}}), transform = scene_add_transform(&s, transform_scaling(scale, scale)), look = scene_look(paint)})
+	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+	tile := tg.canvas.build.render.tiles[0]
+	testing.expect(t, image_id_valid(tile.image) && tile.size == {834, 834} && !tile.repeat.x && !tile.repeat.y)
+	renderer_flush(&tg.renderer, &tg.canvas)
+	// Interior (139, 139): exact gradient.
+	mid := target_px(&tg, 139, 139)
+	mgrad_t := (139.5 + 139.5) / (2 * cell_w * scale)
+	testing.expectf(t, abs(mid.r - mgrad_t) * 255 <= 1 && abs(mid.g) * 255 <= 1 && abs(mid.b - (1 - mgrad_t)) * 255 <= 1,
+		"interior (139, 139) got %v, want {%.4f, 0, %.4f, 1}", mid, mgrad_t, 1 - mgrad_t)
+	// Edge (277, 100): cov = 0.778 -> no double-coverage darkening or neighbor wrap.
+	px := target_px(&tg, 277, 100)
+	cov := cell_w * scale - 277
+	grad_t := (277 + cov * 0.5 + 100.5) / (2 * cell_w * scale)
+	want_r := cov * grad_t + (1 - cov)
+	want_g := 1 - cov
+	want_b := cov * (1 - grad_t) + (1 - cov)
+	testing.expectf(t, abs(px.r - want_r) * 255 <= 2 && abs(px.g - want_g) * 255 <= 2 && abs(px.b - want_b) * 255 <= 2,
+		"edge (277, 100) got %v, want {%.4f, %.4f, %.4f, 1}", px, want_r, want_g, want_b)
+	// Corner (277, 277): cov = 0.778^2 = 0.605 -> no quadruple-coverage darkening.
+	cn := target_px(&tg, 277, 277)
+	ccov := cov * cov
+	cgrad_t := (277 + cov * 0.5 + 277 + cov * 0.5) / (2 * cell_w * scale)
+	cw_r := ccov * cgrad_t + (1 - ccov)
+	cw_g := 1 - ccov
+	cw_b := ccov * (1 - cgrad_t) + (1 - ccov)
+	testing.expectf(t, abs(cn.r - cw_r) * 255 <= 2 && abs(cn.g - cw_g) * 255 <= 2 && abs(cn.b - cw_b) * 255 <= 2,
+		"corner (277, 277) got %v, want {%.4f, %.4f, %.4f, 1}", cn, cw_r, cw_g, cw_b)
+}
+
+// Fractional cells larger than 256px across multiple copies (both 300.5 and
+// 300.3 px periods, without 2x span downscaling) supersample cleanly at 3x.
+@(test)
+test_scene_truth_pattern_large_multi_copy_no_cliff :: proc(t: ^testing.T) {
+	W, H :: 700, 32
+	for period in ([2]f32{300.5, 300.3}) {
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		s: Scene
+		scene_init(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		edge := period * 0.5
+		draws := scene_add_draws(&s, {
+			Scene_Fill{path = scene_polygon(&s, {{0, 0}, {edge, 0}, {edge, period}, {0, period}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 0, 1, 1}}))},
+			Scene_Fill{path = scene_polygon(&s, {{edge, 0}, {period, 0}, {period, period}, {edge, period}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}}))},
+		})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = id, step = {period, period}, clip = {0, 0, period, period}})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+		testing.expect(t, tg.canvas.build.render.tiles[0].supersampled.x)
+		// Period keeps s=3 without dropping to 2x on few-copy spans.
+		testing.expect_value(t, tg.canvas.build.render.tiles[0].size.x, u32(math.ceil(period * 3 - 1e-3)))
+		renderer_flush(&tg.renderer, &tg.canvas)
+		worst: f32
+		for x in 0 ..< W {
+			want_r := interval_periodic_cov(x, period, 0, edge, period)
+			worst = max(worst, abs(target_px(&tg, x, 16).r - want_r))
+		}
+		testing.expectf(t, worst * 255 <= 22, "period=%.1f worst=%.1f levels > 22", period, worst * 255)
+		scene_destroy(&s)
+		target_close(&tg)
+	}
+}
+
+// Arbitrary non-quarter-pixel edge positions and fractional phases stay bounded
+// within ~1/(4s) (~21.25/255 at 3x) with no 2x regression.
+@(test)
+test_scene_truth_pattern_arbitrary_phase_accuracy :: proc(t: ^testing.T) {
+	W, H :: 64, 16
+	Phase_Case :: struct {
+		label:      string,
+		period, ox: f32,
+		edge_frac:  f32,
+		max_levels: f32,
+	}
+	cases := [3]Phase_Case{
+		{"3x phase 0.13", 10.33, 0.13, 0.37, 22},
+		{"3x phase 0.61", 10.33, 0.61, 0.19, 22},
+		{"3x exact period 10.3333", 31.0 / 3.0, 0.13, 0.41, 22},
+	}
+	for c in cases {
+		tg: Scene_Target
+		target_open(&tg, W, H)
+		s: Scene
+		scene_init(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		rw := c.period * 0.5 + c.edge_frac
+		draws := scene_add_draws(&s, {Scene_Fill{path = scene_polygon(&s, {{0, 0}, {rw, 0}, {rw, c.period}, {0, c.period}}), transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))}})
+		append(&s.patterns, Pattern_Cell{draws = draws, transform = scene_add_transform(&s, transform_translation(c.ox, 0)), step = {c.period, c.period}, clip = {0, 0, c.period, c.period}})
+		paint := scene_add_paint(&s, Scene_Pattern_Paint{pattern = Pattern_Id(len(s.patterns))})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
+		testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+		worst: f32
+		for x in 0 ..< W {
+			want := interval_periodic_cov(x, c.period, c.ox, 0, rw)
+			worst = max(worst, abs(target_px(&tg, x, 8).g - want))
+		}
+		testing.expectf(t, worst * 255 <= c.max_levels, "%s worst %.2f > %.0f levels", c.label, worst * 255, c.max_levels)
+		scene_destroy(&s)
+		target_close(&tg)
+	}
+}
+
+// A single-copy pattern with opaque overlapping layers (red under green)
+// isolates its cell in a tile rather than drawing directly through the outer
+// anti-aliased shape, which would leak red on soft edges.
+@(test)
+test_scene_truth_pattern_single_copy_layered_no_conflation :: proc(t: ^testing.T) {
+	W, H :: 64, 64
+	circle_poly :: proc(cx, cy, r: f32) -> [64]Vec2 {
+		pts: [64]Vec2
+		for i in 0 ..< 64 {
+			a := f32(i) * (2 * math.PI / 64)
+			pts[i] = {cx + r * math.cos(a), cy + r * math.sin(a)}
+		}
+		return pts
+	}
+	pts := circle_poly(32, 32, 24)
+	tg_pat, tg_ref: Scene_Target
+	target_open(&tg_pat, W, H)
+	defer target_close(&tg_pat)
+	target_open(&tg_ref, W, H)
+	defer target_close(&tg_ref)
+	s_pat, s_ref: Scene
+	scene_init(&s_pat)
+	defer scene_destroy(&s_pat)
+	scene_init(&s_ref)
+	defer scene_destroy(&s_ref)
+
+	id_pat := scene_add_transform(&s_pat, TRANSFORM_IDENTITY)
+	draws := scene_add_draws(&s_pat, {
+		Scene_Fill{path = scene_polygon(&s_pat, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id_pat, look = scene_look(scene_add_paint(&s_pat, Scene_Solid{{1, 0, 0, 1}}))},
+		Scene_Fill{path = scene_polygon(&s_pat, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id_pat, look = scene_look(scene_add_paint(&s_pat, Scene_Solid{{0, 1, 0, 1}}))},
+	})
+	append(&s_pat.patterns, Pattern_Cell{draws = draws, transform = id_pat, step = {W, H}, clip = {0, 0, W, H}})
+	pp := scene_add_paint(&s_pat, Scene_Pattern_Paint{pattern = Pattern_Id(len(s_pat.patterns))})
+	scene_draw(&s_pat, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 0}})
+	scene_draw(&s_pat, Scene_Fill{path = scene_polygon(&s_pat, pts[:]), transform = id_pat, look = scene_look(pp)})
+	testing.expect_value(t, target_draw(&tg_pat, &s_pat), Scene_Problem{})
+
+	id_ref := scene_add_transform(&s_ref, TRANSFORM_IDENTITY)
+	scene_draw(&s_ref, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 0}})
+	scene_draw(&s_ref, Scene_Fill{path = scene_polygon(&s_ref, pts[:]), transform = id_ref, look = scene_look(scene_add_paint(&s_ref, Scene_Solid{{0, 1, 0, 1}}))})
+	testing.expect_value(t, target_draw(&tg_ref, &s_ref), Scene_Problem{})
+
+	max_diff := 0
+	for i in 0 ..< len(tg_pat.backend.pixels) {
+		max_diff = max(max_diff, abs(int(tg_pat.backend.pixels[i]) - int(tg_ref.backend.pixels[i])))
+	}
+	testing.expectf(t, max_diff == 0, "layered single-copy pattern leaked bottom layer: max diff %d", max_diff)
 }

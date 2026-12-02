@@ -1143,9 +1143,11 @@ params_color :: proc "contextless" (color: Color) -> Params {
 }
 
 // An image spanning `size` with its top-left at `at`, turned by `angle`
-// about it, tinted (straight alpha), under `global`.
+// about it, tinted (straight alpha), under `global`. When `supersample` is
+// true (supersampled pattern tiles only), minified axes select `Fill_Image_Pattern`
+// with up to 4x4 sub-pixel taps over the pixel footprint.
 @(private)
-params_image :: proc(images: ^Image_Table, id: Image_Id, at, size: Vec2, angle: f32, tint: Color, global: Transform2D) -> Params {
+params_image :: proc(images: ^Image_Table, id: Image_Id, at, size: Vec2, angle: f32, tint: Color, global: Transform2D, supersample := false) -> Params {
 	p := default_params()
 	info, ok := image_table_info(images, id)
 	if !ok {
@@ -1175,6 +1177,18 @@ params_image :: proc(images: ^Image_Table, id: Image_Id, at, size: Vec2, angle: 
 	sx, sy := f32(info.width) / size.x, f32(info.height) / size.y
 	step := max(inv[0] * inv[0] * sx * sx + inv[1] * inv[1] * sy * sy, inv[2] * inv[2] * sx * sx + inv[3] * inv[3] * sy * sy)
 	p.image_lod = 0.5 * math.log2(step) if step > 1 else 0
+	if supersample && .Nearest not_in info.flags && .Generate_Mipmaps not_in info.flags {
+		tx_dx := inv[0] * sx if info.width > 1 else 0
+		ty_dx := inv[1] * sy if info.height > 1 else 0
+		tx_dy := inv[2] * sx if info.width > 1 else 0
+		ty_dy := inv[3] * sy if info.height > 1 else 0
+		sx_taps := u8(clamp(int(math.round(math.hypot(tx_dx, ty_dx))), 1, 4))
+		sy_taps := u8(clamp(int(math.round(math.hypot(tx_dy, ty_dy))), 1, 4))
+		if sx_taps > 1 || sy_taps > 1 {
+			p.shader_type = .Fill_Image_Pattern
+			p.samples_x, p.samples_y = sx_taps - 1, sy_taps - 1
+		}
+	}
 	p.paint_mat = inv
 	return p
 }

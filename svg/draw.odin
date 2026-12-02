@@ -364,15 +364,17 @@ Paint_Context :: struct {
 
 @(private)
 Draw :: struct {
-	c:         ^vg.Canvas,
-	r:         ^Renderer,
-	doc:       ^Document,
+	c:                ^vg.Canvas,
+	r:                ^Renderer,
+	doc:              ^Document,
 	// The document's text laid out (layout); nil draws no text.
-	text:      ^Layout,
-	overrides: []Override,
-	budget:    vg.Budget,
-	depth:     int,
-	ctx:       ^Paint_Context,
+	text:             ^Layout,
+	overrides:        []Override,
+	budget:           vg.Budget,
+	depth:            int,
+	ctx:              ^Paint_Context,
+	pattern_bbox:     vg.Rect,
+	has_pattern_bbox: bool,
 }
 
 @(private)
@@ -784,6 +786,22 @@ draw_mask :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) {
 	}
 }
 
+// Reports whether SVG paint `sp` resolves to a pattern server.
+@(private)
+paint_is_pattern :: proc(d: ^Draw, sp: Paint) -> bool {
+	#partial switch sp.kind {
+	case .Server:
+		return d.doc.servers[sp.server].kind == .Pattern
+	case .Context_Fill, .Context_Stroke:
+		if d.ctx == nil {
+			return false
+		}
+		rp := d.ctx.fill if sp.kind == .Context_Fill else d.ctx.stroke
+		return rp.paint.kind == .Server && d.doc.servers[rp.paint.server].kind == .Pattern
+	}
+	return false
+}
+
 @(private)
 draw_shape :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip_mode: bool) {
 	doc, c := d.doc, d.c
@@ -793,7 +811,26 @@ draw_shape :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip
 	// Paints first: pattern tiles draw with the scratch path.
 	fill, stroke: vg.Paint
 	has_fill := paint(d, &fill, s.fill, s.fill_opacity, fill_ov, n.bbox, clip_mode)
-	has_stroke := !clip_mode && s.stroke_width > 0 && paint(d, &stroke, s.stroke, s.stroke_opacity, stroke_ov, n.bbox, false)
+	has_stroke := false
+	if !clip_mode && s.stroke_width > 0 {
+		if s.stroke.kind >= .Server && stroke_ov == nil && paint_is_pattern(d, s.stroke) {
+			if sh.stroke.data != nil {
+				minx, miny, maxx, maxy := vg.shape_bounds(&sh.stroke)
+				lt := vg.shape_local(&sh.stroke)
+				p0 := vg.transform_point(lt, minx, miny)
+				p1 := vg.transform_point(lt, maxx, maxy)
+				x0, x1 := min(p0.x, p1.x), max(p0.x, p1.x)
+				y0, y1 := min(p0.y, p1.y), max(p0.y, p1.y)
+				d.pattern_bbox = {x0, y0, x1 - x0, y1 - y0}
+			} else {
+				pad := vg.stroke_bounds_pad(s.stroke_width, s.miter_limit, s.join)
+				d.pattern_bbox = {n.bbox.x - pad, n.bbox.y - pad, n.bbox.w + 2 * pad, n.bbox.h + 2 * pad}
+			}
+			d.has_pattern_bbox = true
+		}
+		has_stroke = paint(d, &stroke, s.stroke, s.stroke_opacity, stroke_ov, n.bbox, false)
+		d.has_pattern_bbox = false
+	}
 	has_markers := !clip_mode && sh.markers.count > 0
 	if !has_fill && !has_stroke && !has_markers {
 		return
@@ -899,7 +936,7 @@ paint_server :: proc(d: ^Draw, out: ^vg.Paint, server: i32, bbox: vg.Rect, user_
 			t = vg.transform_multiply(t, extra)
 		}
 	}
-	if t != vg.TRANSFORM_IDENTITY {
+	if s.kind != .Pattern && t != vg.TRANSFORM_IDENTITY {
 		out.transform = t
 	}
 	return true
@@ -950,10 +987,12 @@ paint :: proc(d: ^Draw, out: ^vg.Paint, sp: Paint, opacity: f32, ov: Maybe(vg.Co
 	return true
 }
 
-// Renders a pattern's tile at the current scale and returns an image paint
-// repeating it.
+// Renders a pattern's tile planned against `d.pattern_bbox` (or `bbox`) and
+// returns an image paint covering or repeating it.
 @(private)
 pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect, pt: vg.Transform2D) -> (vg.Paint, bool) {
+	draw_bbox := d.pattern_bbox if d.has_pattern_bbox else bbox
+	d.has_pattern_bbox = false
 	if !vg.budget_take(&d.budget, .Svg_Effect_Passes) {
 		return {}, false
 	}
@@ -965,27 +1004,91 @@ pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect, pt: vg.Transform2D) -
 	if rect.w <= 0 || rect.h <= 0 {
 		return {}, false
 	}
-	t := vg.transform_multiply(pt, vg.current_transform(c))
-	sx := math.hypot(t[0], t[1])
-	sy := math.hypot(t[2], t[3])
-	pw := u32(clamp(math.ceil(rect.w * sx), 1, 4096))
-	ph := u32(clamp(math.ceil(rect.h * sy), 1, 4096))
-	tile := vg.layer_pattern_begin(c, pw, ph)
+	cur_t := vg.current_transform(c)
+	tw, th := vg.target_size(c)
+	reach := [4]f32{0, 0, f32(tw), f32(th)}
+	if draw_bbox.w > 0 && draw_bbox.h > 0 {
+		x0, y0, x1, y1 := max(f32), max(f32), min(f32), min(f32)
+		for q in ([4]vg.Vec2{{draw_bbox.x, draw_bbox.y}, {draw_bbox.x + draw_bbox.w, draw_bbox.y}, {draw_bbox.x, draw_bbox.y + draw_bbox.h}, {draw_bbox.x + draw_bbox.w, draw_bbox.y + draw_bbox.h}}) {
+			v := vg.transform_point(cur_t, q.x, q.y)
+			x0, y0 = min(x0, v.x), min(y0, v.y)
+			x1, y1 = max(x1, v.x), max(y1, v.y)
+		}
+		reach = {max(x0, 0), max(y0, 0), min(x1, f32(tw)), min(y1, f32(th))}
+	}
+	if reach[2] <= reach[0] || reach[3] <= reach[1] {
+		return {}, false
+	}
+	t := vg.transform_multiply(pt, cur_t)
+	step := vg.Vec2{rect.w, rect.h}
+	plan := vg.pattern_tile_plan(t, 1, step, {rect.x, rect.y}, step, reach, true)
+	rep: vg.Image_Repeat
+	if plan.repeat.x {
+		rep += {.X}
+	}
+	if plan.repeat.y {
+		rep += {.Y}
+	}
+	super := plan.supersampled.x || plan.supersampled.y
+	tile := vg.layer_pattern_begin(c, plan.size.x, plan.size.y, rep, .Area if super else .Nearest)
 	vg.save(c)
 	vg.reset_transform(c)
 	vg.reset_scissor(c)
 	vg.set_global_alpha(c, 1)
 	vg.set_composite_operation(c, .Source_Over)
-	vg.scale(c, f32(pw) / rect.w, f32(ph) / rect.h)
-	if s.has_view_box {
-		vg.apply_transform(c, view_box_transform(s.view_box, s.aspect, rect.w, rect.h))
-	} else if s.content_bbox {
-		vg.apply_transform(c, {bbox.w, 0, 0, bbox.h, 0, 0})
+	if plan.device_box {
+		if plan.first.x <= plan.last.x && plan.first.y <= plan.last.y {
+			i, j := plan.first.x, plan.first.y
+			copy_t := vg.transform_multiply(vg.transform_multiply(vg.transform_translation(rect.x + f32(i) * rect.w, rect.y + f32(j) * rect.h), t), vg.transform_translation(-plan.origin.x, -plan.origin.y))
+			clip_p: vg.Path
+			vg.path_init(&clip_p)
+			defer vg.path_destroy(&clip_p)
+			c0 := vg.transform_point(copy_t, 0, 0)
+			c1 := vg.transform_point(copy_t, rect.w, 0)
+			c2 := vg.transform_point(copy_t, rect.w, rect.h)
+			c3 := vg.transform_point(copy_t, 0, rect.h)
+			vg.path_move_to(&clip_p, c0.x, c0.y)
+			vg.path_line_to(&clip_p, c1.x, c1.y)
+			vg.path_line_to(&clip_p, c2.x, c2.y)
+			vg.path_line_to(&clip_p, c3.x, c3.y)
+			vg.path_close(&clip_p)
+			vg.clip_path(c, &clip_p)
+			vg.apply_transform(c, copy_t)
+			if s.has_view_box {
+				vg.apply_transform(c, view_box_transform(s.view_box, s.aspect, rect.w, rect.h))
+			} else if s.content_bbox {
+				vg.apply_transform(c, {bbox.w, 0, 0, bbox.h, 0, 0})
+			}
+			draw_children_no_ctx(d, s.content, false)
+		}
+		vg.restore(c)
+		vg.layer_pattern_end(c)
+		p := vg.paint_image(tile, plan.origin.x, plan.origin.y, f32(plan.size.x), f32(plan.size.y), 0)
+		p.transform = vg.transform_inverse(cur_t)
+		return p, true
 	}
-	draw_children_no_ctx(d, s.content, false)
+	for j in plan.first.y ..= plan.last.y {
+		for i in plan.first.x ..= plan.last.x {
+			vg.save(c)
+			at := vg.Vec2{f32(i) * plan.step.x - plan.origin.x, f32(j) * plan.step.y - plan.origin.y}
+			clip := vg.Vec2{rect.w * plan.k.x, rect.h * plan.k.y}
+			if !plan.repeat.x || !plan.repeat.y {
+				vg.scissor(c, at.x, at.y, clip.x, clip.y)
+			}
+			vg.translate(c, at.x, at.y)
+			vg.scale(c, plan.k.x, plan.k.y)
+			if s.has_view_box {
+				vg.apply_transform(c, view_box_transform(s.view_box, s.aspect, rect.w, rect.h))
+			} else if s.content_bbox {
+				vg.apply_transform(c, {bbox.w, 0, 0, bbox.h, 0, 0})
+			}
+			draw_children_no_ctx(d, s.content, false)
+			vg.restore(c)
+		}
+	}
 	vg.restore(c)
 	vg.layer_pattern_end(c)
-	p := vg.paint_image(tile, rect.x, rect.y, rect.w, rect.h, 0)
+	p := vg.paint_image(tile, rect.x + plan.origin.x / plan.k.x, rect.y + plan.origin.y / plan.k.y, f32(plan.size.x) / plan.k.x, f32(plan.size.y) / plan.k.y, 0)
 	if pt != vg.TRANSFORM_IDENTITY {
 		p.transform = pt
 	}
@@ -1010,11 +1113,26 @@ draw_text :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip_
 		fo := fill_ov if pc.fill_inherited else nil
 		so := stroke_ov if pc.stroke_inherited else nil
 		fill, stroke: vg.Paint
+		if s.fill.kind >= .Server && fo == nil && (pc.rotate != 0 || run.turned) {
+			d.pattern_bbox = {}
+			d.has_pattern_bbox = true
+		}
 		has_fill := paint(d, &fill, s.fill, s.fill_opacity, fo, n.bbox, clip_mode)
+		d.has_pattern_bbox = false
 		fill.fill_rule = .Non_Zero
 		has_stroke := false
 		if !clip_mode && s.stroke_width > 0 {
+			if s.stroke.kind >= .Server && so == nil && paint_is_pattern(d, s.stroke) {
+				if pc.rotate == 0 && !run.turned {
+					pad := vg.stroke_bounds_pad(s.stroke_width, s.miter_limit, s.join)
+					d.pattern_bbox = {n.bbox.x - pad, n.bbox.y - pad, n.bbox.w + 2 * pad, n.bbox.h + 2 * pad}
+				} else {
+					d.pattern_bbox = {}
+				}
+				d.has_pattern_bbox = true
+			}
 			has_stroke = paint(d, &stroke, s.stroke, s.stroke_opacity, so, n.bbox, false)
+			d.has_pattern_bbox = false
 			stroke_settings(&stroke, s, doc, 0)
 		}
 		draw_outlines :: proc(c: ^vg.Canvas, font: ^vg.Font, glyphs: []vg.Positioned_Glyph, em: f32, has_fill, has_stroke: bool, fill, stroke: ^vg.Paint, order: Paint_Order, path: ^vg.Path) {

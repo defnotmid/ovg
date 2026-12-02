@@ -644,7 +644,7 @@ test_limits_svg :: proc(t: ^testing.T) {
 	strings.builder_reset(&b)
 	strings.write_string(&b, `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><pattern id="p0" width="9" height="9" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="red"/></pattern>`)
 	for level in 1 ..< 28 {
-		fmt.sbprintf(&b, `<pattern id="p%d" width="9" height="9" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#p%d)"/><rect x="4" width="4" height="4" fill="url(#p%d)"/></pattern>`, level, level - 1, level - 1)
+		fmt.sbprintf(&b, `<pattern id="p%d" width="9" height="9" patternUnits="userSpaceOnUse"><rect width="9" height="9" fill="url(#p%d)"/><rect width="9" height="9" fill="url(#p%d)"/></pattern>`, level, level - 1, level - 1)
 	}
 	strings.write_string(&b, `</defs><rect width="64" height="64" fill="url(#p27)"/></svg>`)
 	limited = {}
@@ -1746,4 +1746,264 @@ test_svg_transform_origin_spec :: proc(t: ^testing.T) {
 	</svg>`, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="10 20 50 50" transform="scale(0.5)">
 		<rect x="30" y="50" width="20" height="10" fill="blue"/>
 	</svg>`)
+}
+
+// Fractional tile sizes, fractional phase seams and rotated tiles match exact
+// replicated pixel area coverage rather than nearest-neighbour texel snapping.
+@(test)
+test_pattern_fractional_seam_and_transform :: proc(t: ^testing.T) {
+	periodic_cov :: proc(x: int, p, off, a, b: f32) -> f32 {
+		x0, x1 := f32(x), f32(x + 1)
+		k0 := int(math.floor((x0 - off - b) / p))
+		k1 := int(math.ceil((x1 - off - a) / p))
+		cov: f32
+		for k in k0 ..= k1 {
+			base := off + f32(k) * p
+			lo, hi := max(x0, base + a), min(x1, base + b)
+			if hi > lo {
+				cov += hi - lo
+			}
+		}
+		return clamp(cov, 0, 1)
+	}
+
+	// 1. 1.5px border seam across a 60x37.5 tile: exact 64/255/64 over transparent at y = 36, 37, 38.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="90" height="96" viewBox="0 0 60 64">
+			<pattern id="p" patternUnits="userSpaceOnUse" width="40" height="25">
+				<rect x="0" y="0" width="40" height="25" fill="none" stroke="#00ff00" stroke-width="1"/>
+			</pattern>
+			<rect x="0" y="0" width="60" height="64" fill="url(#p)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		vg.set_size(&s.canvas, 90, 96)
+		vg.clear_rect(&s.canvas, 0, 0, 90, 96, vg.TRANSPARENT)
+		draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s.renderer, &s.canvas)
+		for pair in ([3][2]int{{36, 64}, {37, 255}, {38, 64}}) {
+			g := int(px(&s, 45, pair[0]).g)
+			testing.expectf(t, abs(g - pair[1]) <= 1, "svg seam y=%d: got %d, want %d", pair[0], g, pair[1])
+		}
+	}
+
+	// 2. Fractional tile size (10.33 scaled 1.5x -> 15.495 px period) with 5.165x5.165 rect.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 64 64">
+			<pattern id="p" patternUnits="userSpaceOnUse" width="10.33" height="10.33">
+				<rect width="5.165" height="5.165" fill="#00ff00"/>
+			</pattern>
+			<rect width="64" height="64" fill="url(#p)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		vg.set_size(&s.canvas, 96, 96)
+		vg.clear_rect(&s.canvas, 0, 0, 96, 96, vg.TRANSPARENT)
+		draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s.renderer, &s.canvas)
+		worst: f32
+		for y in 0 ..< 96 {
+			cy := periodic_cov(y, 15.495, 0, 0, 7.7475)
+			for x in 0 ..< 96 {
+				want := periodic_cov(x, 15.495, 0, 0, 7.7475) * cy * 255
+				got := f32(px(&s, x, y).g)
+				worst = max(worst, abs(got - want))
+			}
+		}
+		testing.expectf(t, worst <= 2, "svg fractional tile size is %.1f levels off", worst)
+	}
+
+	// 3. Fractional phase shift via patternTransform, plus rotate(30) seam-free interior vs rotated geometry.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+			<pattern id="p" patternUnits="userSpaceOnUse" width="20" height="20" patternTransform="translate(0.394 0.567)">
+				<rect width="10" height="10" fill="#00ff00"/>
+			</pattern>
+			<rect width="64" height="64" fill="url(#p)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		vg.set_size(&s.canvas, 64, 64)
+		vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.TRANSPARENT)
+		draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s.renderer, &s.canvas)
+		worst: f32
+		for y in 0 ..< 64 {
+			cy := periodic_cov(y, 20, 0.567, 0, 10)
+			for x in 0 ..< 64 {
+				want := periodic_cov(x, 20, 0.394, 0, 10) * cy * 255
+				worst = max(worst, abs(f32(px(&s, x, y).g) - want))
+			}
+		}
+		testing.expectf(t, worst <= 2, "svg fractional phase is %.1f levels off", worst)
+	}
+	{
+		// Solid 20x20 fill inside a rotate(30) pattern must cover 100% seamlessly (no cracks between rotated tiles).
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+			<pattern id="p" patternUnits="userSpaceOnUse" width="20" height="20" patternTransform="rotate(30)">
+				<rect width="20" height="20" fill="#00ff00"/>
+			</pattern>
+			<rect width="64" height="64" fill="url(#p)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		vg.set_size(&s.canvas, 64, 64)
+		vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.TRANSPARENT)
+		draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s.renderer, &s.canvas)
+		worst: int
+		for y in 0 ..< 64 {
+			for x in 0 ..< 64 {
+				p := px(&s, x, y)
+				worst = max(worst, int(p.r), abs(int(p.g) - 255), int(p.b), abs(int(p.a) - 255))
+			}
+		}
+		testing.expect_value(t, worst, 0)
+	}
+}
+
+@(test)
+test_pattern_large_cell_and_single_copy :: proc(t: ^testing.T) {
+	// 1. Fractional 277.78x277.78 shading pattern over 277.78x277.78 rect:
+	// interior gradient is exact, right/bottom edges avoid double-coverage
+	// darkening on green/alpha, and wrap contribution stays within 24 levels.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="278" height="278">
+			<defs>
+				<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+					<stop offset="0" stop-color="#0000ff"/>
+					<stop offset="1" stop-color="#ff0000"/>
+				</linearGradient>
+				<pattern id="p" patternUnits="userSpaceOnUse" width="277.78" height="277.78">
+					<rect width="277.78" height="277.78" fill="url(#g)"/>
+				</pattern>
+			</defs>
+			<rect width="278" height="278" fill="#ffffff"/>
+			<rect width="277.78" height="277.78" fill="url(#p)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		vg.set_size(&s.canvas, 278, 278)
+		vg.clear_rect(&s.canvas, 0, 0, 278, 278, vg.TRANSPARENT)
+		draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s.renderer, &s.canvas)
+		mid := px(&s, 139, 139)
+		mgrad_t := (139.5 + 139.5) / (2 * 277.78)
+		testing.expectf(t, abs(int(mid.r) - int(math.round(mgrad_t * 255))) <= 1 && mid.g == 0 && abs(int(mid.b) - int(math.round((1 - mgrad_t) * 255))) <= 1,
+			"svg shading interior (139, 139) got %v", mid)
+		p := px(&s, 277, 100)
+		cov := f32(0.78)
+		grad_t := (277 + cov * 0.5 + 100.5) / (2 * 277.78)
+		want_r := int(math.round((cov * grad_t + (1 - cov)) * 255))
+		want_g := int(math.round((1 - cov) * 255))
+		want_b := int(math.round((cov * (1 - grad_t) + (1 - cov)) * 255))
+		testing.expectf(t, abs(int(p.r) - want_r) <= 2 && abs(int(p.g) - want_g) <= 2 && abs(int(p.b) - want_b) <= 2,
+			"svg shading edge (277, 100) got %v, want {%d, %d, %d, 255}", p, want_r, want_g, want_b)
+		cn := px(&s, 277, 277)
+		ccov := cov * cov
+		cgrad_t := (277 + cov * 0.5 + 277 + cov * 0.5) / (2 * 277.78)
+		cw_r := int(math.round((ccov * cgrad_t + (1 - ccov)) * 255))
+		cw_g := int(math.round((1 - ccov) * 255))
+		cw_b := int(math.round((ccov * (1 - cgrad_t) + (1 - ccov)) * 255))
+		testing.expectf(t, abs(int(cn.r) - cw_r) <= 2 && abs(int(cn.g) - cw_g) <= 2 && abs(int(cn.b) - cw_b) <= 2,
+			"svg shading corner (277, 277) got %v, want {%d, %d, %d, 255}", cn, cw_r, cw_g, cw_b)
+	}
+
+	// 2. Multi-copy fractional 300.5 and 300.3 cells (>256px) across 700x32 rect: bounded within 22/255.
+	for period in ([2]f32{300.5, 300.3}) {
+		s: Fx
+		defer fx_close(&s)
+		edge := period * 0.5
+		src := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="700" height="32">
+			<defs>
+				<pattern id="p" patternUnits="userSpaceOnUse" width="%v" height="%v">
+					<rect x="0" y="0" width="%v" height="%v" fill="#0000ff"/>
+					<rect x="%v" y="0" width="%v" height="%v" fill="#ff0000"/>
+				</pattern>
+			</defs>
+			<rect width="700" height="32" fill="url(#p)"/>
+		</svg>`, period, period, edge, period, edge, edge, period)
+		err := fx_open(&s, src)
+		testing.expect_value(t, err, Error.None)
+		vg.set_size(&s.canvas, 700, 32)
+		vg.clear_rect(&s.canvas, 0, 0, 700, 32, vg.TRANSPARENT)
+		draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s.renderer, &s.canvas)
+		p := px(&s, 300, 16)
+		want_r := clamp(min(f32(301), period) - max(f32(300), edge), 0, 1) * 255
+		testing.expectf(t, abs(f32(p.r) - want_r) <= 22 && p.g == 0, "svg large multi-copy (%.1f) seam at x=300: %v want r=%.1f", period, p, want_r)
+	}
+
+	// 3. Whole-cell <pattern width="1" height="1"> over fractional <rect x="0.5" y="0.5" width="20" height="20"/>:
+	// no double-coverage darkening on any of the four 0.5-covered edges.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+			<defs>
+				<pattern id="p" patternUnits="objectBoundingBox" width="1" height="1" patternContentUnits="objectBoundingBox">
+					<rect width="1" height="1" fill="#00ff00"/>
+				</pattern>
+			</defs>
+			<rect width="24" height="24" fill="#000000"/>
+			<rect x="0.5" y="0.5" width="20" height="20" fill="url(#p)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		vg.set_size(&s.canvas, 24, 24)
+		vg.clear_rect(&s.canvas, 0, 0, 24, 24, vg.TRANSPARENT)
+		draw(&s.canvas, &s.r, &s.doc, &s.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s.renderer, &s.canvas)
+		for pt in ([4][2]int{{0, 10}, {20, 10}, {10, 0}, {10, 20}}) {
+			p := px(&s, pt[0], pt[1])
+			testing.expectf(t, abs(int(p.g) - 128) <= 2, "edge %v got %v, want g~128", pt, p)
+		}
+	}
+}
+
+// A single-copy pattern with overlapping opaque layers (red under green) must
+// isolate its cell in a tile rather than drawing directly through the outer
+// anti-aliased shape clip, which would leak red along soft edges.
+@(test)
+test_pattern_single_copy_layered_no_conflation :: proc(t: ^testing.T) {
+	for center in ([2]f32{100, 100.5}) {
+		pat_src := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+			<defs>
+				<pattern id="p" patternUnits="objectBoundingBox" width="1" height="1" patternContentUnits="objectBoundingBox">
+					<rect width="1" height="1" fill="#ff0000"/>
+					<rect width="1" height="1" fill="#00ff00"/>
+				</pattern>
+			</defs>
+			<circle cx="%v" cy="%v" r="80" fill="url(#p)"/>
+		</svg>`, center, center)
+		ref_src := fmt.tprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+			<circle cx="%v" cy="%v" r="80" fill="#00ff00"/>
+		</svg>`, center, center)
+		s_pat, s_ref: Fx
+		defer fx_close(&s_pat)
+		defer fx_close(&s_ref)
+		testing.expect_value(t, fx_open(&s_pat, pat_src), Error.None)
+		testing.expect_value(t, fx_open(&s_ref, ref_src), Error.None)
+		vg.set_size(&s_pat.canvas, 200, 200)
+		vg.set_size(&s_ref.canvas, 200, 200)
+		vg.clear_rect(&s_pat.canvas, 0, 0, 200, 200, vg.TRANSPARENT)
+		vg.clear_rect(&s_ref.canvas, 0, 0, 200, 200, vg.TRANSPARENT)
+		draw(&s_pat.canvas, &s_pat.r, &s_pat.doc, &s_pat.text, vg.TRANSFORM_IDENTITY)
+		draw(&s_ref.canvas, &s_ref.r, &s_ref.doc, &s_ref.text, vg.TRANSFORM_IDENTITY)
+		vg.renderer_flush(&s_pat.renderer, &s_pat.canvas)
+		vg.renderer_flush(&s_ref.renderer, &s_ref.canvas)
+		max_diff := 0
+		for y in 0 ..< 200 {
+			for x in 0 ..< 200 {
+				a := px(&s_pat, x, y)
+				b := px(&s_ref, x, y)
+				max_diff = max(max_diff, abs(int(a.r) - int(b.r)), abs(int(a.g) - int(b.g)), abs(int(a.b) - int(b.b)), abs(int(a.a) - int(b.a)))
+			}
+		}
+		testing.expectf(t, max_diff == 0, "cx=%v layered pattern leaked bottom layer: max diff %d", center, max_diff)
+	}
 }

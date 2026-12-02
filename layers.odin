@@ -345,18 +345,191 @@ layer_backdrop :: proc(ls: ^Layer_Stack, c: ^Canvas, format: Pixel_Format) -> Im
 	return img
 }
 
-// A repeating tile image (`w x h` pixels) to draw a pattern into: drawing
+// Planned geometry and sampling for one pattern tile: texel dimensions `size`,
+// copy spacing `step` in tile pixels, lattice pixel offset `origin` (or
+// integer device top-left when `device_box` is true), cell-to-tile scale `k`,
+// inclusive copy indices `first..=last`, per-axis repeat wrap, per-axis
+// supersampling flag, and whether a single rotated/skewed copy renders
+// directly into its device bounding box at 1x.
+Pattern_Tile_Plan :: struct {
+	size:         [2]u32,
+	step:         Vec2,
+	origin:       Vec2,
+	k:            Vec2,
+	first, last:  [2]i32,
+	repeat:       [2]bool,
+	supersampled: [2]bool,
+	device_box:   bool,
+}
+
+// Plans a scale-invariant pattern tile for a cell whose transform to target
+// space is `t` scaled by `u` target texels per user unit, with lattice period
+// `step`, tile origin `origin`, clip extent `extent`, and painted device
+// bounds `reach` (`[x0, y0, x1, y1]`). Integer-aligned axes stay at 1x;
+// sub-pixel step axes use a 1-texel fold bounded by `min(1/step, max(px, 1/extent))`;
+// single-copy axis-aligned reaches draw non-repeating at 1x aligned to device
+// pixels (or clamped at `s=3` / `1x` sliced to reach when only the whole-pixel
+// edge touches a neighbor copy); single-copy rotated reaches use `device_box` 1x;
+// multi-copy unaligned or rotated reaches supersample one period at `s=3`, which
+// is exact at phases/edges that are multiples of 1/3 px and within ~1/12
+// (~21.25/255) at arbitrary phases.
+pattern_tile_plan :: proc "contextless" (t: Transform2D, u: f32, step, origin, extent: Vec2, reach: [4]f32, aligned_ok: bool) -> (plan: Pattern_Tile_Plan) {
+	EPS :: f32(1e-3)
+	px := Vec2{math.hypot(t[0], t[1]), math.hypot(t[2], t[3])} * u
+	eps_rot :: f32(1e-4)
+	straight := abs(t[1]) <= eps_rot * abs(t[0]) && abs(t[2]) <= eps_rot * abs(t[3])
+	swapped := !straight && abs(t[0]) <= eps_rot * abs(t[1]) && abs(t[3]) <= eps_rot * abs(t[2])
+	corner := transform_point(t, origin.x, origin.y) * u
+	has_reach := aligned_ok && reach[2] > reach[0] && reach[3] > reach[1] && !transform_singular(t)
+
+	if has_reach && !straight && !swapped && step.x * px.x >= 1 - EPS && step.y * px.y >= 1 - EPS {
+		inv_t := transform_inverse(t)
+		inv_u := 1 / u
+		d0 := Vec2{math.floor(reach[0]), math.floor(reach[1])}
+		d1 := Vec2{math.ceil(reach[2]), math.ceil(reach[3])}
+		cmin := Vec2{max(f32), max(f32)}
+		cmax := Vec2{min(f32), min(f32)}
+		for q in ([4]Vec2{{d0.x, d0.y}, {d1.x, d0.y}, {d0.x, d1.y}, {d1.x, d1.y}}) {
+			v := transform_point(inv_t, q.x * inv_u, q.y * inv_u)
+			cmin = {min(cmin.x, v.x), min(cmin.y, v.y)}
+			cmax = {max(cmax.x, v.x), max(cmax.y, v.y)}
+		}
+		cf := [2]f32 {
+			math.floor((cmin.x + EPS / px.x - origin.x - extent.x) / step.x) + 1,
+			math.floor((cmin.y + EPS / px.y - origin.y - extent.y) / step.y) + 1,
+		}
+		cl := [2]f32 {
+			math.ceil((cmax.x - EPS / px.x - origin.x) / step.x) - 1,
+			math.ceil((cmax.y - EPS / px.y - origin.y) / step.y) - 1,
+		}
+		if cf.x >= cl.x && cf.y >= cl.y {
+			if cf.x > cl.x || cf.y > cl.y {
+				return {size = {1, 1}, step = {1, 1}, k = px, first = {1, 1}, last = {0, 0}}
+			}
+			return {
+				size       = {u32(max(d1.x - d0.x, 1)), u32(max(d1.y - d0.y, 1))},
+				step       = step * px,
+				origin     = d0,
+				k          = px,
+				first      = {i32(cf.x), i32(cf.y)},
+				last       = {i32(cf.x), i32(cf.y)},
+				device_box = true,
+			}
+		}
+	}
+
+	for a in 0 ..< 2 {
+		dev := step[a] * px[a]
+		done := false
+		if dev < 1 - EPS {
+			plan.size[a] = 1
+			plan.step[a] = 1
+			plan.k[a] = min(1 / step[a], max(px[a], 1 / extent[a])) if extent[a] > 0 else 1 / step[a]
+			plan.origin[a] = 0
+			plan.repeat[a] = true
+			plan.supersampled[a] = false
+		} else if (straight || swapped) && has_reach {
+			da := a if straight else 1 - a
+			m_a := ((t[0] if a == 0 else t[3]) if straight else (t[1] if a == 0 else t[2])) * u
+			r0, r1 := reach[da], reach[da + 2]
+			d0, d1 := math.floor(r0), math.ceil(r1)
+			span := max(d1 - d0, 1)
+			cmin_r, cmax_r, cmin_d, cmax_d: f32
+			if m_a > 0 {
+				cmin_r = origin[a] + (r0 - corner[da]) / m_a
+				cmax_r = origin[a] + (r1 - corner[da]) / m_a
+				cmin_d = origin[a] + (d0 - corner[da]) / m_a
+				cmax_d = origin[a] + (d1 - corner[da]) / m_a
+			} else {
+				cmin_r = origin[a] + (r1 - corner[da]) / m_a
+				cmax_r = origin[a] + (r0 - corner[da]) / m_a
+				cmin_d = origin[a] + (d1 - corner[da]) / m_a
+				cmax_d = origin[a] + (d0 - corner[da]) / m_a
+			}
+			cf_r := math.floor((cmin_r + EPS / px[a] - origin[a] - extent[a]) / step[a]) + 1
+			cl_r := math.ceil((cmax_r - EPS / px[a] - origin[a]) / step[a]) - 1
+			cf_d := math.floor((cmin_d + EPS / px[a] - origin[a] - extent[a]) / step[a]) + 1
+			cl_d := math.ceil((cmax_d - EPS / px[a] - origin[a]) / step[a]) - 1
+			if cf_r > cl_r {
+				plan.size[a] = 1
+				plan.step[a] = dev
+				plan.k[a] = px[a]
+				plan.origin[a] = 0
+				plan.repeat[a] = false
+				plan.supersampled[a] = false
+				plan.first[a] = 1
+				plan.last[a] = 0
+				done = true
+			} else if cf_d == cl_d {
+				plan.size[a] = u32(span)
+				plan.step[a] = dev
+				plan.k[a] = px[a]
+				plan.origin[a] = (d0 - corner[da]) if m_a > 0 else (corner[da] - d1)
+				plan.repeat[a] = false
+				plan.supersampled[a] = false
+				plan.first[a] = i32(cf_d)
+				plan.last[a] = i32(cf_d)
+				done = true
+			} else if cf_r == cl_r && extent[a] >= step[a] - EPS {
+				aligned := abs(dev - math.round(dev)) <= EPS && abs(corner[da] - math.round(corner[da])) <= EPS
+				s: f32 = 1 if aligned else 3
+				p := max(u32(math.ceil(dev * s - EPS)), 1)
+				k_a := f32(p) / step[a]
+				pad: f32 = 2 if s > 1 else 0
+				lo_t := max(math.floor((cmin_r - origin[a]) * k_a - pad), cf_r * f32(p))
+				hi_t := min(math.ceil((cmax_r - origin[a]) * k_a + pad), (cf_r + 1) * f32(p))
+				plan.size[a] = u32(max(hi_t - lo_t, 1))
+				plan.step[a] = f32(p)
+				plan.k[a] = k_a
+				plan.origin[a] = lo_t
+				plan.repeat[a] = false
+				plan.supersampled[a] = s > 1
+				plan.first[a] = i32(cf_r)
+				plan.last[a] = i32(cf_r)
+				done = true
+			} else {
+				aligned := abs(dev - math.round(dev)) <= EPS && abs(corner[da] - math.round(corner[da])) <= EPS
+				s: f32 = 1 if aligned else 3
+				p := max(u32(math.ceil(dev * s - EPS)), 1)
+				plan.size[a] = p
+				plan.step[a] = f32(p)
+				plan.k[a] = f32(p) / step[a]
+				plan.origin[a] = 0
+				plan.repeat[a] = true
+				plan.supersampled[a] = s > 1
+			}
+		} else {
+			whole := abs(dev - math.round(dev)) <= EPS
+			da := a if straight else 1 - a
+			aligned := aligned_ok && (straight || swapped) && whole && abs(corner[da] - math.round(corner[da])) <= EPS
+			s: f32 = 1 if aligned else 3
+			p := max(u32(math.ceil(dev * s - EPS)), 1)
+			plan.size[a] = p
+			plan.step[a] = f32(p)
+			plan.k[a] = f32(p) / step[a]
+			plan.origin[a] = 0
+			plan.repeat[a] = true
+			plan.supersampled[a] = s > 1
+		}
+		if !done {
+			clip_a := extent[a] * plan.k[a]
+			plan.first[a] = i32(math.floor((plan.origin[a] + EPS - clip_a) / plan.step[a]) + 1)
+			plan.last[a] = i32(math.ceil((plan.origin[a] + f32(plan.size[a]) - EPS) / plan.step[a]) - 1)
+		}
+	}
+	return
+}
+
+// A pattern tile image (`w x h` pixels) to draw a pattern into: drawing
 // goes to it until `layer_pattern_end`, which returns it for an image paint.
-// Tiles sample nearest-neighbour, so tile edges stay sharp, as PDF and SVG
-// renderers draw them. Where a tile is resampled (a lattice off whole
-// pixels), a pixel centre can land on a texel's edge; both backends pick
-// the same texel there, as the shader picks it (common.glsl's image_point)
-// from a sample point both work out from the pixel's centre
-// (shapes.glsl's shape_clip). Tiles are pooled with the layers, in the
-// layers' format.
+// Aligned, 1-texel and non-repeating 1x tiles read nearest; supersampled
+// repeating tiles sample bilinearly and box-average over a pixel footprint
+// in `sample_pattern` (`common.glsl`) on both backends alike so tile edges
+// stay free of seams and gaps while aligned tiles stay at 1x nearest.
+// Tiles are pooled with the layers, in the layers' format.
 @(private)
-rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32) -> Image_Id {
-	return layer_offscreen_begin(ls, c, &ls.tiles, w, h, ls.format, {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient})
+rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, flags: Image_Flags = {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient}) -> Image_Id {
+	return layer_offscreen_begin(ls, c, &ls.tiles, w, h, ls.format, flags)
 }
 
 @(private)

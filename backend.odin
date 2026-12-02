@@ -43,6 +43,9 @@ Shader_Type :: enum u8 {
 	Fill_Image_Gradient       = 3,
 	Filter_Image              = 4,
 	Fill_Color                = 5,
+	// Repeating pattern tile sampled with an sx x sy box grid over a pixel
+	// footprint (`common.glsl`'s `sample_pattern`).
+	Fill_Image_Pattern        = 6,
 	Fill_Gradient_Conic       = 8,
 	Fill_Image_Gradient_Conic = 9,
 	// Image filter passes (full-target quads, Copy blend).
@@ -102,6 +105,10 @@ Params :: struct {
 	// the texel itself (common.glsl's image_point), so the sampler's own
 	// rounding never chooses it.
 	nearest:     bool,
+	// Per-axis sub-pixel tap count minus one (0..3 -> 1..4) for supersampled
+	// repeating tiles (common.glsl's sample_pattern).
+	samples_x:   u8,
+	samples_y:   u8,
 }
 
 @(private)
@@ -111,12 +118,15 @@ default_params :: proc "contextless" () -> Params {
 
 // The lanes of a paint row's flags (row 1 .z, an integer exact in an f32):
 // the shader type in bits 0-4, the texture type in 5-6, spread and clip in
-// 7-11, focal 12, radial 13, a nearest image 14.
+// 7-11, focal 12, radial 13, a nearest image 14, and per-axis sample counts
+// minus one (0..3 -> 1..4) in 15-16 (x) and 17-18 (y).
 PAINT_FLAG_TEX :: 5
 PAINT_FLAG_SPREAD :: 7
 PAINT_FLAG_FOCAL :: 12
 PAINT_FLAG_RADIAL :: 13
 PAINT_FLAG_NEAREST :: 14
+PAINT_FLAG_SAMPLES_X :: 15
+PAINT_FLAG_SAMPLES_Y :: 17
 
 // A paint as the shape shaders read it (common.glsl): the matrix's linear
 // part (row 0), its translation, flags and mip level (row 1), the inner
@@ -125,7 +135,7 @@ PAINT_FLAG_NEAREST :: 14
 @(private)
 pack_paint_row :: proc "contextless" (p: Params) -> (out: [5][4]f32) {
 	m := p.paint_mat
-	flags := u32(p.shader_type) | u32(p.tex_type) << PAINT_FLAG_TEX | u32(p.spread) << PAINT_FLAG_SPREAD | u32(p.focal) << PAINT_FLAG_FOCAL | u32(p.radial) << PAINT_FLAG_RADIAL | u32(p.nearest) << PAINT_FLAG_NEAREST
+	flags := u32(p.shader_type) | u32(p.tex_type) << PAINT_FLAG_TEX | u32(p.spread) << PAINT_FLAG_SPREAD | u32(p.focal) << PAINT_FLAG_FOCAL | u32(p.radial) << PAINT_FLAG_RADIAL | u32(p.nearest) << PAINT_FLAG_NEAREST | u32(p.samples_x) << PAINT_FLAG_SAMPLES_X | u32(p.samples_y) << PAINT_FLAG_SAMPLES_Y
 	out[0] = {m[0], m[1], m[2], m[3]}
 	out[1] = {m[4], m[5], f32(flags), p.image_lod}
 	out[2] = p.inner_col

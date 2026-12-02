@@ -641,6 +641,12 @@ shape_from_path :: proc(p: ^Path, allocator := context.allocator, search := true
 	return shape_build(&sc.builder, allocator, search, &sc.levels)
 }
 
+// Half-width expansion of a stroke's bounding box in user units for the
+// given width, miter limit, and join mode.
+stroke_bounds_pad :: proc "contextless" (width, miter_limit: f32, join: Line_Join) -> f32 {
+	return width * 0.5 * (max(miter_limit, 1.5) if join == .Miter else 1.5)
+}
+
 // Builds the shape of `p`'s stroke with `s` (stroke.odin), within `tol`
 // path units (0: 1/4096 of its size, as shape_from_path); false (and no
 // shape) when it covers nothing.
