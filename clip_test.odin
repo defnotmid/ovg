@@ -437,3 +437,139 @@ test_clip_path_covering :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, worst <= 1, "covering clip is %.2f levels from exact", worst)
 }
+
+// Fractional axis-aligned clips and scissors intersect exact coverage over
+// `pixel ∩ scissor` so shared fractional edges apply one coverage ramp
+// instead of squaring it (including non-rectangular paths, kept shapes, and
+// single-draw pass-through isolated layers, while multi-draw isolated layers
+// still composite once without edge conflation).
+@(test)
+test_clip_rect_on_rect_no_double_coverage :: proc(t: ^testing.T) {
+	W, H :: 24, 24
+	// 1 & 3: Clip_Path [0, 0, 20.78, 20.78] over matching Scene_Fill [0, 0, 20.78, 20.78],
+	// both directly and wrapped in an identity isolated Layer_Push.
+	for with_layer in ([2]bool{false, true}) {
+		tg: Clip_Target
+		clip_open(&tg, W, H)
+		defer clip_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		rect := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {20.78, 0}, {20.78, 20.78}, {0, 20.78}})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {1, 1, 1, 1}})
+		scene_draw(&s, Clip_Push{shape = Clip_Path{path = rect, transform = id}})
+		if with_layer {
+			scene_draw(&s, Layer_Push{opacity = 1, isolated = true})
+		}
+		red := scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}})
+		scene_draw(&s, Scene_Fill{path = rect, transform = id, look = scene_look(red)})
+		if with_layer {
+			scene_draw(&s, Layer_Pop{})
+		}
+		scene_draw(&s, Clip_Pop{})
+		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+		renderer_flush(&tg.renderer, &tg.canvas)
+		edge := clip_px(&tg, 20, 10)
+		corner := clip_px(&tg, 20, 20)
+		// Exact coverage at (20, 10) is 0.78 -> green/blue = 0.22 (NOT 0.78^2 = 0.6084 -> 0.3916).
+		// Exact coverage at (20, 20) is 0.78^2 = 0.6084 -> green/blue = 0.3916 (NOT 0.78^4).
+		testing.expectf(t, abs(edge.g - 0.22) * 255 <= 1 && abs(edge.b - 0.22) * 255 <= 1, "shared edge (layer=%v) got %v, want gb=0.22", with_layer, edge)
+		testing.expectf(t, abs(corner.g - (1 - 0.78 * 0.78)) * 255 <= 1, "shared corner (layer=%v) got %v, want gb=%.4f", with_layer, corner, 1 - 0.78 * 0.78)
+	}
+	// 2: Fractional Clip_Path [2.25, 2.25, 18.75, 18.75] inside larger Scene_Fill [0, 0, 24, 24].
+	{
+		tg: Clip_Target
+		clip_open(&tg, W, H)
+		defer clip_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		clip_r := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{2.25, 2.25}, {18.75, 2.25}, {18.75, 18.75}, {2.25, 18.75}})
+		full_r := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {24, 0}, {24, 24}, {0, 24}})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Clip_Push{shape = Clip_Path{path = clip_r, transform = id}})
+		scene_draw(&s, Scene_Fill{path = full_r, transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{1, 1, 1, 1}}))})
+		scene_draw(&s, Clip_Pop{})
+		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+		renderer_flush(&tg.renderer, &tg.canvas)
+		worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
+			r := [4]Vec2{{2.25, 2.25}, {18.75, 2.25}, {18.75, 18.75}, {2.25, 18.75}}
+			return pixel_area(r[:], x, y)
+		})
+		testing.expectf(t, worst <= 1, "inset fractional clip on rect fill is %.2f levels from exact", worst)
+	}
+	// 4: Canvas scissor [0, 0, 20.78, 20.78] with kept vg.fill_shape of [0, 0, 20.78, 20.78].
+	{
+		tg: Clip_Target
+		clip_open(&tg, W, H)
+		defer clip_close(&tg)
+		c := &tg.canvas
+		p: Path
+		path_init(&p)
+		defer path_destroy(&p)
+		path_rect(&p, 0, 0, 20.78, 20.78)
+		sh, ok := shape_from_path(&p)
+		testing.expect(t, ok)
+		defer shape_destroy(&sh)
+		clear_rect(c, 0, 0, W, H, WHITE)
+		save(c)
+		scissor(c, 0, 0, 20.78, 20.78)
+		fill_shape(c, &sh, paint_color({1, 0, 0, 1}))
+		restore(c)
+		renderer_flush(&tg.renderer, c)
+		edge := clip_px(&tg, 20, 10)
+		corner := clip_px(&tg, 20, 20)
+		testing.expectf(t, abs(edge.g - 0.22) * 255 <= 1 && abs(edge.b - 0.22) * 255 <= 1, "kept rect under scissor edge got %v, want gb=0.22", edge)
+		testing.expectf(t, abs(corner.g - (1 - 0.78 * 0.78)) * 255 <= 1, "kept rect under scissor corner got %v, want gb=%.4f", corner, 1 - 0.78 * 0.78)
+	}
+	// 5: Non-rectangular triangle {(0, 0), (22, 0), (0, 22)} under fractional Clip_Path [0, 0, 20.78, 20.78]
+	// matches exact analytical `triangle ∩ scissor ∩ pixel` coverage everywhere.
+	{
+		tg: Clip_Target
+		clip_open(&tg, W, H)
+		defer clip_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		clip_r := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {20.78, 0}, {20.78, 20.78}, {0, 20.78}})
+		tri := scene_add_path(&s, {.Move, .Line, .Line, .Close}, {{0, 0}, {22, 0}, {0, 22}})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Clip_Push{shape = Clip_Path{path = clip_r, transform = id}})
+		scene_draw(&s, Scene_Fill{path = tri, transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{1, 1, 1, 1}}))})
+		scene_draw(&s, Clip_Pop{})
+		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+		renderer_flush(&tg.renderer, &tg.canvas)
+		worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
+			poly := [5]Vec2{{0, 0}, {20.78, 0}, {20.78, 1.22}, {1.22, 20.78}, {0, 20.78}}
+			return pixel_area(poly[:], x, y)
+		})
+		testing.expectf(t, worst <= 1, "clipped triangle under fractional rect clip is %.2f levels from exact", worst)
+	}
+	// 6: Two overlapping draws (red under green) in an isolated Layer_Push under a fractional Clip_Path
+	// do not leak red along the fractional clip edge.
+	{
+		tg: Clip_Target
+		clip_open(&tg, W, H)
+		defer clip_close(&tg)
+		s: Scene
+		scene_init(&s)
+		defer scene_destroy(&s)
+		id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+		clip_r := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {20.78, 0}, {20.78, 20.78}, {0, 20.78}})
+		full := scene_add_path(&s, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {24, 0}, {24, 24}, {0, 24}})
+		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
+		scene_draw(&s, Clip_Push{shape = Clip_Path{path = clip_r, transform = id}})
+		scene_draw(&s, Layer_Push{opacity = 1, isolated = true})
+		scene_draw(&s, Scene_Fill{path = full, transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}}))})
+		scene_draw(&s, Scene_Fill{path = full, transform = id, look = scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))})
+		scene_draw(&s, Layer_Pop{})
+		scene_draw(&s, Clip_Pop{})
+		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
+		renderer_flush(&tg.renderer, &tg.canvas)
+		edge := clip_px(&tg, 20, 10)
+		testing.expectf(t, edge.r == 0 && abs(edge.g - 0.78) * 255 <= 1, "multi-draw layer edge leaked red: %v", edge)
+	}
+}

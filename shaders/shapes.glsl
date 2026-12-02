@@ -15,10 +15,11 @@
 // eased edge; a hairline's width instead), and its scissor's pixels
 // (target pixels x0, y0, x1, y1: draws aren't scissored, so instances of
 // any scissor draw together), and its state row (state.x, a row of
-// `states`; the rest is padding). A state row is five vec4: the scissor's
+// `states`; the rest is padding). A state row is six vec4: the scissor's
 // matrix (rows 0-2 .xyz), extent and edge scale (row 3), the opacity (row
-// 4 .x) and the clip (row 0 .w; its cell in rows 1-2 .w and row 4 .yz). An
-// instance's motion (Shape_Motion), row for row with the instances: at
+// 4 .x), the clip (row 0 .w; its cell in rows 1-2 .w and row 4 .yz), and
+// the fractional axis-aligned unit-ramp scissor flag (row 4 .w) and device
+// pixel box [x0, y0, x1, y1] (row 5). An instance's motion (Shape_Motion), row for row with the instances: at
 // drawing coordinates p its velocity is velocity.xy * p.x + velocity.zw *
 // p.y + offset.xy, and offset.z its nearness (0: it writes no motion).
 #define WORD(i) ovg_push.shapes[i]
@@ -30,7 +31,7 @@ uint curves_word(uint i) { return WORD(i); }
 
 // The fragment's state row (set by each unit's main, with paint_index).
 uint state_index;
-vec4 S(int i) { return STATE_ROW(state_index * 5u + uint(i)); }
+vec4 S(int i) { return STATE_ROW(state_index * 6u + uint(i)); }
 
 float opacity() { return S(4).x; }
 

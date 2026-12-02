@@ -1,5 +1,6 @@
 package ovg
 
+import "core:math"
 import "core:mem"
 
 import cv "deps:ocurves"
@@ -166,20 +167,38 @@ NO_DRAW_STATE :: Draw_State {
 	opacity       = 1,
 }
 
-// The five vec4 the shape shaders read of a state row (shapes.glsl S()):
+// The six vec4 the shape shaders read of a state row (shapes.glsl S()):
 // the scissor's matrix in rows 0-2 (.xyz), its extent and scale in row 3,
-// the opacity in row 4 .x, and the clip in the spare lanes: row 0 .w 0
-// none, 1 its image's cell (rows 1-2 .w, row 4 .yz), -1 cut away whole.
-pack_draw_state :: proc "contextless" (d: Draw_State) -> (out: [5][4]f32) {
+// the opacity in row 4 .x, the clip in the spare lanes (row 0 .w 0 none,
+// 1 its image's cell in rows 1-2 .w and row 4 .yz, -1 cut away whole),
+// the fractional axis-aligned unit-ramp scissor flag in row 4 .w (1 when
+// active, 0 otherwise), and the scissor's device pixel box [x0, y0, x1, y1]
+// in row 5 when row 4 .w is non-zero.
+pack_draw_state :: proc "contextless" (d: Draw_State) -> (out: [6][4]f32) {
 	clipped: f32 = 0
 	if d.clip != 0 {
 		clipped = 1 if d.clip_cell[0] < d.clip_cell[2] && d.clip_cell[1] < d.clip_cell[3] else -1
+	}
+	frac_flag: f32 = 0
+	frac_box: [4]f32
+	if d.scissor_mat[1] == 0 && d.scissor_mat[4] == 0 && d.scissor_mat[0] != 0 && d.scissor_mat[5] != 0 {
+		sx, sy := abs(d.scissor_mat[0]), abs(d.scissor_mat[5])
+		if abs(d.scissor_scale[0] - 1 / sx) <= 1e-3 && abs(d.scissor_scale[1] - 1 / sy) <= 1e-3 {
+			cx, cy := -d.scissor_mat[8] / d.scissor_mat[0], -d.scissor_mat[9] / d.scissor_mat[5]
+			hx, hy := d.scissor_ext[0] / sx, d.scissor_ext[1] / sy
+			x0, y0, x1, y1 := cx - hx, cy - hy, cx + hx, cy + hy
+			if abs(x0 - math.round(x0)) > 1e-3 || abs(y0 - math.round(y0)) > 1e-3 || abs(x1 - math.round(x1)) > 1e-3 || abs(y1 - math.round(y1)) > 1e-3 {
+				frac_flag = 1
+				frac_box = {x0, y0, x1, y1}
+			}
+		}
 	}
 	out[0] = {d.scissor_mat[0], d.scissor_mat[1], d.scissor_mat[2], clipped}
 	out[1] = {d.scissor_mat[4], d.scissor_mat[5], d.scissor_mat[6], d.clip_cell[0]}
 	out[2] = {d.scissor_mat[8], d.scissor_mat[9], d.scissor_mat[10], d.clip_cell[1]}
 	out[3] = {d.scissor_ext[0], d.scissor_ext[1], d.scissor_scale[0], d.scissor_scale[1]}
-	out[4] = {d.opacity, d.clip_cell[2], d.clip_cell[3], 0}
+	out[4] = {d.opacity, d.clip_cell[2], d.clip_cell[3], frac_flag}
+	out[5] = frac_box
 	return
 }
 

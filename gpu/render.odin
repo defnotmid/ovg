@@ -121,6 +121,25 @@ Tables :: struct {
 	paints, states, instances, motions, quads, bytes: gpu.Gpu_Ptr,
 }
 
+// Conservative fractional-scissor edge bit check per shape instance.
+@(private = "file")
+shape_frac_bits :: proc "contextless" (si: ^vg.Shader_Instance, box: [4]f32) -> u32 {
+	lo_x, lo_y := si.bounds[0] - si.t[2], si.bounds[1] - si.t[3]
+	hi_x, hi_y := si.bounds[2] + si.t[2], si.bounds[3] + si.t[3]
+	c0_x := si.m[0] * lo_x + si.m[2] * lo_y + si.t[0]
+	c0_y := si.m[1] * lo_x + si.m[3] * lo_y + si.t[1]
+	ex_x, ex_y := si.m[0] * (hi_x - lo_x), si.m[1] * (hi_x - lo_x)
+	ey_x, ey_y := si.m[2] * (hi_y - lo_y), si.m[3] * (hi_y - lo_y)
+	qmin_x := min(c0_x, c0_x + ex_x, c0_x + ey_x, c0_x + ex_x + ey_x)
+	qmin_y := min(c0_y, c0_y + ex_y, c0_y + ey_y, c0_y + ex_y + ey_y)
+	qmax_x := max(c0_x, c0_x + ex_x, c0_x + ey_x, c0_x + ex_x + ey_x)
+	qmax_y := max(c0_y, c0_y + ex_y, c0_y + ey_y, c0_y + ex_y + ey_y)
+	if qmin_x - 1 >= box[0] && qmin_y - 1 >= box[1] && qmax_x + 1 <= box[2] && qmax_y + 1 <= box[3] {
+		return 16
+	}
+	return 24
+}
+
 @(private)
 gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store, frame: vg.Backend_Frame) {
 	// What this puts on the temp allocator goes when it returns.
@@ -173,7 +192,7 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 		}
 	}
 	at := [7]int{}
-	sizes := [6]int{paint_count * size_of([4]f32), state_count * size_of([5][4]f32), instance_count * size_of(vg.Shader_Instance), len(frame.motions) * size_of(vg.Shader_Motion), len(b.quad_rows) * size_of(Quad_Row), len(frame.bytes) + pad}
+	sizes := [6]int{paint_count * size_of([4]f32), state_count * size_of([6][4]f32), instance_count * size_of(vg.Shader_Instance), len(frame.motions) * size_of(vg.Shader_Motion), len(b.quad_rows) * size_of(Quad_Row), len(frame.bytes) + pad}
 	at[0] = mem.align_forward_int(s.staged, 16)
 	for n, i in sizes {
 		at[i + 1] = mem.align_forward_int(at[i] + n, 16)
@@ -188,15 +207,30 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 		copy(([^][5][4]f32)(rows)[:len(frame.paints)], frame.paints)
 		copy(rows[len(frame.paints) * 5:paint_count], b.quads[:])
 	}
-	states := ([^][5][4]f32)(raw_data(bytes[at[1]:]))
+	states := ([^][6][4]f32)(raw_data(bytes[at[1]:]))
+	resize(&b.state_frac, state_count)
 	states[0] = vg.pack_draw_state(vg.NO_DRAW_STATE)
+	b.state_frac[0] = {}
+	any_frac := false
 	for d, i in frame.draw_states {
-		states[i] = vg.pack_draw_state(d)
+		p := vg.pack_draw_state(d)
+		states[i] = p
+		active := p[4][3] != 0
+		b.state_frac[i] = {p[5], active}
+		if active {
+			any_frac = true
+		}
 	}
 	if instance_count > 0 {
 		out := ([^]vg.Shader_Instance)(raw_data(bytes[at[2]:]))
 		for inst, i in frame.shapes {
-			out[i] = vg.shader_instance(inst, frame.shape_words, b.shape_offsets[i], b.shape_clips[i])
+			si := vg.shader_instance(inst, frame.shape_words, b.shape_offsets[i], b.shape_clips[i])
+			if any_frac && inst.marker == .None && (si.data[2] & 0x7f800002) == 0 {
+				if sf := b.state_frac[inst.state]; sf.active {
+					si.data[2] |= shape_frac_bits(&si, sf.box)
+				}
+			}
+			out[i] = si
 		}
 		copy(out[len(frame.shapes):instance_count], b.groups[:])
 	}

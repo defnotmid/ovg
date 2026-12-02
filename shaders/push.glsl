@@ -82,7 +82,7 @@ push Shape_Draw {
     readonly vec4* paints;
     // The shape's words (curves.FORMAT), or a group's.
     readonly uint* shapes;
-    // The draws' states, five vec4 a row.
+    // The draws' states, six vec4 a row.
     readonly vec4* states;
     // Row for row with `instances`; read by the motion variants only.
     readonly Shape_Motion* motions;
@@ -94,7 +94,7 @@ push Shape_Draw {
     readonly vec4* paints;
     // The shape store's words (curves.FORMAT).
     readonly uint* shapes;
-    // The draws' states, five vec4 a row.
+    // The draws' states, six vec4 a row.
     readonly vec4* states;
     // Row for row with `instances`; read by the motion variants only.
     readonly Shape_Motion* motions;

@@ -42,10 +42,44 @@ void main() {
         int w = curves_winding(fdata.x, rc + (fuv.xy + fuv.zw) / 64.0);
         coverage = curves_fill_inside(w, shape_rule(fdata.z)) ? 1.0 : 0.0;
     } else {
+        vec2 sc_rc = rc;
 #ifdef SHAPE_BOX
-        coverage = curves_coverage(fdata.x, rc, vec2(abs(fuv.x), abs(fuv.w)), shape_rule(fdata.z));
+        vec2 sc_uv = vec2(abs(fuv.x), abs(fuv.w));
 #else
-        coverage = curves_coverage_affine(fdata.x, rc, fuv.xy, fuv.zw, shape_rule(fdata.z));
+        vec4 sc_uv = fuv;
+#endif
+#ifdef CPU
+        if (S(4).w != 0.0) {
+#else
+        if ((fdata.z & 8u) != 0u) {
+#endif
+            vec4 box = S(5);
+            vec2 p0 = fpos - 0.5;
+            vec2 p1 = fpos + 0.5;
+            if (!(p0.x >= box.x && p0.y >= box.y && p1.x <= box.z && p1.y <= box.w)) {
+                vec2 lo = max(p0, box.xy);
+                vec2 hi = min(p1, box.zw);
+                vec2 sw = max(vec2(0.0), hi - lo);
+                float sc_area = sw.x * sw.y;
+                if (sc_area < 1.0 / 510.0) {
+                    discard;
+                }
+                clipped *= sc_area;
+                if ((fdata.z & 4u) == 0u) {
+                    vec2 dpos = 0.5 * (lo + hi) - fpos;
+                    sc_rc = rc + dpos.x * RC_LINEAR.xy + dpos.y * RC_LINEAR.zw;
+#ifdef SHAPE_BOX
+                    sc_uv *= sw;
+#else
+                    sc_uv = vec4(fuv.xy * sw.x, fuv.zw * sw.y);
+#endif
+                }
+            }
+        }
+#ifdef SHAPE_BOX
+        coverage = curves_coverage(fdata.x, sc_rc, sc_uv, shape_rule(fdata.z));
+#else
+        coverage = curves_coverage_affine(fdata.x, sc_rc, sc_uv.xy, sc_uv.zw, shape_rule(fdata.z));
 #endif
     }
 #endif
@@ -57,7 +91,23 @@ void main() {
     if (coverage < 1.0 / 510.0) {
         discard;
     }
-    vec4 c = fill_color(shader_type(), fpos) * opacity() * (min(1.0, shape_ease(flags, coverage)) * scissor_mask(fpos));
+    vec4 c = fill_color(shader_type(), fpos);
+    float op = opacity();
+    float m = min(1.0, shape_ease(flags, coverage));
+#ifdef SHAPE_INSIDE
+    m *= scissor_mask(fpos);
+#else
+#ifdef CPU
+    if (S(4).w == 0.0 || shape_is_hairline(fdata.z) || (fdata.z & 2u) != 0u) {
+        m *= scissor_mask(fpos);
+    }
+#else
+    if ((flags & 16u) == 0u) {
+        m *= scissor_mask(fpos);
+    }
+#endif
+#endif
+    c = c * op * m;
     color = c;
 #ifdef MOTION
     motion = motion_over(fdata.w & 0x7fffffffu, fpos, c.a, vec4(0.0));

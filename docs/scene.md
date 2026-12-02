@@ -325,9 +325,11 @@ Structure is nesting in the draw list, not render targets:
   reuses one whose last reader has passed, so only the clips open at once
   hold memory. A clip that is an axis-aligned rectangle a pixel or more
   across (under none or another such) needs no image: it narrows its
-  draws' scissor, which ramps over one pixel there, so each pixel's
-  coverage is its overlap with the rectangle, exactly; inside a layer the
-  scissor is the draws' own, so the layer still starts unclipped. One that
+  draws' scissor, which on both backends integrates exact anti-aliased
+  fill coverage over `pixel ∩ scissor` rather than multiplying a second
+  ramp, while inside a layer the scissor is the draws' own (a single-draw
+  identity isolated layer is elided, and multi-draw layers still composite
+  once under the outer clip so overlapping draws do not conflate). One that
   covers whole everything drawn under it (exact containment by ocurves) is
   dropped, its draws reading its parent (and draws it split joined again).
 - **Layers** are a range of draws composited as one: opacity, a blend as a

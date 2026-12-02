@@ -1029,6 +1029,15 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			if v.blend.op != .Source_Over {
 				scene_bounded_begin(r, c, ls)
 			}
+			if v.isolated && v.opacity >= 1 && v.blend == {.Source_Over, .Normal} && v.mask == 0 && v.filter == 0 && v.blur == 0 && !r.alpha_pass {
+				pop_at := scene_matching_pop(s, k)
+				inner := Range{k + 1, pop_at - k - 1}
+				if scene_range_single_passthrough(s, inner) {
+					scene_record_range(r, c, ls, s, inner)
+					k = pop_at
+					continue
+				}
+			}
 			params := Layer_Params{opacity = v.opacity, blend = scene_mode(r, v.blend.mode)}
 			scene_mask_params(s, v.mask, &params)
 			fl: Filter
@@ -1112,6 +1121,38 @@ scene_push :: proc(r: ^Scene_Renderer, c: ^Canvas, inst: Shape_Instance, row: Pa
 	inst.paint = row.row
 	state := draw_state_row_at(c, r.alpha)
 	push_shape_in(c, {composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = row.image}, inst, state)
+}
+
+// Whether `rg` contains at most one plain fill or stroke (optionally inside
+// clips) with no nested layers, targets, masks, or backdrop-reading ops, so an
+// outer identity isolated layer composites identically when elided.
+@(private = "file")
+scene_range_single_passthrough :: proc "contextless" (s: ^Scene, rg: Range) -> bool {
+	draws := 0
+	for k in rg.start ..< rg.start + rg.count {
+		switch v in s.draws[k] {
+		case Scene_Fill:
+			if v.look.mask != 0 || v.look.blend.mode != .Normal || v.look.blend.op != .Source_Over {
+				return false
+			}
+			draws += 1
+			if draws > 1 {
+				return false
+			}
+		case Scene_Stroke:
+			if v.look.mask != 0 || v.look.blend.mode != .Normal || v.look.blend.op != .Source_Over {
+				return false
+			}
+			draws += 1
+			if draws > 1 {
+				return false
+			}
+		case Clip_Push, Clip_Pop:
+		case Scene_Glyphs, Scene_Markers, Scene_Clear, Layer_Push, Layer_Pop, Scene_Program, Scene_External, Scene_Image_Filter, Target_Push, Target_Pop, Scene_Backdrop_Blur:
+			return false
+		}
+	}
+	return true
 }
 
 // Scene fill `f` as an instance, its paint row named (its state row not

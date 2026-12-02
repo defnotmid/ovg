@@ -90,7 +90,7 @@ Software_Backend :: struct {
 	// The frame's paints, draw states and motions as the shaders read them.
 	// The frame's paint rows (Frame.paints), for one render.
 	paint_rows:  [][5][4]f32,
-	state_rows:  [dynamic][5][4]f32,
+	state_rows:  [dynamic][6][4]f32,
 	motion_rows: [dynamic]Shader_Motion,
 	// A run's groups (Cmd_Draw_Shapes.group), built before its bands: their
 	// grids and members' words, the members' rows and motions as the shaders
@@ -276,7 +276,7 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b.twin_at = make([dynamic]int, allocator)
 	b.velocity = make([dynamic][2]f32, allocator)
 	b.nearness = make([dynamic]f32, allocator)
-	b.state_rows = make([dynamic][5][4]f32, allocator)
+	b.state_rows = make([dynamic][6][4]f32, allocator)
 	b.motion_rows = make([dynamic]Shader_Motion, allocator)
 	b.group_words = make([dynamic]u32, allocator)
 	b.group_rows = make([dynamic]Shader_Instance, allocator)
@@ -1015,11 +1015,12 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_F
 							s := frame.shapes[i]
 							if !sw_can_blit_image(b, images, cmd, target, run.twin, i, s, frame.shape_words) {
 								fill_solid := s.hairline == 0 && s.marker == .None && s.widen == 0 && s.edge != .Aliased && sw_can_fill_solid(b, images, cmd, target, s)
-								if !fill_solid {
+								_, cuts := sw_scissor_cuts_box(&b.state_rows[s.state], sw_pixels(&r, b.bounds[i]))
+								if !fill_solid || cuts {
 									needs += {.Shape_Box if t[1] == 0 && t[2] == 0 else .Shape}
-									if s.hairline == 0 && s.marker == .None && s.widen == 0 {
-										needs += {.Shape_Inside}
-									}
+								}
+								if !fill_solid && s.hairline == 0 && s.marker == .None && s.widen == 0 {
+									needs += {.Shape_Inside}
 								}
 							}
 						}
@@ -1213,11 +1214,14 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 				continue
 			}
 			words := instance_words(inst, frame.shape_words)
-			if sw_fill_solid(lanes, &r, b, run.images, cmd, it.inst, inst, words, px, band) {
-				continue
-			}
 			if sw_blit_image(b, run.images, cmd, &r, it.inst, inst, words, px) {
 				continue
+			}
+			mid, cuts := sw_scissor_cuts_box(&b.state_rows[inst.state], px)
+			if !cuts {
+				if sw_fill_solid(lanes, &r, b, run.images, cmd, it.inst, inst, words, px, band) {
+					continue
+				}
 			}
 			// The shader reads a grid built for it, where there is one.
 			shader_words := words
@@ -1230,21 +1234,42 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 			spans := [4]oksl.Gpu_Span{paints, sw_table_span(SW_SPAN_SHAPES, shader_words), states, sw_table_span(SW_SPAN_MOTIONS, b.motion_rows[:])}
 			prog := b.programs[unit][motion]
 			push := sw_shape_push(transform_inverse(inst.transform), uv, data, inst.state, textures[:])
-			// A fill: its coverage accumulated from its pieces, and its paint
-			// shaded where it covers: at coverage 1, scaled by the pixel's (the
-			// paint's colour and motion are linear in it). An aliased fill's
-			// partly covered quads take the shader's winding test.
-			if !sw_coverage(lanes, b, it.inst, inst, words, px, band) {
+			if cuts && (mid[0] >= mid[2] || mid[1] >= mid[3]) {
 				sw_shade_rect(lanes, &r, prog, px, mem.ptr_to_bytes(&push), spans[:], textures[:])
 				continue
 			}
-			inside := b.programs[.Shape_Inside][motion]
-			sw_shade_quads(lanes, &r, inside, px, lanes.inside[:], mem.ptr_to_bytes(&push), spans[:], textures[:])
-			if inst.edge == .Aliased {
-				sw_shade_quads(lanes, &r, prog, px, lanes.edge[:], mem.ptr_to_bytes(&push), spans[:], textures[:])
-			} else {
-				cov := Sw_Coverage{lanes.cov[:], px.xy &~ 1, int(px[2] - (px[0] &~ 1) + 1) / 2 * 2 + 1, inst.edge == .Smooth}
-				sw_shade_quads(lanes, &r, inside, px, lanes.edge[:], mem.ptr_to_bytes(&push), spans[:], textures[:], cov)
+			box := mid if cuts else px
+			// A fill: its coverage accumulated from its pieces (or sw_fill_solid
+			// on the strict interior of a fractional scissor), and its paint
+			// shaded where it covers: at coverage 1, scaled by the pixel's (the
+			// paint's colour and motion are linear in it). An aliased fill's
+			// partly covered quads take the shader's winding test.
+			if !cuts || !sw_fill_solid(lanes, &r, b, run.images, cmd, it.inst, inst, words, box, band) {
+				if !sw_coverage(lanes, b, it.inst, inst, words, box, band) {
+					sw_shade_rect(lanes, &r, prog, box, mem.ptr_to_bytes(&push), spans[:], textures[:])
+				} else {
+					inside := b.programs[.Shape_Inside][motion]
+					sw_shade_quads(lanes, &r, inside, box, lanes.inside[:], mem.ptr_to_bytes(&push), spans[:], textures[:])
+					if inst.edge == .Aliased {
+						sw_shade_quads(lanes, &r, prog, box, lanes.edge[:], mem.ptr_to_bytes(&push), spans[:], textures[:])
+					} else {
+						cov := Sw_Coverage{lanes.cov[:], box.xy &~ 1, int(box[2] - (box[0] &~ 1) + 1) / 2 * 2 + 1, inst.edge == .Smooth}
+						sw_shade_quads(lanes, &r, inside, box, lanes.edge[:], mem.ptr_to_bytes(&push), spans[:], textures[:], cov)
+					}
+				}
+			}
+			if cuts {
+				strips := [4][4]i32{
+					{px[0], px[1], px[2], mid[1]},
+					{px[0], mid[3], px[2], px[3]},
+					{px[0], mid[1], mid[0], mid[3]},
+					{mid[2], mid[1], px[2], mid[3]},
+				}
+				for st in strips {
+					if st[0] < st[2] && st[1] < st[3] {
+						sw_shade_rect(lanes, &r, prog, st, mem.ptr_to_bytes(&push), spans[:], textures[:])
+					}
+				}
 			}
 		}
 	}
@@ -1984,7 +2009,8 @@ sw_build_pieces :: proc(run: ^Sw_Run, bands: int) {
 			// hairline's or a marker's coverage isn't its pieces' area, nor a
 			// widened footprint's a pixel's. A blitted image reads neither.
 			plain := inst.marker == .None && inst.hairline == 0
-			needs_grid := plain && (inst.widen != 0 || inst.edge == .Aliased) && !cv.has_grid(words)
+			_, cuts := sw_scissor_cuts_box(&b.state_rows[inst.state], {x0, y0, x1, y1})
+			needs_grid := plain && (inst.widen != 0 || inst.edge == .Aliased || cuts) && !cv.has_grid(words)
 			needs_pieces := plain && inst.widen == 0 && y0 < y1 && x0 < x1
 			if !needs_grid && !needs_pieces || sw_can_blit_image(b, run.images, cmd, run.target, run.twin, i, inst, frame.shape_words) {
 				continue
@@ -2298,7 +2324,7 @@ sw_blit_op :: proc "contextless" (blend: Composite_Operation_State) -> (op: Sw_B
 
 // Axis-aligned scissor bounds where the horizontal mask is 1 across `[x0, x0 + w)`.
 @(private = "file")
-sw_scissor_x :: proc "contextless" (sr: ^[5][4]f32, x0, w: int, is_copy: bool) -> (has_scissor: bool, in_x0, in_x1: int, alive: bool) {
+sw_scissor_x :: proc "contextless" (sr: ^[6][4]f32, x0, w: int, is_copy: bool) -> (has_scissor: bool, in_x0, in_x1: int, alive: bool) {
 	ax, bx, ex, sx := sr[0][0], sr[2][0], sr[3][0], sr[3][2]
 	ay, by := sr[1][1], sr[2][1]
 	has_scissor = ax != 0 || ay != 0 || bx != 0 || by != 0 || sr[3] != {1, 1, 1, 1}
@@ -2432,7 +2458,7 @@ sw_match_blit_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Com
 // flipped), and whether texels are straight (premultiplied as the shader's
 // apply_tt does) or read as luminance (`luminance_ok`).
 @(private = "file")
-sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[5][4]f32, sr: ^[5][4]f32, luminance_ok: bool) -> (tex: Sw_Texture, ox, oy: i32, flip, straight, luminance, ok: bool) {
+sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[5][4]f32, sr: ^[6][4]f32, luminance_ok: bool) -> (tex: Sw_Texture, ox, oy: i32, flip, straight, luminance, ok: bool) {
 	// A luminance read's tex_type picks its weights; an image's is 0 for
 	// premultiplied texels and 1 for straight ones. A bounded image is an
 	// image (sw_blit_image skips its transparent texels).
@@ -2770,6 +2796,53 @@ sw_solid_blend :: proc "contextless" (blend: Composite_Operation_State) -> (ok: 
 	return false, false
 }
 
+// Whether `sr` carries an active axis-aligned unit-ramp scissor with any
+// non-integer edge, returning its strict interior integer pixel box.
+@(private = "file")
+sw_scissor_frac_box :: proc "contextless" (sr: ^[6][4]f32) -> (box: [4]i32, frac: bool) {
+	if sr[0][1] != 0 || sr[1][0] != 0 || sr[0][0] == 0 || sr[1][1] == 0 {
+		return
+	}
+	if abs(sr[3][2] - 1 / abs(sr[0][0])) > 1e-3 || abs(sr[3][3] - 1 / abs(sr[1][1])) > 1e-3 {
+		return
+	}
+	cx, cy := -sr[2][0] / sr[0][0], -sr[2][1] / sr[1][1]
+	hx, hy := sr[3][0] / abs(sr[0][0]), sr[3][1] / abs(sr[1][1])
+	x0, y0, x1, y1 := cx - hx, cy - hy, cx + hx, cy + hy
+	for v in ([4]f32{x0, y0, x1, y1}) {
+		if abs(v - math.round(v)) > 1e-3 {
+			frac = true
+			break
+		}
+	}
+	if !frac {
+		return
+	}
+	box = {
+		i32(math.ceil(x0 - 1e-3)),
+		i32(math.ceil(y0 - 1e-3)),
+		i32(math.floor(x1 + 1e-3)),
+		i32(math.floor(y1 + 1e-3)),
+	}
+	return box, true
+}
+
+// Clips `px` to the interior integer pixel box of a fractional scissor;
+// `cuts` is true when any pixel in `px` lies on a fractional scissor edge.
+@(private = "file")
+sw_scissor_cuts_box :: proc "contextless" (sr: ^[6][4]f32, px: [4]i32) -> (inner: [4]i32, cuts: bool) {
+	box, frac := sw_scissor_frac_box(sr)
+	if !frac || (px[0] >= box[0] && px[1] >= box[1] && px[2] <= box[2] && px[3] <= box[3]) {
+		return px, false
+	}
+	mx0 := clamp(box[0], px[0], px[2])
+	my0 := clamp(box[1], px[1], px[3])
+	mx1 := clamp(box[2], mx0, px[2])
+	my1 := clamp(box[3], my0, px[3])
+	return {mx0, my0, mx1, my1}, true
+}
+
+// Fast path selector for solid/texel-mapped fills.
 @(private = "file")
 sw_can_fill_solid :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, target: Sw_Target, inst: Shape_Instance) -> bool {
 	if b.no_fast_paths || target.format != .RGBA8 || target.pixels == nil {
@@ -3418,6 +3491,9 @@ sw_glyph_assign :: proc(b: ^Software_Backend, frame: Backend_Frame, cmd: Command
 		return false
 	}
 	bb := b.bounds[i]
+	if _, cuts := sw_scissor_cuts_box(sr, {i32(math.floor(bb.minx)), i32(math.floor(bb.miny)), i32(math.ceil(bb.maxx)), i32(math.ceil(bb.maxy))}); cuts {
+		return false
+	}
 	if (bb.maxx - bb.minx + 2) * (bb.maxy - bb.miny + 2) > SW_GLYPH_MAX_AREA {
 		return false
 	}
@@ -3585,7 +3661,7 @@ sw_grow :: proc(a: ^[dynamic]$T, n: int) {
 // axis-aligned scissor's pixels whose centres the scissor mask leaves
 // above 0 (shape.frag's scissor_mask).
 @(private = "file")
-sw_scissor_cut :: proc "contextless" (sr: ^[5][4]f32, bb: Bounds) -> Bounds {
+sw_scissor_cut :: proc "contextless" (sr: ^[6][4]f32, bb: Bounds) -> Bounds {
 	bb := bb
 	if sr[0][3] < 0 {
 		bb.maxx, bb.maxy = bb.minx, bb.miny

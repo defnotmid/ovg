@@ -128,6 +128,12 @@ Retired :: struct {
 	after:   gpu.Timeline,
 }
 
+@(private)
+State_Frac :: struct {
+	box:    [4]f32,
+	active: bool,
+}
+
 Gpu_Backend :: struct {
 	allocator:        mem.Allocator,
 	device:           ^gpu.Device,
@@ -188,6 +194,7 @@ Gpu_Backend :: struct {
 	// its scissor's pixels (target pixels x0, y0, x1, y1).
 	shape_offsets:    [dynamic]u32,
 	shape_clips:      [dynamic][4]f32,
+	state_frac:       [dynamic]State_Frac,
 	// The frame's own words as the shader reads them (store_place).
 	frame_words:      [dynamic]u32,
 	frame_at:         [dynamic]u32,
@@ -243,6 +250,7 @@ init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.al
 		rows          = make([dynamic]Row, allocator),
 		shape_offsets = make([dynamic]u32, allocator),
 		shape_clips   = make([dynamic][4]f32, allocator),
+		state_frac    = make([dynamic]State_Frac, allocator),
 		frame_words   = make([dynamic]u32, allocator),
 		frame_at      = make([dynamic]u32, allocator),
 		frame_order   = make([dynamic][2]u32, allocator),
@@ -336,6 +344,7 @@ destroy :: proc(b: ^Gpu_Backend) {
 	delete(b.pass_reads)
 	delete(b.shape_offsets)
 	delete(b.shape_clips)
+	delete(b.state_frac)
 	delete(b.frame_words)
 	delete(b.frame_at)
 	delete(b.frame_order)
