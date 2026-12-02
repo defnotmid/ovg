@@ -616,9 +616,9 @@ svg.draw(&c, &r, &doc, &text, vg.transform_scaling(w / doc.width, h / doc.height
   whole document or one element's subtree, under its transforms, text with
   a layout) to a `Path`, returning the fill rule (and whether shapes mix
   rules); strokes, images, clips, masks and filters are ignored.
-- Unsupported (warned in `doc.warnings`): tref, textLength, markers, feImage
+- Unsupported (warned in `doc.warnings`): tref, textLength, feImage
   referencing an element (images work), CSS filter functions, BackgroundImage inputs, DTD entities,
-  WebP and svgz images, `context-fill`. Strokes under non-uniform scale or
+  WebP and svgz images, `text-decoration`. Strokes under non-uniform scale or
   skew are expanded in device space (uniform width), images sample bilinear
   (resvg: bicubic).
 - `tools/svg_suite` checks it against the resvg test suite: `run.sh` renders

@@ -61,19 +61,15 @@ Prop :: enum u8 {
 	Color_Interpolation_Filters,
 	Transform,
 	Marker,
+	Marker_Start,
+	Marker_Mid,
+	Marker_End,
 	Text_Decoration,
 	Paint_Order,
 }
 
 @(private)
 Decls :: [Prop]string
-
-// Other names of a property (props holds each one's main name).
-@(private)
-PROP_ALIASES :: [?]struct {
-	name: string,
-	prop: Prop,
-}{{"marker-start", .Marker}, {"marker-mid", .Marker}, {"marker-end", .Marker}}
 
 // The property named `name`.
 @(private)
@@ -83,12 +79,30 @@ prop_from_name :: proc(name: string) -> (Prop, bool) {
 			return prop, true
 		}
 	}
-	for alias in PROP_ALIASES {
-		if alias.name == name {
-			return alias.prop, true
+	return {}, false
+}
+
+// Records a CSS declaration into `d`, expanding the `marker` shorthand
+// into its three longhands so declaration order and `!important` match.
+@(private)
+set_decl :: proc(d: ^Decls, important_prop: ^[Prop]bool, prop: Prop, value: string, important: bool) {
+	if prop == .Marker {
+		for p in ([3]Prop{.Marker_Start, .Marker_Mid, .Marker_End}) {
+			if important || !important_prop[p] {
+				d[p] = value
+				if important {
+					important_prop[p] = true
+				}
+			}
+		}
+		return
+	}
+	if important || !important_prop[prop] {
+		d[prop] = value
+		if important {
+			important_prop[prop] = true
 		}
 	}
-	return {}, false
 }
 
 @(private)
@@ -130,12 +144,7 @@ apply_style_attr :: proc(d: ^Decls, important_prop: ^[Prop]bool, style: string, 
 			important = true
 		}
 		if p, ok := prop_from_name(name); ok {
-			if important || !important_prop[p] {
-				d[p] = value
-				if important {
-					important_prop[p] = true
-				}
-			}
+			set_decl(d, important_prop, p, value, important)
 		}
 	}
 }

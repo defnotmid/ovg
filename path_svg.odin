@@ -2,16 +2,58 @@ package ovg
 
 import "core:math"
 
+// Subpath and segment records extracted from SVG path `d` syntax for markers.
+Svg_Path_Subpath :: struct {
+	start:     Vec2,
+	seg_start: u32,
+	seg_count: u32,
+	closed:    bool,
+}
+
+Svg_Path_Seg :: struct {
+	end:     Vec2,
+	t_start: Vec2,
+	t_end:   Vec2,
+}
+
 // Appends SVG path data (`d` attribute syntax: M L H V C S Q T A Z, absolute
 // and relative) to `p`. Returns false at the first malformed command; what
 // was parsed so far stays in the path.
 path_svg :: proc(p: ^Path, d: string) -> bool {
+	return path_svg_run(p, d, nil, nil, true, false)
+}
+
+// Appends SVG path data `d` to `p` and extracts SVG 2 marker subpaths and
+// curve segments (keeping each A/a as one segment with analytical tangents).
+path_svg_with_segments :: proc(p: ^Path, d: string, subs: ^[dynamic]Svg_Path_Subpath, segs: ^[dynamic]Svg_Path_Seg) -> bool {
+	return path_svg_run(p, d, subs, segs, true, true)
+}
+
+@(private = "file")
+path_svg_emit_seg :: proc(subs: ^[dynamic]Svg_Path_Subpath, segs: ^[dynamic]Svg_Path_Seg, sub_idx: int, end, t_start, t_end: Vec2) {
+	if sub_idx < 0 {
+		return
+	}
+	append(segs, Svg_Path_Seg{end = end, t_start = t_start, t_end = t_end})
+	subs[sub_idx].seg_count += 1
+}
+
+@(private = "file")
+path_svg_run :: proc(p: ^Path, d: string, subs: ^[dynamic]Svg_Path_Subpath, segs: ^[dynamic]Svg_Path_Seg, $BUILD_PATH, $EXTRACT_SEGS: bool) -> bool {
+	when !BUILD_PATH {
+		_ = p
+	}
+	when !EXTRACT_SEGS {
+		_ = subs
+		_ = segs
+	}
 	s := Path_Scanner{src = d}
 	cur, start, last_ctrl: Vec2
 	prev_cmd: u8
 	cmd: u8
-	// The last command was Z: a drawing command opens a new subpath at the
-	// start point (SVG), not a continuation of the closed one.
+	sub_idx := -1
+	// The last command was Z: the next non-moveto command opens a new subpath
+	// at the closed subpath's initial point (SVG 2 paths.html 9.3.4).
 	closed := false
 	for {
 		skip_separators(&s)
@@ -32,34 +74,74 @@ path_svg :: proc(p: ^Path, d: string) -> bool {
 		}
 		rel := cmd >= 'a'
 		base := cur if rel else Vec2{}
-		if closed && cmd != 'M' && cmd != 'm' && cmd != 'Z' && cmd != 'z' {
-			path_move_to(p, cur.x, cur.y)
+		if closed && cmd != 'M' && cmd != 'm' {
+			when BUILD_PATH {
+				if cmd != 'Z' && cmd != 'z' {
+					path_move_to(p, cur.x, cur.y)
+				}
+			}
+			when EXTRACT_SEGS {
+				append(subs, Svg_Path_Subpath{start = cur, seg_start = u32(len(segs^))})
+				sub_idx = len(subs^) - 1
+			}
 		}
 		closed = false
+		prev := cur
 
 		switch cmd {
 		case 'M', 'm':
 			pt := read_point(&s) or_return
 			cur = base + pt
 			start = cur
-			path_move_to(p, cur.x, cur.y)
+			when BUILD_PATH {
+				path_move_to(p, cur.x, cur.y)
+			}
+			when EXTRACT_SEGS {
+				append(subs, Svg_Path_Subpath{start = cur, seg_start = u32(len(segs^))})
+				sub_idx = len(subs^) - 1
+			}
 		case 'L', 'l':
 			pt := read_point(&s) or_return
 			cur = base + pt
-			path_line_to(p, cur.x, cur.y)
+			when BUILD_PATH {
+				path_line_to(p, cur.x, cur.y)
+			}
+			when EXTRACT_SEGS {
+				dvec := cur - prev
+				path_svg_emit_seg(subs, segs, sub_idx, cur, dvec, dvec)
+			}
 		case 'H', 'h':
 			x := read_number(&s) or_return
 			cur.x = cur.x + x if rel else x
-			path_line_to(p, cur.x, cur.y)
+			when BUILD_PATH {
+				path_line_to(p, cur.x, cur.y)
+			}
+			when EXTRACT_SEGS {
+				dvec := cur - prev
+				path_svg_emit_seg(subs, segs, sub_idx, cur, dvec, dvec)
+			}
 		case 'V', 'v':
 			y := read_number(&s) or_return
 			cur.y = cur.y + y if rel else y
-			path_line_to(p, cur.x, cur.y)
+			when BUILD_PATH {
+				path_line_to(p, cur.x, cur.y)
+			}
+			when EXTRACT_SEGS {
+				dvec := cur - prev
+				path_svg_emit_seg(subs, segs, sub_idx, cur, dvec, dvec)
+			}
 		case 'C', 'c':
 			c1 := base + (read_point(&s) or_return)
 			c2 := base + (read_point(&s) or_return)
 			end := base + (read_point(&s) or_return)
-			path_bezier_to(p, c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+			when BUILD_PATH {
+				path_bezier_to(p, c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+			}
+			when EXTRACT_SEGS {
+				ts := c1 - prev if c1 != prev else (c2 - prev if c2 != prev else end - prev)
+				te := end - c2 if c2 != end else (end - c1 if c1 != end else end - prev)
+				path_svg_emit_seg(subs, segs, sub_idx, end, ts, te)
+			}
 			last_ctrl = c2
 			cur = end
 		case 'S', 's':
@@ -69,13 +151,27 @@ path_svg :: proc(p: ^Path, d: string) -> bool {
 			}
 			c2 := base + (read_point(&s) or_return)
 			end := base + (read_point(&s) or_return)
-			path_bezier_to(p, c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+			when BUILD_PATH {
+				path_bezier_to(p, c1.x, c1.y, c2.x, c2.y, end.x, end.y)
+			}
+			when EXTRACT_SEGS {
+				ts := c1 - prev if c1 != prev else (c2 - prev if c2 != prev else end - prev)
+				te := end - c2 if c2 != end else (end - c1 if c1 != end else end - prev)
+				path_svg_emit_seg(subs, segs, sub_idx, end, ts, te)
+			}
 			last_ctrl = c2
 			cur = end
 		case 'Q', 'q':
 			c := base + (read_point(&s) or_return)
 			end := base + (read_point(&s) or_return)
-			path_quad_to(p, c.x, c.y, end.x, end.y)
+			when BUILD_PATH {
+				path_quad_to(p, c.x, c.y, end.x, end.y)
+			}
+			when EXTRACT_SEGS {
+				ts := c - prev if c != prev else end - prev
+				te := end - c if c != end else end - prev
+				path_svg_emit_seg(subs, segs, sub_idx, end, ts, te)
+			}
 			last_ctrl = c
 			cur = end
 		case 'T', 't':
@@ -84,7 +180,14 @@ path_svg :: proc(p: ^Path, d: string) -> bool {
 				c = cur * 2 - last_ctrl
 			}
 			end := base + (read_point(&s) or_return)
-			path_quad_to(p, c.x, c.y, end.x, end.y)
+			when BUILD_PATH {
+				path_quad_to(p, c.x, c.y, end.x, end.y)
+			}
+			when EXTRACT_SEGS {
+				ts := c - prev if c != prev else end - prev
+				te := end - c if c != end else end - prev
+				path_svg_emit_seg(subs, segs, sub_idx, end, ts, te)
+			}
 			last_ctrl = c
 			cur = end
 		case 'A', 'a':
@@ -94,10 +197,19 @@ path_svg :: proc(p: ^Path, d: string) -> bool {
 			large := read_flag(&s) or_return
 			sweep := read_flag(&s) or_return
 			end := base + (read_point(&s) or_return)
-			svg_arc(p, cur, end, rx, ry, rot, large, sweep)
+			svg_arc(p, prev, end, rx, ry, rot, large, sweep, subs, segs, sub_idx, BUILD_PATH, EXTRACT_SEGS)
 			cur = end
 		case 'Z', 'z':
-			path_close(p)
+			when BUILD_PATH {
+				path_close(p)
+			}
+			when EXTRACT_SEGS {
+				if sub_idx >= 0 {
+					subs[sub_idx].closed = true
+					dvec := start - prev
+					path_svg_emit_seg(subs, segs, sub_idx, start, dvec, dvec)
+				}
+			}
 			cur = start
 			closed = true
 		case:
@@ -298,13 +410,36 @@ parse_f32 :: proc(str: string) -> f32 {
 // Endpoint-parameterized elliptical arc (SVG implementation notes, F.6),
 // approximated with cubic beziers of at most 90 degrees each.
 @(private = "file")
-svg_arc :: proc(p: ^Path, from, to: Vec2, rx_in, ry_in, rotation: f32, large, sweep: bool) {
+svg_arc :: proc(
+	p: ^Path,
+	from, to: Vec2,
+	rx_in, ry_in, rotation: f32,
+	large, sweep: bool,
+	subs: ^[dynamic]Svg_Path_Subpath,
+	segs: ^[dynamic]Svg_Path_Seg,
+	sub_idx: int,
+	$BUILD_PATH, $EXTRACT_SEGS: bool,
+) {
+	when !BUILD_PATH {
+		_ = p
+	}
+	when !EXTRACT_SEGS {
+		_ = subs
+		_ = segs
+		_ = sub_idx
+	}
 	if from == to {
 		return
 	}
 	rx, ry := abs(rx_in), abs(ry_in)
 	if rx == 0 || ry == 0 {
-		path_line_to(p, to.x, to.y)
+		when BUILD_PATH {
+			path_line_to(p, to.x, to.y)
+		}
+		when EXTRACT_SEGS {
+			dvec := to - from
+			path_svg_emit_seg(subs, segs, sub_idx, to, dvec, dvec)
+		}
 		return
 	}
 	phi := rotation * math.RAD_PER_DEG
@@ -328,8 +463,6 @@ svg_arc :: proc(p: ^Path, from, to: Vec2, rx_in, ry_in, rotation: f32, large, sw
 	}
 	cxp := coef * rx * y1 / ry
 	cyp := -coef * ry * x1 / rx
-	mid := (from + to) * 0.5
-	c := Vec2{cp * cxp - sp * cyp + mid.x, sp * cxp + cp * cyp + mid.y}
 
 	vec_angle :: proc(u, v: Vec2) -> f32 {
 		a := math.atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y)
@@ -345,28 +478,40 @@ svg_arc :: proc(p: ^Path, from, to: Vec2, rx_in, ry_in, rotation: f32, large, sw
 		delta += math.TAU
 	}
 
-	segments := max(int(math.ceil(abs(delta) / (math.PI / 2))), 1)
-	step := delta / f32(segments)
-	k := 4.0 / 3.0 * math.tan(step / 4)
-	point :: proc(c: Vec2, rx, ry, cp, sp, a: f32) -> Vec2 {
-		x, y := rx * math.cos(a), ry * math.sin(a)
-		return {c.x + cp * x - sp * y, c.y + sp * x + cp * y}
-	}
 	deriv :: proc(rx, ry, cp, sp, a: f32) -> Vec2 {
 		x, y := -rx * math.sin(a), ry * math.cos(a)
 		return {cp * x - sp * y, sp * x + cp * y}
 	}
-	a0 := theta
-	for i in 0 ..< segments {
-		a1 := a0 + step
-		p0 := point(c, rx, ry, cp, sp, a0)
-		p3 := point(c, rx, ry, cp, sp, a1)
-		if i == segments - 1 {
-			p3 = to
+	when EXTRACT_SEGS {
+		dir: f32 = 1 if delta >= 0 else -1
+		ts := deriv(rx, ry, cp, sp, theta) * dir
+		te := deriv(rx, ry, cp, sp, theta + delta) * dir
+		path_svg_emit_seg(subs, segs, sub_idx, to, ts, te)
+	}
+	when !BUILD_PATH {
+		return
+	} else {
+		mid := (from + to) * 0.5
+		c := Vec2{cp * cxp - sp * cyp + mid.x, sp * cxp + cp * cyp + mid.y}
+		segments := max(int(math.ceil(abs(delta) / (math.PI / 2))), 1)
+		step := delta / f32(segments)
+		k := 4.0 / 3.0 * math.tan(step / 4)
+		point :: proc(c: Vec2, rx, ry, cp, sp, a: f32) -> Vec2 {
+			x, y := rx * math.cos(a), ry * math.sin(a)
+			return {c.x + cp * x - sp * y, c.y + sp * x + cp * y}
 		}
-		c1 := p0 + deriv(rx, ry, cp, sp, a0) * k
-		c2 := p3 - deriv(rx, ry, cp, sp, a1) * k
-		path_bezier_to(p, c1.x, c1.y, c2.x, c2.y, p3.x, p3.y)
-		a0 = a1
+		a0 := theta
+		for i in 0 ..< segments {
+			a1 := a0 + step
+			p0 := point(c, rx, ry, cp, sp, a0)
+			p3 := point(c, rx, ry, cp, sp, a1)
+			if i == segments - 1 {
+				p3 = to
+			}
+			c1 := p0 + deriv(rx, ry, cp, sp, a0) * k
+			c2 := p3 - deriv(rx, ry, cp, sp, a1) * k
+			path_bezier_to(p, c1.x, c1.y, c2.x, c2.y, p3.x, p3.y)
+			a0 = a1
+		}
 	}
 }

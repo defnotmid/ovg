@@ -5,6 +5,7 @@ import "core:encoding/base64"
 import "core:encoding/xml"
 import "core:fmt"
 import "core:math"
+import "core:math/linalg"
 import "core:mem"
 import "core:mem/virtual"
 import "core:slice"
@@ -12,6 +13,7 @@ import "core:strings"
 import "core:sync"
 
 import vg ".."
+import cv "deps:ocurves"
 
 // SVG import: `parse` turns SVG markup into a `Document`, a
 // render-ready, data-oriented copy (like usvg's tree): a `<use>` draws
@@ -24,12 +26,14 @@ import vg ".."
 //
 // Supported: svg (nested, viewBox, preserveAspectRatio), g, a, switch, use
 // (elements, symbols, nested svg), path, rect, circle, ellipse, line,
-// polyline, polygon, text / tspan (x, y, dx, dy, font properties,
+// polyline, polygon, marker (orient, markerUnits, refX/refY, viewBox,
+// overflow), text / tspan (x, y, dx, dy, font properties,
 // text-anchor, dominant-baseline, letter-spacing), image (data: URIs,
 // other hrefs through `Parse_Options.load_file`; raster or SVG), linearGradient,
 // radialGradient (fx, fy, fr), pattern, clipPath, mask, filter (every SVG
 // 1.1 primitive; feImage of images, not elements),
-// opacity, fill / stroke properties with dashes, visibility, display,
+// opacity, fill / stroke properties with dashes, context-fill, context-stroke,
+// paint-order, visibility, display,
 // mix-blend-mode, isolation, shape-rendering. Anything else is skipped with
 // a warning in `Document.warnings`.
 
@@ -73,8 +77,8 @@ Node_Flags :: bit_set[Node_Flag;u8]
 // content).
 Node :: struct {
 	kind:        Node_Kind,
-	flags:       Node_Flags,
 	blend:       vg.Blend_Mode,
+	flags:       Node_Flags,
 	parent:      i32,
 	first_child: i32,
 	last_child:  i32,
@@ -88,6 +92,8 @@ Node :: struct {
 	clip:        i32,
 	mask:        i32,
 	filter:      i32,
+	// Into `Document.use_paints` when this `<use>` supplies context paint, or -1.
+	use_paint:   i32,
 	opacity:     f32,
 	// Local to parent coordinates.
 	transform:   vg.Transform2D,
@@ -102,6 +108,8 @@ Paint_Kind :: enum u8 {
 	Color,
 	// `server` indexes `Document.servers`.
 	Server,
+	Context_Fill,
+	Context_Stroke,
 }
 
 Paint :: struct {
@@ -110,8 +118,20 @@ Paint :: struct {
 	color:  vg.Color,
 }
 
+Paint_Layer :: enum u8 {
+	Fill,
+	Stroke,
+	Markers,
+}
+
+Paint_Order :: [3]Paint_Layer
+
+DEFAULT_PAINT_ORDER :: Paint_Order{.Fill, .Stroke, .Markers}
+
 Style :: struct {
 	fill:           Paint,
+	// Computed stroke paint (kept even when stroke_width <= 0 so `context-stroke`
+	// can read it; strokes draw only when stroke_width > 0).
 	stroke:         Paint,
 	fill_opacity:   f32,
 	stroke_opacity: f32,
@@ -123,6 +143,7 @@ Style :: struct {
 	fill_rule:      vg.Fill_Rule,
 	cap:            vg.Line_Cap,
 	join:           vg.Line_Join,
+	paint_order:    Paint_Order,
 }
 
 Shape :: struct {
@@ -131,10 +152,55 @@ Shape :: struct {
 	style:       Style,
 	// SVG pathLength (dash units), 0 for none.
 	path_length: f32,
+	// Into `Document.marker_instances`.
+	markers:     vg.Range,
 	// The path and its stroke (stroke.odin) as shapes, filled by coverage
 	// (no words when empty).
 	fill:        vg.Shape,
 	stroke:      vg.Shape,
+}
+
+Marker_Units :: enum u8 {
+	Stroke_Width,
+	User_Space_On_Use,
+}
+
+Marker_Orient_Kind :: enum u8 {
+	Angle,
+	Auto,
+	Auto_Start_Reverse,
+}
+
+Marker_Orient :: struct {
+	kind:  Marker_Orient_Kind,
+	angle: f32,
+}
+
+@(private)
+Marker_Def :: struct {
+	content:          i32,
+	units:            Marker_Units,
+	width, height:    f32,
+	ref_x, ref_y:     f32,
+	has_view_box:     bool,
+	view_box:         vg.Rect,
+	aspect:           Aspect,
+	orient:           Marker_Orient,
+	overflow_visible: bool,
+}
+
+Marker_Instance :: struct {
+	transform: vg.Transform2D,
+	clip_rect: vg.Rect,
+	content:   i32,
+	clip:      bool,
+}
+
+// A `<use>` node's computed fill and stroke, resolved at draw time into
+// `Paint_Context` for descendants using `context-fill` / `context-stroke`.
+Use_Paint :: struct {
+	fill:   Paint,
+	stroke: Paint,
 }
 
 Text :: struct {
@@ -312,9 +378,11 @@ Document :: struct {
 	bitmaps:       [dynamic]vg.Bitmap,
 	servers:       [dynamic]Server,
 	stops:         [dynamic]vg.Gradient_Stop,
-	clips:         [dynamic]Clip,
-	masks:         [dynamic]Mask,
-	filters:       [dynamic]Filter,
+	clips:            [dynamic]Clip,
+	masks:            [dynamic]Mask,
+	marker_instances: [dynamic]Marker_Instance,
+	use_paints:       [dynamic]Use_Paint,
+	filters:          [dynamic]Filter,
 	filter_prims:  [dynamic]vg.Filter_Primitive,
 	filter_refs:   [dynamic]vg.Filter_Ref,
 	filter_subs:   [dynamic]Subregion,
@@ -401,6 +469,8 @@ destroy :: proc(doc: ^Document) {
 	delete(doc.stops)
 	delete(doc.clips)
 	delete(doc.masks)
+	delete(doc.marker_instances)
+	delete(doc.use_paints)
 	delete(doc.filters)
 	delete(doc.filter_prims)
 	delete(doc.filter_refs)
@@ -657,8 +727,13 @@ parser_open :: proc(p: ^Parser, doc: ^Document, data: []u8, opts: Parse_Options,
 	p.use_def_of = make([]i32, len(x.elements), tmp)
 	slice.fill(p.use_def_of, -1)
 	p.use_defs = make([dynamic]Use_Def, tmp)
-	p.use_stack = make([dynamic]u32, tmp)
+	p.use_stack = make([dynamic]Use_Frame, tmp)
 	p.viewports = make([dynamic]vg.Vec2, tmp)
+	p.markers = make([dynamic]Marker_Def, tmp)
+	p.def_cycle_min = max(int)
+	p.marker_subs = make([dynamic]vg.Svg_Path_Subpath, tmp)
+	p.marker_segs = make([dynamic]vg.Svg_Path_Seg, tmp)
+	p.marker_verts = make([dynamic]Marker_Vert, tmp)
 	p.sheet.rules = make([dynamic]Css_Rule, tmp)
 	p.sheet.decls = make([dynamic]Css_Decl, tmp)
 	// Ids and stylesheets first: references may point forward.
@@ -750,7 +825,7 @@ Parser :: struct {
 	bitmap_of:   map[string]i32,
 	// Shared with nested SVG images' parsers.
 	warned:      ^map[string]bool,
-	use_stack:   [dynamic]u32,
+	use_stack:   [dynamic]Use_Frame,
 	// SVG images nested inside this one.
 	image_depth: int,
 	// Width and height that percentages refer to.
@@ -771,6 +846,28 @@ Parser :: struct {
 	use_target:  []bool,
 	use_def_of:  []i32,
 	use_defs:    [dynamic]Use_Def,
+	// Parse-time marker definitions; Tarjan-style cycle depth tracking for
+	// markers and <use>; context-paint tracking inside active <use> targets.
+	markers:            [dynamic]Marker_Def,
+	def_depth:          int,
+	def_cycle_min:      int,
+	uses_context_paint: bool,
+	// Scratch buffers for marker placement (watermark-indexed for nested markers).
+	marker_subs:  [dynamic]vg.Svg_Path_Subpath,
+	marker_segs:  [dynamic]vg.Svg_Path_Seg,
+	marker_verts: [dynamic]Marker_Vert,
+}
+
+@(private)
+Use_Frame :: struct {
+	el:    u32,
+	depth: int,
+}
+
+@(private)
+Marker_Vert :: struct {
+	pos:   vg.Vec2,
+	angle: f32,
 }
 
 // What a <use> can draw by reference instead of a copy: the node an element
@@ -780,13 +877,14 @@ Parser :: struct {
 // depth) still counts against the limits, as copies did.
 @(private)
 Use_Def :: struct {
-	el:       u32,
-	style:    Computed,
-	viewport: vg.Vec2,
-	node:     i32,
-	elements: int,
-	depth:    int,
-	next:     i32,
+	el:                 u32,
+	style:              Computed,
+	viewport:           vg.Vec2,
+	node:               i32,
+	elements:           int,
+	depth:              int,
+	next:               i32,
+	uses_context_paint: bool,
 }
 
 // The computed style of an element (CSS cascade and inheritance resolved).
@@ -833,6 +931,10 @@ Computed :: struct {
 	// fill / stroke is currentColor: it follows `color` where used.
 	fill_current:     bool,
 	stroke_current:   bool,
+	marker_start:     string,
+	marker_mid:       string,
+	marker_end:       string,
+	paint_order:      Paint_Order,
 	// Not inherited.
 	opacity:          f32,
 	display_none:     bool,
@@ -885,6 +987,8 @@ initial_style :: proc() -> Computed {
 		flood_color = vg.BLACK,
 		lighting_color = vg.WHITE,
 		flood_opacity = 1,
+		overflow_visible = true,
+		paint_order = DEFAULT_PAINT_ORDER,
 		cap = .Butt,
 		join = .Miter,
 	}
@@ -1092,9 +1196,9 @@ collect_decls :: proc(p: ^Parser, el: u32, d: ^Decls) {
 		switch a.key {
 		case "style":
 			style = a.val
-		case "transform", "mix-blend-mode", "isolation":
-		// The element's transform, not the CSS property; blending and
-		// isolation are CSS only.
+		case "transform", "mix-blend-mode", "isolation", "marker":
+		// CSS-only properties, not presentation attributes (transform on
+		// elements has SVG syntax, not CSS).
 		case:
 			if prop, ok := prop_from_name(a.key); ok {
 				d[prop] = strings.trim_space(a.val)
@@ -1106,12 +1210,7 @@ collect_decls :: proc(p: ^Parser, el: u32, d: ^Decls) {
 		for &r in p.sheet.rules {
 			if css_matches(&r.selector, p.x, el, p.budget) {
 				for dc in p.sheet.decls[r.decls.start:][:r.decls.count] {
-					if dc.important || !important_prop[dc.prop] {
-						d[dc.prop] = dc.value
-						if dc.important {
-							important_prop[dc.prop] = true
-						}
-					}
+					set_decl(d, &important_prop, dc.prop, dc.value, dc.important)
 				}
 			}
 		}
@@ -1133,6 +1232,12 @@ compute_style :: proc(p: ^Parser, el: u32, parent: ^Computed) -> Computed {
 	}
 	st.baseline_set = false
 	e := &p.x.elements[el]
+	if el != 0 {
+		switch local_name(e.ident) {
+		case "svg", "symbol", "marker", "pattern":
+			st.overflow_visible = false
+		}
+	}
 	if sp, ok := attr(e, "xml:space"); ok {
 		st.preserve_space = sp == "preserve"
 	}
@@ -1384,7 +1489,12 @@ props := [Prop]Prop_Info {
 			st.crisp = v == "crispEdges" || v == "optimizeSpeed"
 		}, proc(st, from: ^Computed) {st.crisp = from.crisp}},
 	.Overflow = {"overflow", false, proc(p: ^Parser, st, parent: ^Computed, v: string) {
-			st.overflow_visible = v == "visible" || v == "auto"
+			switch v {
+			case "visible", "auto":
+				st.overflow_visible = true
+			case "hidden", "scroll":
+				st.overflow_visible = false
+			}
 		}, proc(st, from: ^Computed) {st.overflow_visible = from.overflow_visible}},
 	.Color_Interpolation_Filters = {"color-interpolation-filters", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.srgb_filters = v == "sRGB"
@@ -1392,21 +1502,65 @@ props := [Prop]Prop_Info {
 	.Transform = {"transform", false, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.css_transform = v
 		}, proc(st, from: ^Computed) {st.css_transform = from.css_transform}},
-	.Marker = {"marker", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
-			if v != "none" {
-				warn(p, "markers are not supported")
-			}
-		}, copy_nothing},
+	.Marker = {"marker", true, apply_nothing, copy_nothing},
+	.Marker_Start = {"marker-start", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
+			st.marker_start = "" if v == "none" else v
+		}, proc(st, from: ^Computed) {st.marker_start = from.marker_start}},
+	.Marker_Mid = {"marker-mid", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
+			st.marker_mid = "" if v == "none" else v
+		}, proc(st, from: ^Computed) {st.marker_mid = from.marker_mid}},
+	.Marker_End = {"marker-end", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
+			st.marker_end = "" if v == "none" else v
+		}, proc(st, from: ^Computed) {st.marker_end = from.marker_end}},
 	.Text_Decoration = {"text-decoration", false, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			if v != "none" {
 				warn(p, "text-decoration is not supported")
 			}
 		}, copy_nothing},
 	.Paint_Order = {"paint-order", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
-			if v != "normal" && v != "fill" && v != "fill stroke" && v != "fill stroke markers" {
-				warn(p, "paint-order is not supported")
+			if po, ok := parse_paint_order(v); ok {
+				st.paint_order = po
 			}
-		}, copy_nothing},
+		}, proc(st, from: ^Computed) {st.paint_order = from.paint_order}},
+}
+
+@(private)
+parse_paint_order :: proc(v: string) -> (order: Paint_Order, ok: bool) {
+	if v == "normal" {
+		return DEFAULT_PAINT_ORDER, true
+	}
+	s := v
+	used: bit_set[Paint_Layer]
+	n := 0
+	for word in strings.fields_iterator(&s) {
+		layer: Paint_Layer
+		switch word {
+		case "fill":
+			layer = .Fill
+		case "stroke":
+			layer = .Stroke
+		case "markers":
+			layer = .Markers
+		case:
+			return {}, false
+		}
+		if layer in used {
+			return {}, false
+		}
+		used += {layer}
+		order[n] = layer
+		n += 1
+	}
+	if n == 0 {
+		return {}, false
+	}
+	for layer in Paint_Layer {
+		if layer not_in used {
+			order[n] = layer
+			n += 1
+		}
+	}
+	return order, true
 }
 
 @(private)
@@ -1435,7 +1589,10 @@ copy_baseline :: proc(st, from: ^Computed) {
 	st.baseline = from.baseline
 }
 
-// Properties ovg only warns about hold nothing to copy.
+// Properties ovg only warns about or expands as shorthands.
+@(private)
+apply_nothing :: proc(p: ^Parser, st, parent: ^Computed, v: string) {}
+
 @(private)
 copy_nothing :: proc(st, from: ^Computed) {}
 
@@ -1603,9 +1760,12 @@ parse_paint :: proc(p: ^Parser, v: string, st: ^Computed, parent: Paint) -> Pain
 		return {}
 	case "currentColor", "currentcolor":
 		return {kind = .Color, color = st.color}
-	case "context-fill", "context-stroke":
-		warn(p, "%s is not supported", v)
-		return {}
+	case "context-fill":
+		p.uses_context_paint = true
+		return {kind = .Context_Fill}
+	case "context-stroke":
+		p.uses_context_paint = true
+		return {kind = .Context_Stroke}
 	}
 	if strings.has_prefix(v, "url(") {
 		end := strings.index_byte(v, ')')
@@ -1647,6 +1807,7 @@ new_node :: proc(p: ^Parser, kind: Node_Kind, parent: i32) -> i32 {
 			clip = -1,
 			mask = -1,
 			filter = -1,
+			use_paint = -1,
 			opacity = 1,
 			transform = vg.TRANSFORM_IDENTITY,
 			bbox = EMPTY_BOX,
@@ -1840,11 +2001,16 @@ convert_element :: proc(p: ^Parser, el: u32, parent_st: ^Computed, parent: i32) 
 	last := doc.nodes[parent].last_child
 	used, deepest := p.budget.used[.Svg_Elements], p.deepest
 	p.deepest = p.depth
+	f := def_open(p)
 	st, styled := convert_styled(p, el, parent_st, parent)
+	cacheable, child_uses := def_close(p, f)
+	if child_uses {
+		p.uses_context_paint = true
+	}
 	node := doc.nodes[parent].last_child
 	first := doc.nodes[last].next if last >= 0 else doc.nodes[parent].first_child
-	if styled && node != last && first == node {
-		add_use_def(p, el, &st, node, p.budget.used[.Svg_Elements] - used, p.deepest - p.depth)
+	if styled && cacheable && node != last && first == node {
+		add_use_def(p, el, &st, node, p.budget.used[.Svg_Elements] - used, p.deepest - p.depth, child_uses)
 	}
 	p.deepest = max(deepest, p.deepest)
 }
@@ -1868,6 +2034,9 @@ place_use_def :: proc(p: ^Parser, el: u32, parent_st: ^Computed, parent: i32) ->
 		return false
 	}
 	link_node(p, d.node, parent)
+	if d.uses_context_paint {
+		p.uses_context_paint = true
+	}
 	p.deepest = max(p.deepest, p.depth + d.depth)
 	return true
 }
@@ -2048,8 +2217,9 @@ convert_use :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32) {
 		return
 	}
 	for u in p.use_stack {
-		if u == ref {
+		if u.el == ref {
 			warn(p, "recursive <use> of %q is skipped", href)
+			p.def_cycle_min = min(p.def_cycle_min, u.depth)
 			return
 		}
 	}
@@ -2076,8 +2246,19 @@ convert_use :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32) {
 	}
 	cst := st^
 	cst.fill_decl, cst.stroke_decl, cst.visible_decl = false, false, false
-	append(&p.use_stack, ref)
-	defer pop(&p.use_stack)
+	f := def_open(p)
+	append(&p.use_stack, Use_Frame{ref, f.depth})
+	defer {
+		pop(&p.use_stack)
+		_, child_uses := def_close(p, f)
+		if child_uses && !p.in_clip {
+			p.doc.nodes[n].use_paint = i32(len(p.doc.use_paints))
+			append(&p.doc.use_paints, Use_Paint{st.fill, st.stroke})
+		}
+		if child_uses && (st.fill.kind >= .Context_Fill || st.stroke.kind >= .Context_Fill) {
+			p.uses_context_paint = true
+		}
+	}
 	re := &p.x.elements[ref]
 	switch local_name(re.ident) {
 	case "symbol":
@@ -2128,8 +2309,15 @@ convert_use :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32) {
 			p.doc.nodes[def].flags += {.Fill_Inherited, .Stroke_Inherited, .Visibility_Inherited}
 			used, deepest := p.budget.used[.Svg_Elements], p.deepest
 			p.deepest = p.depth
+			sf := def_open(p)
 			convert_children(p, ref, &sst, def)
-			add_use_def(p, ref, &sst, def, p.budget.used[.Svg_Elements] - used, p.deepest - p.depth)
+			cacheable, sym_uses := def_close(p, sf)
+			if sym_uses {
+				p.uses_context_paint = true
+			}
+			if cacheable {
+				add_use_def(p, ref, &sst, def, p.budget.used[.Svg_Elements] - used, p.deepest - p.depth, sym_uses)
+			}
 			p.deepest = max(deepest, p.deepest)
 			p.doc.nodes[sn].kind, p.doc.nodes[sn].data = .Use, def
 		}
@@ -2185,8 +2373,8 @@ find_use_def :: proc(p: ^Parser, el: u32, st: ^Computed) -> i32 {
 }
 
 @(private)
-add_use_def :: proc(p: ^Parser, el: u32, st: ^Computed, node: i32, elements, depth: int) {
-	append(&p.use_defs, Use_Def{el, st^, viewport(p), node, elements, depth, p.use_def_of[el]})
+add_use_def :: proc(p: ^Parser, el: u32, st: ^Computed, node: i32, elements, depth: int, uses_context_paint: bool) {
+	append(&p.use_defs, Use_Def{el, st^, viewport(p), node, elements, depth, p.use_def_of[el], uses_context_paint})
 	p.use_def_of[el] = i32(len(p.use_defs) - 1)
 }
 
@@ -2199,6 +2387,9 @@ use_def :: proc(p: ^Parser, n: i32, k: i32) {
 		return
 	}
 	p.doc.nodes[n].kind, p.doc.nodes[n].data = .Use, d.node
+	if d.uses_context_paint {
+		p.uses_context_paint = true
+	}
 }
 
 @(private)
@@ -2207,10 +2398,18 @@ convert_shape :: proc(p: ^Parser, el: u32, tag: string, st: ^Computed, parent: i
 	path := &p.path
 	vg.path_reset(path)
 	fs := st.font_size
+	want_markers := !p.in_clip && (st.marker_start != "" || st.marker_mid != "" || st.marker_end != "")
+	sub_base := len(p.marker_subs)
+	seg_base := len(p.marker_segs)
+	defer {
+		resize(&p.marker_subs, sub_base)
+		resize(&p.marker_segs, seg_base)
+	}
 	switch tag {
 	case "path":
 		d, _ := attr(e, "d")
-		if !vg.path_svg(path, d) {
+		ok := vg.path_svg_with_segments(path, d, &p.marker_subs, &p.marker_segs) if want_markers else vg.path_svg(path, d)
+		if !ok {
 			// Rendered up to the error, as in SVG.
 			warn(p, "malformed path data is drawn up to the error")
 		}
@@ -2319,6 +2518,9 @@ convert_shape :: proc(p: ^Parser, el: u32, tag: string, st: ^Computed, parent: i
 		}
 	}
 	vg.path_append(&doc.geometry, path)
+	if want_markers {
+		shape.markers = place_shape_markers(p, tag, st, shape.contours, shape.style.stroke_width, sub_base)
+	}
 	n := new_node(p, .Shape, parent)
 	doc.nodes[n].transform = element_transform(p, e, st)
 	doc.nodes[n].data = i32(len(doc.shapes))
@@ -2368,9 +2570,9 @@ ellipse_path :: proc(p: ^vg.Path, cx, cy, rx, ry: f32) {
 @(private)
 shape_style :: proc(p: ^Parser, st: ^Computed) -> Style {
 	if p.in_clip {
-		return {fill = {kind = .Color, color = vg.WHITE}, fill_opacity = 1, fill_rule = st.clip_rule}
+		return {fill = {kind = .Color, color = vg.WHITE}, fill_opacity = 1, fill_rule = st.clip_rule, paint_order = DEFAULT_PAINT_ORDER}
 	}
-	s := Style {
+	return {
 		fill           = st.fill,
 		stroke         = st.stroke,
 		fill_opacity   = st.fill_opacity,
@@ -2382,11 +2584,8 @@ shape_style :: proc(p: ^Parser, st: ^Computed) -> Style {
 		fill_rule      = st.fill_rule,
 		cap            = st.cap,
 		join           = st.join,
+		paint_order    = st.paint_order,
 	}
-	if s.stroke_width <= 0 {
-		s.stroke = {}
-	}
-	return s
 }
 
 @(private)
@@ -2860,12 +3059,6 @@ text_emit :: proc(p: ^Parser, s: string, st: ^Computed, ts: ^Text_State) {
 	// In a clip path the text is geometry, filled white whatever its fill,
 	// as shapes are (shape_style).
 	style := shape_style(p, st)
-	if !p.in_clip {
-		style.fill = st.fill
-		if st.stroke_width > 0 {
-			style.stroke = st.stroke
-		}
-	}
 	piece_from := 0
 	cur_dx, cur_dy: f32
 	cur_rot := ts.rot
@@ -3233,23 +3426,71 @@ Def :: enum u8 {
 	Clip,   // doc.clips
 	Mask,   // doc.masks
 	Filter, // doc.filters
+	Marker, // doc.markers
 }
 
-// A definition slot not looked at yet; -2 marks one being converted (a
-// reference back to it is recursive), -1 one that did not convert.
+// A definition slot not looked at yet (-2), finished index (>= 0, or -1 if
+// it did not convert), or active conversion at depth d (`DEF_ACTIVE - d`, d >= 0).
 @(private)
-DEF_UNSEEN :: -3
+DEF_UNSEEN :: -2
 
-// The conversion of definition `el` when it was seen before (-2 while it
-// is being converted); otherwise marks it as being converted. The caller
-// stores the result in `p.defs[kind][el]`.
+@(private)
+DEF_ACTIVE :: -3
+
+@(private)
+Def_Frame :: struct {
+	depth:     int,
+	saved_min: int,
+	saved_ctx: bool,
+}
+
+// Opens a cycle and context-paint tracking scope for converting a definition or <use>.
+@(private)
+def_open :: proc(p: ^Parser) -> Def_Frame {
+	f := Def_Frame {
+		depth     = p.def_depth + 1,
+		saved_min = p.def_cycle_min,
+		saved_ctx = p.uses_context_paint,
+	}
+	p.def_depth = f.depth
+	p.def_cycle_min = max(int)
+	p.uses_context_paint = false
+	return f
+}
+
+// Closes `f`, restoring outer state and reporting whether no outer cycle was
+// crossed (`cacheable`) and whether the body referenced context paint.
+@(private)
+def_close :: proc(p: ^Parser, f: Def_Frame) -> (cacheable, uses_context_paint: bool) {
+	uses_context_paint = p.uses_context_paint
+	p.uses_context_paint = f.saved_ctx
+	hit := p.def_cycle_min
+	p.def_depth = f.depth - 1
+	cacheable = hit >= f.depth
+	p.def_cycle_min = f.saved_min if cacheable else min(f.saved_min, hit)
+	return
+}
+
+@(private)
+def_is_active :: proc(slot: i32) -> bool {
+	return slot <= DEF_ACTIVE
+}
+
+@(private)
+def_active_depth :: proc(slot: i32) -> int {
+	return DEF_ACTIVE - int(slot)
+}
+
+// The conversion of definition `el` when seen before (an active slot while it is
+// being converted); otherwise marks it active at the upcoming `def_open` depth.
+// The caller stores the result in `p.defs[kind][el]`.
 @(private)
 def_seen :: proc(p: ^Parser, kind: Def, el: u32) -> (idx: i32, seen: bool) {
 	slot := &p.defs[kind][el]
 	if slot^ != DEF_UNSEEN {
 		return slot^, true
 	}
-	slot^ = -2
+	slot^ = i32(DEF_ACTIVE - (p.def_depth + 1))
 	return -1, false
 }
 
@@ -3258,8 +3499,12 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 	if idx, seen := def_seen(p, .Server, el); seen {
 		return max(idx, -1)
 	}
+	f := def_open(p)
 	idx := i32(-1)
-	defer p.defs[.Server][el] = idx
+	defer {
+		def_close(p, f)
+		p.defs[.Server][el] = idx
+	}
 	tag := local_name(p.x.elements[el].ident)
 	chain_buf: [16]u32
 	chain := chain_buf[:href_chain(p, el, &chain_buf)]
@@ -3442,13 +3687,17 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 @(private)
 clip :: proc(p: ^Parser, el: u32) -> i32 {
 	if idx, seen := def_seen(p, .Clip, el); seen {
-		if idx == -2 {
+		if def_is_active(idx) {
 			warn(p, "recursive clip-path is skipped")
 		}
 		return max(idx, -1)
 	}
+	f := def_open(p)
 	idx := i32(-1)
-	defer p.defs[.Clip][el] = idx
+	defer {
+		def_close(p, f)
+		p.defs[.Clip][el] = idx
+	}
 	if vg.budget_over(p.budget, .Depth, p.depth + 1) {
 		return -1
 	}
@@ -3491,13 +3740,17 @@ clip :: proc(p: ^Parser, el: u32) -> i32 {
 @(private)
 mask :: proc(p: ^Parser, el: u32) -> i32 {
 	if idx, seen := def_seen(p, .Mask, el); seen {
-		if idx == -2 {
+		if def_is_active(idx) {
 			warn(p, "recursive mask is skipped")
 		}
 		return max(idx, -1)
 	}
+	f := def_open(p)
 	idx := i32(-1)
-	defer p.defs[.Mask][el] = idx
+	defer {
+		def_close(p, f)
+		p.defs[.Mask][el] = idx
+	}
 	if vg.budget_over(p.budget, .Depth, p.depth + 1) {
 		return -1
 	}
@@ -3554,6 +3807,311 @@ mask :: proc(p: ^Parser, el: u32) -> i32 {
 	return idx
 }
 
+// ---- markers --------------------------------------------------------------------------
+
+@(private)
+marker_ref :: proc(p: ^Parser, v: string) -> i32 {
+	t := strings.trim_space(v)
+	if !strings.has_prefix(t, "url(") {
+		return -1
+	}
+	if el, ok := ref(p, t); ok && local_name(p.x.elements[el].ident) == "marker" {
+		return marker_def(p, el)
+	}
+	return -1
+}
+
+@(private)
+parse_orient :: proc(s: string) -> Marker_Orient {
+	t := strings.trim_space(s)
+	switch t {
+	case "auto":
+		return {kind = .Auto}
+	case "auto-start-reverse":
+		return {kind = .Auto_Start_Reverse}
+	}
+	sc := vg.Css_Scanner{s = t}
+	val, ok := vg.css_scan_number(&sc)
+	if !ok {
+		return {kind = .Angle, angle = 0}
+	}
+	switch strings.trim_space(sc.s[sc.pos:]) {
+	case "", "deg":
+		return {kind = .Angle, angle = val * math.RAD_PER_DEG}
+	case "rad":
+		return {kind = .Angle, angle = val}
+	case "grad":
+		return {kind = .Angle, angle = val * (math.PI / 200)}
+	case "turn":
+		return {kind = .Angle, angle = val * math.TAU}
+	}
+	return {kind = .Angle, angle = 0}
+}
+
+@(private)
+marker_ref_coord :: proc(p: ^Parser, e: ^xml.Element, name: string, axis: int, size, vb_origin, vb_size: f32, has_vb: bool, fs: f32) -> f32 {
+	v, ok := attr(e, name)
+	if !ok {
+		return 0
+	}
+	v = strings.trim_space(v)
+	switch v {
+	case "center":
+		return (vb_origin + vb_size * 0.5) if has_vb else (size * 0.5)
+	case "left":
+		if axis == 0 {
+			return vb_origin if has_vb else 0
+		}
+	case "right":
+		if axis == 0 {
+			return (vb_origin + vb_size) if has_vb else size
+		}
+	case "top":
+		if axis == 1 {
+			return vb_origin if has_vb else 0
+		}
+	case "bottom":
+		if axis == 1 {
+			return (vb_origin + vb_size) if has_vb else size
+		}
+	}
+	if l, lok := parse_length(v); lok {
+		return length_px(l, vb_size if has_vb else percent_base(p, axis), fs)
+	}
+	return 0
+}
+
+@(private)
+marker_def :: proc(p: ^Parser, el: u32) -> i32 {
+	if idx, seen := def_seen(p, .Marker, el); seen {
+		if def_is_active(idx) {
+			warn(p, "recursive marker is skipped")
+			p.def_cycle_min = min(p.def_cycle_min, def_active_depth(idx))
+		}
+		return max(idx, -1)
+	}
+	f := def_open(p)
+	idx := i32(-1)
+	defer {
+		cacheable, _ := def_close(p, f)
+		p.defs[.Marker][el] = idx if cacheable else DEF_UNSEEN
+	}
+	if vg.budget_over(p.budget, .Depth, p.depth + 1) {
+		return -1
+	}
+	p.depth += 1
+	defer p.depth -= 1
+
+	e := &p.x.elements[el]
+	st := style_chain(p, el)
+	w := attr_length(p, e, "markerWidth", 0, 3, st.font_size)
+	h := attr_length(p, e, "markerHeight", 1, 3, st.font_size)
+	if w <= 0 || h <= 0 {
+		return -1
+	}
+	vb, has_vb := view_box(e)
+	if has_vb && (vb.w <= 0 || vb.h <= 0) {
+		return -1
+	}
+	units := Marker_Units.Stroke_Width
+	if u, ok := attr(e, "markerUnits"); ok && strings.trim_space(u) == "userSpaceOnUse" {
+		units = .User_Space_On_Use
+	}
+	orient := Marker_Orient{kind = .Angle, angle = 0}
+	if o, ok := attr(e, "orient"); ok {
+		orient = parse_orient(o)
+	}
+	m := Marker_Def {
+		units            = units,
+		width            = w,
+		height           = h,
+		ref_x            = marker_ref_coord(p, e, "refX", 0, w, vb.x, vb.w, has_vb, st.font_size),
+		ref_y            = marker_ref_coord(p, e, "refY", 1, h, vb.y, vb.h, has_vb, st.font_size),
+		has_view_box     = has_vb,
+		view_box         = vb,
+		aspect           = aspect(e),
+		orient           = orient,
+		overflow_visible = st.overflow_visible,
+	}
+	saved := p.in_clip
+	p.in_clip = false
+	m.content = new_node(p, .Group, -1)
+	cst := st
+	cst.mask, cst.clip_path, cst.filter, cst.opacity = "", "", "", 1
+	cst.fill_decl, cst.stroke_decl, cst.visible_decl = false, false, false
+	append(&p.viewports, vg.Vec2{vb.w, vb.h} if has_vb else vg.Vec2{w, h})
+	convert_children(p, el, &cst, m.content)
+	pop(&p.viewports)
+	p.in_clip = saved
+	idx = i32(len(p.markers))
+	append(&p.markers, m)
+	return idx
+}
+
+@(private)
+vec_nonzero :: proc(v: vg.Vec2) -> bool {
+	return linalg.dot(v, v) > 1e-20
+}
+
+@(private)
+tangent_bisector :: proc(in_v, out_v: vg.Vec2, has_in, has_out: bool) -> f32 {
+	if !has_in && !has_out {
+		return 0
+	}
+	if !has_in {
+		return math.atan2(out_v.y, out_v.x)
+	}
+	if !has_out {
+		return math.atan2(in_v.y, in_v.x)
+	}
+	u := linalg.normalize(in_v)
+	v := linalg.normalize(out_v)
+	sum := u + v
+	if linalg.length(sum) > 1e-5 {
+		return math.atan2(sum.y, sum.x)
+	}
+	// SVG 2 (paths.html 9.4) leaves 180-deg reversals unspecified ("a direction
+	// between the incoming and outgoing direction should be used"); average
+	// angles in [0, 2*pi) (matching resvg) as ovg's choice.
+	a_in := math.atan2(u.y, u.x)
+	a_out := math.atan2(v.y, v.x)
+	if a_in < 0 {
+		a_in += math.TAU
+	}
+	if a_out < 0 {
+		a_out += math.TAU
+	}
+	return (a_in + a_out) * 0.5
+}
+
+@(private)
+emit_marker_instance :: proc(p: ^Parser, m_idx: i32, v: Marker_Vert, is_start: bool, stroke_width: f32) {
+	if m_idx < 0 {
+		return
+	}
+	md := &p.markers[m_idx]
+	u: f32 = stroke_width if md.units == .Stroke_Width else 1
+	if u <= 0 {
+		return
+	}
+	angle := v.angle
+	switch md.orient.kind {
+	case .Angle:
+		angle = md.orient.angle
+	case .Auto:
+	case .Auto_Start_Reverse:
+		if is_start {
+			angle += math.PI
+		}
+	}
+	vt := vg.TRANSFORM_IDENTITY
+	clip_rect := vg.Rect{0, 0, md.width, md.height}
+	if md.has_view_box {
+		vt = view_box_transform(md.view_box, md.aspect, md.width, md.height)
+		clip_rect = rect_transform(clip_rect, vg.transform_inverse(vt))
+	}
+	rp := vg.transform_point(vt, md.ref_x, md.ref_y)
+	t := vg.transform_multiply(vt, vg.transform_translation(-rp.x, -rp.y))
+	t = vg.transform_multiply(t, vg.transform_scaling(u, u))
+	t = vg.transform_multiply(t, vg.transform_rotation(angle))
+	t = vg.transform_multiply(t, vg.transform_translation(v.pos.x, v.pos.y))
+	append(&p.doc.marker_instances, Marker_Instance{transform = t, clip_rect = clip_rect, content = md.content, clip = !md.overflow_visible})
+}
+
+@(private)
+place_shape_markers :: proc(p: ^Parser, tag: string, st: ^Computed, contours: vg.Range, stroke_width: f32, sub_base: int) -> vg.Range {
+	md_start := marker_ref(p, st.marker_start)
+	md_mid := marker_ref(p, st.marker_mid)
+	md_end := marker_ref(p, st.marker_end)
+	if md_start < 0 && md_mid < 0 && md_end < 0 {
+		return {}
+	}
+	if tag != "path" {
+		doc := p.doc
+		for ci in int(contours.start) ..< int(contours.start + contours.count) {
+			ct := doc.geometry.contours[ci]
+			sub := vg.Svg_Path_Subpath {
+				start     = doc.geometry.pts[ct.start],
+				seg_start = u32(len(p.marker_segs)),
+				closed    = ct.closed,
+			}
+			it := cv.contour_segments(&doc.geometry, ci)
+			for s in cv.segments_next(&it) {
+				ts, te: vg.Vec2
+				dvec := s.p[3] - s.p[0]
+				if s.kind == .Line {
+					ts, te = dvec, dvec
+				} else {
+					ts = s.p[1] - s.p[0] if s.p[1] != s.p[0] else (s.p[2] - s.p[0] if s.p[2] != s.p[0] else dvec)
+					te = s.p[3] - s.p[2] if s.p[2] != s.p[3] else (s.p[3] - s.p[1] if s.p[1] != s.p[3] else dvec)
+				}
+				append(&p.marker_segs, vg.Svg_Path_Seg{end = s.p[3], t_start = ts, t_end = te})
+				sub.seg_count += 1
+			}
+			append(&p.marker_subs, sub)
+		}
+	}
+	vert_base := len(p.marker_verts)
+	defer resize(&p.marker_verts, vert_base)
+	for sub in p.marker_subs[sub_base:] {
+		n := int(sub.seg_count)
+		if n == 0 {
+			append(&p.marker_verts, Marker_Vert{pos = sub.start, angle = 0})
+			continue
+		}
+		segs := p.marker_segs[sub.seg_start:][:n]
+		// SVG 2 paths.html 9.4: a zero-length segment gets its start direction
+		// from the closest preceding non-zero segment's end, and its end
+		// direction from the closest following non-zero segment's start.
+		prev_end: vg.Vec2
+		has_prev := false
+		for j in 0 ..< n {
+			if vec_nonzero(segs[j].t_end) {
+				prev_end = segs[j].t_end
+				has_prev = true
+			} else if has_prev {
+				segs[j].t_start = prev_end
+			}
+		}
+		next_start: vg.Vec2
+		has_next := false
+		for j := n - 1; j >= 0; j -= 1 {
+			if vec_nonzero(segs[j].t_end) {
+				next_start = segs[j].t_start
+				has_next = true
+			} else if has_next {
+				segs[j].t_end = next_start
+			}
+		}
+		for j in 0 ..< n {
+			if !vec_nonzero(segs[j].t_start) {
+				segs[j].t_start = segs[j].t_end
+			} else if !vec_nonzero(segs[j].t_end) {
+				segs[j].t_end = segs[j].t_start
+			}
+		}
+		for i in 0 ..= n {
+			pos := sub.start if i == 0 else segs[i - 1].end
+			in_v := segs[i - 1].t_end if i > 0 else (segs[n - 1].t_end if sub.closed else vg.Vec2{})
+			out_v := segs[i].t_start if i < n else (segs[0].t_start if sub.closed else vg.Vec2{})
+			append(&p.marker_verts, Marker_Vert{pos = pos, angle = tangent_bisector(in_v, out_v, vec_nonzero(in_v), vec_nonzero(out_v))})
+		}
+	}
+	verts := p.marker_verts[vert_base:]
+	nv := len(verts)
+	if nv == 0 {
+		return {}
+	}
+	doc := p.doc
+	start := len(doc.marker_instances)
+	emit_marker_instance(p, md_start, verts[0], true, stroke_width)
+	for i in 1 ..< nv - 1 {
+		emit_marker_instance(p, md_mid, verts[i], false, stroke_width)
+	}
+	emit_marker_instance(p, md_end, verts[nv - 1], false, stroke_width)
+	return {u32(start), u32(len(doc.marker_instances) - start)}
+}
+
 // ---- filters --------------------------------------------------------------------------
 
 @(private)
@@ -3561,8 +4119,12 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 	if idx, seen := def_seen(p, .Filter, el); seen {
 		return max(idx, -1)
 	}
+	df := def_open(p)
 	idx := i32(-1)
-	defer p.defs[.Filter][el] = idx
+	defer {
+		def_close(p, df)
+		p.defs[.Filter][el] = idx
+	}
 	doc := p.doc
 	e := &p.x.elements[el]
 	st := style_chain(p, el)

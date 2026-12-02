@@ -2,6 +2,8 @@ package svg
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
+import "core:math/linalg"
 import "core:mem"
 import "core:slice"
 import "core:strings"
@@ -287,7 +289,7 @@ test_use_before_target :: proc(t: ^testing.T) {
 test_svg_parse_errors :: proc(t: ^testing.T) {
 	_, err := parse(transmute([]u8)string("<html></html>"))
 	testing.expect_value(t, err, Error.Not_Svg)
-	doc, err2 := parse(transmute([]u8)string(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><blink/><rect width="5" height="5" marker-end="url(#m)"/></svg>`))
+	doc, err2 := parse(transmute([]u8)string(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><blink/><rect width="5" height="5" text-decoration="underline"/></svg>`))
 	defer destroy(&doc)
 	testing.expect_value(t, err2, Error.None)
 	testing.expect_value(t, len(doc.warnings), 2)
@@ -521,17 +523,13 @@ test_svg_no_allocation_when_warm :: proc(t: ^testing.T) {
 }
 
 // Every property has a row: a unique name the lookup finds, a parser and a
-// copy (props, PROP_ALIASES).
+// copy (props).
 @(test)
 test_svg_prop_table :: proc(t: ^testing.T) {
 	for info, prop in props {
 		testing.expectf(t, info.name != "" && info.apply != nil && info.copy != nil, "%v: incomplete row", prop)
 		found, ok := prop_from_name(info.name)
 		testing.expectf(t, ok && found == prop, "%q finds %v", info.name, found)
-	}
-	for alias in PROP_ALIASES {
-		found, ok := prop_from_name(alias.name)
-		testing.expectf(t, ok && found == alias.prop, "alias %q finds %v", alias.name, found)
 	}
 }
 
@@ -1098,4 +1096,259 @@ flat_area :: proc(p: ^vg.Path) -> (area: f32, contours: int) {
 		area += abs(s) * 0.5
 	}
 	return area, len(f.contours)
+}
+
+expect_marker :: proc(
+	t: ^testing.T,
+	inst: Marker_Instance,
+	ref: vg.Vec2,
+	want_pos: vg.Vec2,
+	want_rad, want_scale: f32,
+	want_clip := true,
+	loc := #caller_location,
+) {
+	pos := vg.transform_point(inst.transform, ref.x, ref.y)
+	scale := linalg.length(vg.Vec2{inst.transform[0], inst.transform[1]})
+	ang := math.atan2(inst.transform[1], inst.transform[0])
+	diff := math.mod(ang - want_rad + math.PI, math.TAU)
+	if diff < 0 {
+		diff += math.TAU
+	}
+	diff -= math.PI
+	testing.expectf(t, linalg.length(pos - want_pos) < 1e-3, "pos %v != %v", pos, want_pos, loc = loc)
+	testing.expectf(t, abs(diff) < 1e-3, "angle %.5f != %.5f", ang, want_rad, loc = loc)
+	testing.expectf(t, abs(scale - want_scale) < 1e-3, "scale %.4f != %.4f", scale, want_scale, loc = loc)
+	testing.expect_value(t, inst.clip, want_clip, loc = loc)
+}
+
+@(test)
+test_svg_markers_spec :: proc(t: ^testing.T) {
+	// Geometry, orientation, scaling, refX/refY, overflow, CSS vs attr.
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+		<style>.cssm { marker: url(#u1); }</style>
+		<marker id="u1" markerWidth="6" markerHeight="6" refX="0" refY="0" markerUnits="userSpaceOnUse" orient="auto">
+			<rect width="6" height="6" fill="red"/>
+		</marker>
+		<marker id="sw" markerWidth="4" markerHeight="4" refX="right" refY="bottom" viewBox="0 0 10 10" orient="auto-start-reverse" overflow="visible">
+			<rect width="10" height="10" fill="blue"/>
+		</marker>
+		<marker id="ang_turn" orient="0.25turn"><rect width="2" height="2"/></marker>
+		<marker id="ang_grad" orient="100grad"><rect width="2" height="2"/></marker>
+		<marker id="ang_rad" orient="1.5rad"><rect width="2" height="2"/></marker>
+		<marker id="ang_neg" orient="-45"><rect width="2" height="2"/></marker>
+		<marker id="inh" overflow="inherit"><rect width="2" height="2"/></marker>
+
+		<!-- 0..2: path vertices (3) -->
+		<path d="M 10,20 L 30,20 L 30,40" stroke="black" marker-start="url(#u1)" marker-mid="url(#u1)" marker-end="url(#u1)"/>
+		<!-- 3..6: closed wrap-around (4) -->
+		<path d="M 0,0 L 10,0 L 10,10 Z" class="cssm" marker="url(#ang_neg)"/>
+		<!-- 7..11: two consecutive zero-length segments (A, 0, 0, B) -> 5 -->
+		<path d="M 0,0 L 10,0 L 10,0 L 10,0 L 10,10" class="cssm"/>
+		<!-- 12..17: repeated Z (SVG 2 paths.html 9.3.4: extra Z is a closed zero-length subpath) -> 6 -->
+		<path d="M 0,0 L 10,0 L 10,10 Z Z" class="cssm"/>
+		<!-- 18..19: auto-start-reverse + strokeWidth=3 + viewBox 10->4 (scale 3 * 0.4 = 1.2) + refX/refY keywords -->
+		<path d="M 10,50 L 40,50" stroke-width="3" marker-start="url(#sw)" marker-end="url(#sw)"/>
+		<!-- 0 instances when markerUnits=strokeWidth and stroke-width=0 -->
+		<path d="M 10,60 L 40,60" stroke-width="0" marker-start="url(#sw)" marker-end="url(#sw)"/>
+		<!-- 20..22: 180-deg reversal: (0 + pi)/2 = +pi/2 (ovg tie-break where spec is silent) -->
+		<path d="M 0,0 L 10,0 L 0,0" class="cssm"/>
+		<!-- 23..26: angle units + overflow="inherit" under root <svg> (visible) -->
+		<path d="M 0,0 L 10,0" marker-start="url(#ang_turn)" marker-end="url(#ang_grad)"/>
+		<path d="M 0,0 L 10,0" marker-start="url(#ang_rad)" marker-end="url(#ang_neg)"/>
+		<!-- 27..31: rect (5) -->
+		<rect x="10" y="10" width="20" height="10" class="cssm"/>
+		<!-- 32..36: circle (5) -->
+		<circle cx="20" cy="20" r="10" class="cssm"/>
+		<!-- 37..41: ellipse (5) -->
+		<ellipse cx="20" cy="20" rx="8" ry="4" class="cssm"/>
+		<!-- 42: overflow=inherit -->
+		<path d="M 5,5 L 15,5" marker-start="url(#inh)"/>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	inst := s.doc.marker_instances[:]
+	testing.expect_value(t, len(inst), 43)
+
+	// Path vertices
+	expect_marker(t, inst[0], {}, {10, 20}, 0, 1)
+	expect_marker(t, inst[1], {}, {30, 20}, math.PI / 4, 1)
+	expect_marker(t, inst[2], {}, {30, 40}, math.PI / 2, 1)
+
+	// Closed wrap-around (-135 deg in, 0 deg out -> -67.5 deg) & CSS marker wins over ignored attr
+	d67_5: f32 = -67.5 * math.RAD_PER_DEG
+	d157_5: f32 = 157.5 * math.RAD_PER_DEG
+	expect_marker(t, inst[3], {}, {0, 0}, d67_5, 1)
+	expect_marker(t, inst[4], {}, {10, 0}, math.PI / 4, 1)
+	expect_marker(t, inst[5], {}, {10, 10}, d157_5, 1)
+	expect_marker(t, inst[6], {}, {0, 0}, d67_5, 1)
+
+	// Consecutive zero-length segments (A, 0, 0, B): vertex 2 between zeros bisects 0 and pi/2 = pi/4
+	expect_marker(t, inst[7], {}, {0, 0}, 0, 1)
+	expect_marker(t, inst[8], {}, {10, 0}, 0, 1)
+	expect_marker(t, inst[9], {}, {10, 0}, math.PI / 4, 1)
+	expect_marker(t, inst[10], {}, {10, 0}, math.PI / 2, 1)
+	expect_marker(t, inst[11], {}, {10, 10}, math.PI / 2, 1)
+
+	// Repeated Z starts a new closed zero-length subpath (ovg's choice: zero-length
+	// direction propagation stops at subpath boundaries, giving angle 0 at vertices 4
+	// and 5 rather than the preceding subpath's -3*pi/4 from SVG 2 paths.html 9.4)
+	expect_marker(t, inst[12], {}, {0, 0}, d67_5, 1)
+	expect_marker(t, inst[15], {}, {0, 0}, d67_5, 1)
+	expect_marker(t, inst[16], {}, {0, 0}, 0, 1)
+	expect_marker(t, inst[17], {}, {0, 0}, 0, 1)
+
+	// auto-start-reverse, strokeWidth=3, viewBox 10->4, refX="right"(10) refY="bottom"(10), overflow=visible
+	expect_marker(t, inst[18], {10, 10}, {10, 50}, math.PI, 1.2, false)
+	expect_marker(t, inst[19], {10, 10}, {40, 50}, 0, 1.2, false)
+
+	// 180-deg reversal (ovg's choice: (0 + pi)/2 = pi/2)
+	expect_marker(t, inst[20], {}, {0, 0}, 0, 1)
+	expect_marker(t, inst[21], {}, {10, 0}, math.PI / 2, 1)
+	expect_marker(t, inst[22], {}, {0, 0}, math.PI, 1)
+
+	// Angle units (orient overrides auto; markerUnits=strokeWidth with default stroke-width=1; viewBox-less 3x3)
+	expect_marker(t, inst[23], {}, {0, 0}, math.PI / 2, 1)
+	expect_marker(t, inst[24], {}, {10, 0}, math.PI / 2, 1)
+	expect_marker(t, inst[25], {}, {0, 0}, 1.5, 1)
+	expect_marker(t, inst[26], {}, {10, 0}, -45 * math.RAD_PER_DEG, 1)
+
+	// rect (5 vertices, wrap-around bisectors)
+	expect_marker(t, inst[27], {}, {10, 10}, -math.PI / 4, 1)
+	expect_marker(t, inst[28], {}, {30, 10}, math.PI / 4, 1)
+	expect_marker(t, inst[29], {}, {30, 20}, 3 * math.PI / 4, 1)
+	expect_marker(t, inst[30], {}, {10, 20}, -3 * math.PI / 4, 1)
+	expect_marker(t, inst[31], {}, {10, 10}, -math.PI / 4, 1)
+
+	// circle (5 vertices starting at cx+r, cy)
+	expect_marker(t, inst[32], {}, {30, 20}, math.PI / 2, 1)
+	expect_marker(t, inst[33], {}, {20, 30}, math.PI, 1)
+	expect_marker(t, inst[34], {}, {10, 20}, -math.PI / 2, 1)
+	expect_marker(t, inst[35], {}, {20, 10}, 0, 1)
+	expect_marker(t, inst[36], {}, {30, 20}, math.PI / 2, 1)
+
+	// ellipse (5 vertices starting at cx+rx, cy)
+	expect_marker(t, inst[37], {}, {28, 20}, math.PI / 2, 1)
+	expect_marker(t, inst[38], {}, {20, 24}, math.PI, 1)
+	expect_marker(t, inst[39], {}, {12, 20}, -math.PI / 2, 1)
+	expect_marker(t, inst[40], {}, {20, 16}, 0, 1)
+	expect_marker(t, inst[41], {}, {28, 20}, math.PI / 2, 1)
+
+	// overflow="inherit" under root <svg> (initial visible)
+	expect_marker(t, inst[42], {}, {5, 5}, 0, 1, false)
+
+	// Self-referencing marker caches (two host paths share one content node) and
+	// mutual recursion via <use> and <pattern> terminates with expected instances.
+	r: Fx
+	defer fx_close(&r)
+	rerr := fx_open(&r, `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+		<defs>
+			<marker id="self" markerWidth="6" markerHeight="6" refX="3" refY="3" markerUnits="userSpaceOnUse">
+				<rect x="0" y="0" width="6" height="6" fill="red"/>
+				<path d="M 1,1 L 5,1" marker-start="url(#self)"/>
+			</marker>
+			<marker id="m1" markerWidth="6" markerHeight="6" refX="3" refY="3" markerUnits="userSpaceOnUse">
+				<use href="#p"/>
+			</marker>
+			<path id="p" d="M 0,3 L 6,3" stroke="blue" stroke-width="4" marker-start="url(#m1)"/>
+			<pattern id="pat" patternUnits="userSpaceOnUse" width="10" height="10">
+				<path d="M 2,5 L 8,5" stroke="green" marker-start="url(#m2)"/>
+			</pattern>
+			<marker id="m2" markerWidth="6" markerHeight="6" refX="3" refY="3" markerUnits="userSpaceOnUse">
+				<rect x="0" y="0" width="6" height="6" fill="url(#pat)"/>
+			</marker>
+		</defs>
+		<path id="h1" d="M 5,5 L 15,5" marker-start="url(#self)"/>
+		<path id="h2" d="M 25,5 L 35,5" marker-start="url(#self)"/>
+		<path id="h3" d="M 10,25 L 30,25" marker-start="url(#m1)" marker-end="url(#m2)"/>
+	</svg>`)
+	testing.expect_value(t, rerr, Error.None)
+	// h1 -> #self, h2 -> #self (reused!), h3 -> #m1 (start) + #m2 (end) inside whose pat -> no m2
+	testing.expect_value(t, len(r.doc.marker_instances), 4)
+	testing.expect_value(t, r.doc.marker_instances[0].content, r.doc.marker_instances[1].content)
+	expect_marker(t, r.doc.marker_instances[0], {3, 3}, {5, 5}, 0, 1)
+	expect_marker(t, r.doc.marker_instances[1], {3, 3}, {25, 5}, 0, 1)
+	expect_marker(t, r.doc.marker_instances[2], {3, 3}, {10, 25}, 0, 1)
+	expect_marker(t, r.doc.marker_instances[3], {3, 3}, {30, 25}, 0, 1)
+	fx_draw(&r)
+	testing.expect(t, close_to(px(&r, 5, 5), {255, 0, 0, 255}))
+	testing.expect(t, close_to(px(&r, 25, 5), {255, 0, 0, 255}))
+	testing.expect(t, close_to(px(&r, 10, 25), {0, 0, 255, 255}))
+}
+
+@(test)
+test_svg_context_paint_spec :: proc(t: ^testing.T) {
+	// Documents without context-fill / context-stroke produce zero use_paints.
+	plain: Fx
+	defer fx_close(&plain)
+	perr := fx_open(&plain, `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+		<defs><rect id="u" width="10" height="10"/></defs>
+		<use href="#u" fill="red"/>
+	</svg>`)
+	testing.expect_value(t, perr, Error.None)
+	testing.expect_value(t, len(plain.doc.use_paints), 0)
+
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60">
+		<defs>
+			<linearGradient id="lg" x1="0" y1="0" x2="1" y2="0">
+				<stop offset="0" stop-color="#ff0000"/>
+				<stop offset="1" stop-color="#0000ff"/>
+			</linearGradient>
+			<marker id="m" markerWidth="10" markerHeight="10" refX="5" refY="5" markerUnits="userSpaceOnUse">
+				<rect x="0" y="0" width="10" height="10" fill="context-stroke"/>
+			</marker>
+			<rect id="plainbox" width="5" height="5"/>
+			<rect id="box" x="10" y="10" width="30" height="30" fill="context-fill" stroke="context-stroke" stroke-width="4"/>
+		</defs>
+		<rect x="0" y="0" width="10" height="10" fill="context-fill"/>
+		<path d="M 10,50 L 30,50" stroke="#00ff00" stroke-width="0" marker-end="url(#m)"/>
+		<use href="#plainbox" x="90" y="0" fill="red"/>
+		<use href="#box" fill="#ff00ff" stroke="#00ffff"/>
+		<g transform="translate(45,0)">
+			<use href="#box" fill="url(#lg)" stroke="none"/>
+		</g>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	// Only the two <use> nodes targeting #box (not #plainbox) emit Use_Paint rows.
+	testing.expect_value(t, len(s.doc.use_paints), 2)
+	fx_draw(&s)
+	testing.expect(t, close_to(px(&s, 5, 5), {255, 255, 255, 255}))
+	testing.expect(t, close_to(px(&s, 30, 50), {0, 255, 0, 255}))
+	testing.expect(t, close_to(px(&s, 25, 25), {255, 0, 255, 255}))
+	testing.expect(t, close_to(px(&s, 10, 25), {0, 255, 255, 255}))
+	testing.expect(t, px(&s, 58, 25).r > px(&s, 58, 25).b)
+	testing.expect(t, px(&s, 82, 25).b > px(&s, 82, 25).r)
+}
+
+@(test)
+test_svg_paint_order_spec :: proc(t: ^testing.T) {
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80">
+		<rect x="5" y="5" width="20" height="20" fill="#ff0000" stroke="#0000ff" stroke-width="10" paint-order="stroke"/>
+		<rect x="35" y="5" width="20" height="20" fill="#ff0000" stroke="#0000ff" stroke-width="10" paint-order="stroke stroke"/>
+		<text x="10" y="70" font-size="40" fill="#ff0000" stroke="#0000ff" stroke-width="8" paint-order="normal">H</text>
+		<text x="65" y="70" font-size="40" fill="#ff0000" stroke="#0000ff" stroke-width="8" paint-order="stroke fill">H</text>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	// Shapes: stroke-first puts fill on top at overlap (7, 15); duplicate value ignored -> normal (stroke on top).
+	testing.expect(t, close_to(px(&s, 7, 15), {255, 0, 0, 255}))
+	testing.expect(t, close_to(px(&s, 37, 15), {0, 0, 255, 255}))
+
+	// Text: paint-order="stroke fill" exposes red fill pixels over thick stroke; normal occludes them with blue stroke.
+	red_normal, red_ordered := 0, 0
+	for y in 30 ..< 80 {
+		for x in 0 ..< 60 {
+			c := px(&s, x, y)
+			if c.r > 200 && c.b < 50 {red_normal += 1}
+		}
+		for x in 60 ..< 120 {
+			c := px(&s, x, y)
+			if c.r > 200 && c.b < 50 {red_ordered += 1}
+		}
+	}
+	testing.expectf(t, red_ordered > red_normal && red_ordered > 50, "text paint-order: normal red=%d, ordered red=%d", red_normal, red_ordered)
 }

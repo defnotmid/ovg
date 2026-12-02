@@ -350,6 +350,19 @@ draw :: proc(c: ^vg.Canvas, r: ^Renderer, doc: ^Document, text: ^Layout, transfo
 }
 
 @(private)
+Resolved_Paint :: struct {
+	paint: Paint,
+	bbox:  vg.Rect,
+	xform: vg.Transform2D,
+}
+
+@(private)
+Paint_Context :: struct {
+	fill:   Resolved_Paint,
+	stroke: Resolved_Paint,
+}
+
+@(private)
 Draw :: struct {
 	c:         ^vg.Canvas,
 	r:         ^Renderer,
@@ -359,6 +372,21 @@ Draw :: struct {
 	overrides: []Override,
 	budget:    vg.Budget,
 	depth:     int,
+	ctx:       ^Paint_Context,
+}
+
+@(private)
+resolve_to_context :: proc(d: ^Draw, sp: Paint, ov: Maybe(vg.Color), bbox: vg.Rect, cur_t: vg.Transform2D) -> Resolved_Paint {
+	if col, ok := ov.?; ok {
+		return {{kind = .Color, color = col}, bbox, cur_t}
+	}
+	#partial switch sp.kind {
+	case .Context_Fill:
+		return d.ctx.fill if d.ctx != nil else {}
+	case .Context_Stroke:
+		return d.ctx.stroke if d.ctx != nil else {}
+	}
+	return {sp, bbox, cur_t}
 }
 
 // Fill / stroke overrides that children inheriting from their parent get,
@@ -459,6 +487,17 @@ draw_node :: proc(d: ^Draw, i: i32, inh: Inherit, clip_mode: bool) {
 	}
 
 	layers := push_effects(d, n, opacity, &fl if has_filter else nil, clip_mode, fill_ov, stroke_ov)
+	ctx: Paint_Context
+	prev_ctx := d.ctx
+	if n.use_paint >= 0 && !clip_mode {
+		up := &doc.use_paints[n.use_paint]
+		cur_t := vg.current_transform(c)
+		ctx = {
+			fill   = resolve_to_context(d, up.fill, fill_ov, n.bbox, cur_t),
+			stroke = resolve_to_context(d, up.stroke, stroke_ov, n.bbox, cur_t),
+		}
+		d.ctx = &ctx
+	}
 	child_inh := Inherit{fill_ov, stroke_ov, forced}
 	switch n.kind {
 	case .Group:
@@ -479,9 +518,22 @@ draw_node :: proc(d: ^Draw, i: i32, inh: Inherit, clip_mode: bool) {
 	case .Use:
 		draw_node(d, n.data, child_inh, clip_mode)
 	}
+	d.ctx = prev_ctx
 	for _ in 0 ..< layers {
 		vg.layer_pop(c)
 	}
+}
+
+@(private)
+draw_children_no_ctx :: proc(d: ^Draw, content: i32, clip_mode: bool) {
+	prev_ctx := d.ctx
+	d.ctx = nil
+	doc := d.doc
+	root := &doc.nodes[content]
+	for ch := root.first_child; ch >= 0; ch = doc.nodes[ch].next {
+		draw_node(d, ch, {}, clip_mode)
+	}
+	d.ctx = prev_ctx
 }
 
 // The node's filter with its region's bounding box; false when the element
@@ -616,7 +668,11 @@ single_paint :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color)) ->
 	case .Image:
 		return true
 	case .Shape:
-		s := &d.doc.shapes[n.data].style
+		sh := &d.doc.shapes[n.data]
+		if sh.markers.count > 0 {
+			return false
+		}
+		s := &sh.style
 		has_fill := s.fill.kind != .None || fill_ov != nil
 		has_stroke := (s.stroke.kind != .None || stroke_ov != nil) && s.stroke_width > 0
 		return !(has_fill && has_stroke)
@@ -682,10 +738,7 @@ draw_clip_content :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) {
 	vg.save(c)
 	vg.set_global_alpha(c, 1)
 	vg.apply_transform(c, clip_transform(cl, bbox))
-	root := &doc.nodes[cl.content]
-	for ch := root.first_child; ch >= 0; ch = doc.nodes[ch].next {
-		draw_node(d, ch, {}, true)
-	}
+	draw_children_no_ctx(d, cl.content, true)
 	vg.restore(c)
 	for _ in 0 ..< nested {
 		vg.layer_pop(c)
@@ -724,10 +777,7 @@ draw_mask :: proc(d: ^Draw, idx: i32, bbox: vg.Rect) {
 	if m.content_bbox {
 		vg.apply_transform(c, {bbox.w, 0, 0, bbox.h, bbox.x, bbox.y})
 	}
-	root := &doc.nodes[m.content]
-	for ch := root.first_child; ch >= 0; ch = doc.nodes[ch].next {
-		draw_node(d, ch, {}, false)
-	}
+	draw_children_no_ctx(d, m.content, false)
 	vg.restore(c)
 	if nested {
 		vg.layer_pop(c)
@@ -741,32 +791,66 @@ draw_shape :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip
 	s := &sh.style
 	aa := .Crisp not_in n.flags
 	// Paints first: pattern tiles draw with the scratch path.
-	fill, has_fill := paint(d, s.fill, s.fill_opacity, fill_ov, n.bbox, clip_mode)
-	stroke: vg.Paint
-	has_stroke := false
-	if !clip_mode && s.stroke_width > 0 {
-		stroke, has_stroke = paint(d, s.stroke, s.stroke_opacity, stroke_ov, n.bbox, false)
-	}
-	if !has_fill && !has_stroke {
+	fill, stroke: vg.Paint
+	has_fill := paint(d, &fill, s.fill, s.fill_opacity, fill_ov, n.bbox, clip_mode)
+	has_stroke := !clip_mode && s.stroke_width > 0 && paint(d, &stroke, s.stroke, s.stroke_opacity, stroke_ov, n.bbox, false)
+	has_markers := !clip_mode && sh.markers.count > 0
+	if !has_fill && !has_stroke && !has_markers {
 		return
 	}
-	if has_fill && sh.fill.data != nil {
-		fill.fill_rule = s.fill_rule
-		fill.anti_alias = aa
-		vg.fill_shape(c, &sh.fill, fill)
-	}
-	if has_stroke {
-		if sh.stroke.data != nil {
-			stroke.fill_rule = .Non_Zero
-			stroke.anti_alias = aa
-			vg.fill_shape(c, &sh.stroke, stroke)
-		} else if sh.contours.count > 0 {
-			stroke.anti_alias = aa
-			stroke_settings(&stroke, s, doc, sh.path_length)
-			vg.path_reset(&d.r.path)
-			vg.path_append_contours(&d.r.path, &doc.geometry, int(sh.contours.start), int(sh.contours.count))
-			vg.stroke_path(c, &d.r.path, stroke)
+	for layer in s.paint_order {
+		switch layer {
+		case .Fill:
+			if has_fill && sh.fill.data != nil {
+				fill.fill_rule = s.fill_rule
+				fill.anti_alias = aa
+				vg.fill_shape(c, &sh.fill, fill)
+			}
+		case .Stroke:
+			if has_stroke {
+				if sh.stroke.data != nil {
+					stroke.fill_rule = .Non_Zero
+					stroke.anti_alias = aa
+					vg.fill_shape(c, &sh.stroke, stroke)
+				} else if sh.contours.count > 0 {
+					stroke.anti_alias = aa
+					stroke_settings(&stroke, s, doc, sh.path_length)
+					vg.path_reset(&d.r.path)
+					vg.path_append_contours(&d.r.path, &doc.geometry, int(sh.contours.start), int(sh.contours.count))
+					vg.stroke_path(c, &d.r.path, stroke)
+				}
+			}
+		case .Markers:
+			if has_markers {
+				draw_markers(d, n, sh, fill_ov, stroke_ov)
+			}
 		}
+	}
+}
+
+@(private)
+draw_markers :: #force_no_inline proc(d: ^Draw, n: ^Node, sh: ^Shape, fill_ov, stroke_ov: Maybe(vg.Color)) {
+	doc, c := d.doc, d.c
+	s := &sh.style
+	prev_ctx := d.ctx
+	cur_t := vg.current_transform(c)
+	ctx := Paint_Context {
+		fill   = resolve_to_context(d, s.fill, fill_ov, n.bbox, cur_t),
+		stroke = resolve_to_context(d, s.stroke, stroke_ov, n.bbox, cur_t),
+	}
+	d.ctx = &ctx
+	defer d.ctx = prev_ctx
+	for inst in doc.marker_instances[sh.markers.start:][:sh.markers.count] {
+		vg.save(c)
+		vg.apply_transform(c, inst.transform)
+		if inst.clip {
+			vg.intersect_scissor(c, inst.clip_rect.x, inst.clip_rect.y, inst.clip_rect.w, inst.clip_rect.h)
+		}
+		root := &doc.nodes[inst.content]
+		for ch := root.first_child; ch >= 0; ch = doc.nodes[ch].next {
+			draw_node(d, ch, {}, false)
+		}
+		vg.restore(c)
 	}
 }
 
@@ -783,58 +867,97 @@ stroke_settings :: proc(p: ^vg.Paint, s: ^Style, doc: ^Document, path_length: f3
 	}
 }
 
-// The ovg paint for an SVG paint over an element with `bbox`; false
-// for none (or a bounding-box paint on an element without area).
 @(private)
-paint :: proc(d: ^Draw, sp: Paint, opacity: f32, ov: Maybe(vg.Color), bbox: vg.Rect, clip_mode: bool) -> (out: vg.Paint, ok: bool) {
+paint_server :: proc(d: ^Draw, out: ^vg.Paint, server: i32, bbox: vg.Rect, user_xform: vg.Transform2D, has_xform: bool) -> bool {
+	doc := d.doc
+	s := &doc.servers[server]
+	if s.bbox_units && (bbox.w <= 0 || bbox.h <= 0) {
+		return false
+	}
+	extra := vg.TRANSFORM_IDENTITY
+	has_extra := false
+	if has_xform {
+		cur_t := vg.current_transform(d.c)
+		if cur_t != user_xform && !vg.transform_singular(cur_t) {
+			extra = vg.transform_multiply(user_xform, vg.transform_inverse(cur_t))
+			has_extra = true
+		}
+	}
+	t := vg.transform_multiply(s.transform, extra) if has_extra else s.transform
+	switch s.kind {
+	case .Linear:
+		out^ = vg.paint_linear_gradient_stops(s.v[0], s.v[1], s.v[2], s.v[3], doc.stops[s.stops.start:][:s.stops.count])
+	case .Radial:
+		out^ = vg.paint_radial_gradient_focal_stops(s.v[0], s.v[1], s.v[2], s.v[3], s.v[4], s.v[5], doc.stops[s.stops.start:][:s.stops.count])
+	case .Pattern:
+		out^ = pattern_paint(d, s, bbox, t) or_return
+	}
+	out.spread = s.spread
+	if s.bbox_units && s.kind != .Pattern {
+		t = vg.transform_multiply(s.transform, {bbox.w, 0, 0, bbox.h, bbox.x, bbox.y})
+		if has_extra {
+			t = vg.transform_multiply(t, extra)
+		}
+	}
+	if t != vg.TRANSFORM_IDENTITY {
+		out.transform = t
+	}
+	return true
+}
+
+// Sets `out` to the ovg paint for an SVG paint over an element with `bbox`;
+// false for none (or a bounding-box paint on an element without area).
+@(private)
+paint :: proc(d: ^Draw, out: ^vg.Paint, sp: Paint, opacity: f32, ov: Maybe(vg.Color), bbox: vg.Rect, clip_mode: bool) -> bool {
 	if clip_mode {
-		return vg.paint_color(vg.WHITE), sp.kind != .None
+		if sp.kind == .None {
+			return false
+		}
+		out^ = vg.paint_color(vg.WHITE)
+		return true
 	}
 	if col, has := ov.?; has {
-		out = vg.paint_color(col)
-		vg.paint_mul_alpha(&out, opacity)
-		return out, true
+		out^ = vg.paint_color(col)
+		vg.paint_mul_alpha(out, opacity)
+		return true
 	}
 	switch sp.kind {
 	case .None:
-		return {}, false
+		return false
 	case .Color:
-		out = vg.paint_color(sp.color)
+		out^ = vg.paint_color(sp.color)
 	case .Server:
-		doc := d.doc
-		s := &doc.servers[sp.server]
-		if s.bbox_units && (bbox.w <= 0 || bbox.h <= 0) {
-			return {}, false
+		if !paint_server(d, out, sp.server, bbox, {}, false) {
+			return false
 		}
-		switch s.kind {
-		case .Linear:
-			out = vg.paint_linear_gradient_stops(s.v[0], s.v[1], s.v[2], s.v[3], doc.stops[s.stops.start:][:s.stops.count])
-		case .Radial:
-			out = vg.paint_radial_gradient_focal_stops(s.v[0], s.v[1], s.v[2], s.v[3], s.v[4], s.v[5], doc.stops[s.stops.start:][:s.stops.count])
-		case .Pattern:
-			out = pattern_paint(d, s, bbox) or_return
+	case .Context_Fill, .Context_Stroke:
+		if d.ctx == nil {
+			return false
 		}
-		out.spread = s.spread
-		t := s.transform
-		if s.bbox_units && s.kind != .Pattern {
-			t = vg.transform_multiply(t, {bbox.w, 0, 0, bbox.h, bbox.x, bbox.y})
-		}
-		if t != vg.TRANSFORM_IDENTITY {
-			out.transform = t
+		rp := d.ctx.fill if sp.kind == .Context_Fill else d.ctx.stroke
+		#partial switch rp.paint.kind {
+		case .Color:
+			out^ = vg.paint_color(rp.paint.color)
+		case .Server:
+			if !paint_server(d, out, rp.paint.server, rp.bbox, rp.xform, true) {
+				return false
+			}
+		case:
+			return false
 		}
 	}
-	vg.paint_mul_alpha(&out, opacity)
-	return out, true
+	vg.paint_mul_alpha(out, opacity)
+	return true
 }
 
 // Renders a pattern's tile at the current scale and returns an image paint
 // repeating it.
 @(private)
-pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect) -> (vg.Paint, bool) {
+pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect, pt: vg.Transform2D) -> (vg.Paint, bool) {
 	if !vg.budget_take(&d.budget, .Svg_Effect_Passes) {
 		return {}, false
 	}
-	doc, c := d.doc, d.c
+	c := d.c
 	rect := s.rect
 	if s.bbox_units {
 		rect = {bbox.x + rect.x * bbox.w, bbox.y + rect.y * bbox.h, rect.w * bbox.w, rect.h * bbox.h}
@@ -842,7 +965,7 @@ pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect) -> (vg.Paint, bool) {
 	if rect.w <= 0 || rect.h <= 0 {
 		return {}, false
 	}
-	t := vg.transform_multiply(s.transform, vg.current_transform(c))
+	t := vg.transform_multiply(pt, vg.current_transform(c))
 	sx := math.hypot(t[0], t[1])
 	sy := math.hypot(t[2], t[3])
 	pw := u32(clamp(math.ceil(rect.w * sx), 1, 4096))
@@ -859,15 +982,12 @@ pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect) -> (vg.Paint, bool) {
 	} else if s.content_bbox {
 		vg.apply_transform(c, {bbox.w, 0, 0, bbox.h, 0, 0})
 	}
-	root := &doc.nodes[s.content]
-	for ch := root.first_child; ch >= 0; ch = doc.nodes[ch].next {
-		draw_node(d, ch, {}, false)
-	}
+	draw_children_no_ctx(d, s.content, false)
 	vg.restore(c)
 	vg.layer_pattern_end(c)
 	p := vg.paint_image(tile, rect.x, rect.y, rect.w, rect.h, 0)
-	if s.transform != vg.TRANSFORM_IDENTITY {
-		p.transform = s.transform
+	if pt != vg.TRANSFORM_IDENTITY {
+		p.transform = pt
 	}
 	return p, true
 }
@@ -889,21 +1009,31 @@ draw_text :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip_
 		s := &pc.style
 		fo := fill_ov if pc.fill_inherited else nil
 		so := stroke_ov if pc.stroke_inherited else nil
-		fill, has_fill := paint(d, s.fill, s.fill_opacity, fo, n.bbox, clip_mode)
+		fill, stroke: vg.Paint
+		has_fill := paint(d, &fill, s.fill, s.fill_opacity, fo, n.bbox, clip_mode)
 		fill.fill_rule = .Non_Zero
-		stroke: vg.Paint
 		has_stroke := false
 		if !clip_mode && s.stroke_width > 0 {
-			stroke, has_stroke = paint(d, s.stroke, s.stroke_opacity, so, n.bbox, false)
+			has_stroke = paint(d, &stroke, s.stroke, s.stroke_opacity, so, n.bbox, false)
 			stroke_settings(&stroke, s, doc, 0)
 		}
+		draw_outlines :: proc(c: ^vg.Canvas, font: ^vg.Font, glyphs: []vg.Positioned_Glyph, em: f32, has_fill, has_stroke: bool, fill, stroke: ^vg.Paint, order: Paint_Order, path: ^vg.Path) {
+			for layer in order {
+				switch layer {
+				case .Fill:
+					if has_fill {
+						vg.fill_glyph_outlines(c, font, glyphs, em, fill^, path)
+					}
+				case .Stroke:
+					if has_stroke {
+						vg.stroke_glyph_outlines(c, font, glyphs, em, stroke^, path)
+					}
+				case .Markers:
+				}
+			}
+		}
 		if pc.rotate == 0 && !run.turned {
-			if has_fill {
-				vg.fill_glyph_outlines(c, font, glyphs, run.em, fill, &r.path)
-			}
-			if has_stroke {
-				vg.stroke_glyph_outlines(c, font, glyphs, run.em, stroke, &r.path)
-			}
+			draw_outlines(c, font, glyphs, run.em, has_fill, has_stroke, &fill, &stroke, s.paint_order, &r.path)
 			continue
 		}
 		for g, k in glyphs {
@@ -914,12 +1044,7 @@ draw_text :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip_
 			vg.save(c)
 			vg.apply_transform(c, gt)
 			one := [1]vg.Positioned_Glyph{{g.glyph, 0, 0}}
-			if has_fill {
-				vg.fill_glyph_outlines(c, font, one[:], run.em, fill, &r.path)
-			}
-			if has_stroke {
-				vg.stroke_glyph_outlines(c, font, one[:], run.em, stroke, &r.path)
-			}
+			draw_outlines(c, font, one[:], run.em, has_fill, has_stroke, &fill, &stroke, s.paint_order, &r.path)
 			vg.restore(c)
 		}
 	}
