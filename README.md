@@ -39,7 +39,7 @@ Added in ovg:
   matrix, image), with filter regions, subregions and linearRGB.
 - **SVG import** (`ovg/svg`): `svg.parse` / `svg.draw` with CSS styling, `<use>`, gradients,
   patterns, masks, filters and text, plus per-element overrides for animation
-  (88.5% of the resvg test suite).
+  (1419 of the resvg test suite's 1817 tests).
 - **Lottie import** (`ovg/lottie`): `lottie.parse` / `lottie.draw` for After Effects
   (Bodymovin) animations: precomps, mattes, masks, trim paths, eased
   keyframes, layer effects (blur, drop shadow, fill, tint, tritone) and
@@ -626,18 +626,19 @@ svg.draw(&c, &r, &doc, &text, vg.transform_scaling(w / doc.width, h / doc.height
   structure, shapes, painting, paint servers, masking and filters, all
   passing) on the software backend and compares with the reference PNGs
   (a pixel is off beyond 24/255 premultiplied; a test passes with at most 1%
-  off). On the full suite's categories for these features (1037 files,
-  fonts from the suite for text) 88.5% pass: shapes 98.5%, masking 97.8%,
-  painting 94.8%, paint servers 90.9%, filters 87.0%, text 82.4%, structure
-  74.6% (bicubic image sampling, WebP / svgz, DTD entities, SVG-in-image
-  edge cases); 93% with a 48/255, 2% tolerance. The resvg tests of the later
-  filter primitives (feComponentTransfer, feConvolveMatrix, lighting and
-  lights, feMorphology, feTurbulence, feDisplacementMap, feTile, feImage:
-  169 files) pass at 86.4% (feTile misses are feOffset's subpixel shift,
-  which resvg truncates; feImage misses reference elements). Over the whole text
-  directory (386 files, unsupported features included) shaping took the
-  pass count from 196 to 204 (ligatures across fonts, Arabic, Malayalam,
-  Source Sans Pro kerning). `-bench:`
+  off). Over the whole suite at resvg e627252 (1817 files, every
+  directory, unsupported features included, fonts from the suite for text)
+  1419 pass (78.1%): shapes 133/133, masking 97/101, painting 301/324,
+  paint servers 148/172, filters 311/418, structure 194/271, text 235/398;
+  1545 (85.0%) with a 48/255, 2% tolerance. Of the 398 misses, 112 use a
+  feature listed as unsupported above (CSS filter functions 26, feImage
+  referencing an element 21, text-decoration 19, textLength 12, ...), 117
+  one ovg ignores without a warning (writing-mode 20, transform-origin 20,
+  baseline-shift 19, font variations in CSS 17, ...), 49 are off only
+  within tolerance (anti-aliasing levels the reference PNGs round, small
+  lighting differences; all pass at 48/255) and 94 are bugs in supported
+  features; 25 have a disputed reference or no defined result, and one
+  isn't UTF-8. `-bench:`
   times a file: a 1.9 MB Inkscape illustration (16 k shapes) parses in 32
   ms and records in 12 ms.
 
