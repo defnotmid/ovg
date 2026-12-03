@@ -521,6 +521,9 @@ vec4 render_filter(int type, vec2 p) {
     if (type == FILTER_CONVOLVE) return convolve(ip);
     if (type == FILTER_TURBULENCE) return turbulence(ip);
     if (type == FILTER_BLOOM_BRIGHT) return bloom_bright(ip);
+    if (type == FILTER_PATTERN_PREFILTER) {
+        return apply_tex_type(sample_pattern_footprint(p, Q(0).xy, Q(0).zw, extent(), int(Q(1).x), int(Q(1).y)));
+    }
     vec4 s = apply_tex_type(TEX_FETCH(ip));
     if (type == FILTER_BLOOM_ADD) {
         // Q(0): where the glow is read; Q(1): how much, whether encoded.

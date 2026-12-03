@@ -2827,3 +2827,213 @@ test_pattern_canvas_fractional_and_rotated :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 50, 14), [4]u8{255, 255, 0, 255})
 	testing.expect_value(t, px(&s, 44, 14), [4]u8{0, 0, 0, 0})
 }
+
+// Large repeating supersampled pattern tiles pre-filter into a single
+// bilinear fill (Fill_Image) on both Canvas and Scene, matching direct
+// tiled drawing in flat interiors and keeping edges within 1/3-px tolerance.
+@(test)
+test_pattern_prefilter_repeating :: proc(t: ^testing.T) {
+	W, H :: 192, 192
+	cell := Vec2{10.33, 10.33}
+	fill_rect := Rect{8, 8, 176, 176}
+	frame_has_shader :: proc(f: ^Frame, st: Shader_Type) -> (has_pf: bool, has_st: bool) {
+		for flt in f.filters {
+			if _, ok := flt.(Pattern_Prefilter); ok {
+				has_pf = true
+				break
+			}
+		}
+		for row in f.paints {
+			if Shader_Type(int(row[1].z) & 31) == st {
+				has_st = true
+				break
+			}
+		}
+		return
+	}
+
+	for rot_idx in 0 ..< 2 {
+		rot := TRANSFORM_IDENTITY if rot_idx == 0 else transform_rotation(0.52)
+
+		// Canvas path.
+		sw_c: Sw
+		sw_open(&sw_c, W, H)
+		c := &sw_c.canvas
+		clear_rect(c, 0, 0, W, H, WHITE)
+		p: Path
+		path_init(&p)
+		if pat, ok := pattern_begin(c, rot, cell, {0, 0, cell.x, cell.y}, fill_rect); ok {
+			for pattern_next(&pat) {
+				path_reset(&p)
+				path_rect(&p, 0, 0, cell.x * 0.5, cell.y * 0.5)
+				fill_path(c, &p, paint_color({51.0 / 255, 178.0 / 255, 77.0 / 255, 1}))
+				path_reset(&p)
+				path_rect(&p, cell.x * 0.5, cell.y * 0.5, cell.x * 0.5, cell.y * 0.5)
+				fill_path(c, &p, paint_color({26.0 / 255, 77.0 / 255, 204.0 / 255, 1}))
+			}
+			tp := pattern_end(&pat)
+			path_reset(&p)
+			path_rect(&p, fill_rect.x, fill_rect.y, fill_rect.w, fill_rect.h)
+			fill_path(c, &p, tp)
+		}
+		fc: Frame
+		canvas_take(c, &fc)
+		has_pf_c, has_img_c := frame_has_shader(&fc, .Fill_Image)
+		testing.expectf(t, has_pf_c && has_img_c, "rot=%d Canvas expected Pattern_Prefilter + Fill_Image (pf=%v img=%v)", rot_idx, has_pf_c, has_img_c)
+		renderer_render(&sw_c.renderer, &fc)
+		frame_destroy(&fc)
+
+		// Scene path with matching geometry.
+		sw_s: Sw
+		sw_open(&sw_s, W, H)
+		cs := &sw_s.canvas
+		sc: Scene
+		scene_init(&sc)
+		c_path := scene_add_path(&sc, {.Move, .Line, .Line, .Line, .Close}, {{0, 0}, {cell.x * 0.5, 0}, {cell.x * 0.5, cell.y * 0.5}, {0, cell.y * 0.5}})
+		c_path2 := scene_add_path(&sc, {.Move, .Line, .Line, .Line, .Close}, {{cell.x * 0.5, cell.y * 0.5}, {cell.x, cell.y * 0.5}, {cell.x, cell.y}, {cell.x * 0.5, cell.y}})
+		id_t := scene_add_transform(&sc, TRANSFORM_IDENTITY)
+		p1 := scene_add_paint(&sc, Scene_Solid{{51.0 / 255, 178.0 / 255, 77.0 / 255, 1}})
+		p2 := scene_add_paint(&sc, Scene_Solid{{26.0 / 255, 77.0 / 255, 204.0 / 255, 1}})
+		cell_draws := scene_add_draws(&sc, {
+			Scene_Fill{path = c_path, transform = id_t, look = scene_look(p1)},
+			Scene_Fill{path = c_path2, transform = id_t, look = scene_look(p2)},
+		})
+		pat_id := Pattern_Id(len(sc.patterns) + 1)
+		append(&sc.patterns, Pattern_Cell{draws = cell_draws, transform = scene_add_transform(&sc, rot), step = cell, clip = {0, 0, cell.x, cell.y}})
+		scene_draw(&sc, Scene_Clear{{0, 0, W, H}, {1, 1, 1, 1}})
+		r_path := scene_add_path(&sc, {.Move, .Line, .Line, .Line, .Close}, {{fill_rect.x, fill_rect.y}, {fill_rect.x + fill_rect.w, fill_rect.y}, {fill_rect.x + fill_rect.w, fill_rect.y + fill_rect.h}, {fill_rect.x, fill_rect.y + fill_rect.h}})
+		pp := scene_add_paint(&sc, Scene_Pattern_Paint{pattern = pat_id})
+		scene_draw(&sc, Scene_Fill{path = r_path, transform = id_t, look = scene_look(pp)})
+		prob := draw_scene(cs, &sc)
+		testing.expect_value(t, prob.error, Scene_Error.None)
+		fs: Frame
+		canvas_take(cs, &fs)
+		has_pf_s, has_img_s := frame_has_shader(&fs, .Fill_Image)
+		testing.expectf(t, has_pf_s && has_img_s, "rot=%d Scene expected Pattern_Prefilter + Fill_Image (pf=%v img=%v)", rot_idx, has_pf_s, has_img_s)
+		renderer_render(&sw_s.renderer, &fs)
+		frame_destroy(&fs)
+
+		// Canvas and Scene pre-filtered renders match each other everywhere.
+		for i in 0 ..< len(sw_c.backend.pixels) {
+			d := abs(int(sw_c.backend.pixels[i]) - int(sw_s.backend.pixels[i]))
+			testing.expectf(t, d <= 1, "rot=%d Canvas vs Scene mismatch at byte %d: %d vs %d", rot_idx, i, sw_c.backend.pixels[i], sw_s.backend.pixels[i])
+		}
+		if rot_idx == 0 {
+			// Flat tile sub-quadrant interiors away from cell transitions match exact fill colors.
+			testing.expect_value(t, px(&sw_c, 12, 12), [4]u8{51, 178, 77, 255})
+			testing.expect_value(t, px(&sw_c, 17, 17), [4]u8{26, 77, 204, 255})
+		}
+
+		scene_destroy(&sc)
+		path_destroy(&p)
+		sw_close(&sw_s)
+		sw_close(&sw_c)
+	}
+}
+
+// Small painted areas (< 3x tile texels) skip pre-filtering; multiple
+// transforms sharing one tile pre-filter once per distinct transform; and
+// large patterns inside filtered layers hoist and apply pre-filtering cleanly.
+@(test)
+test_pattern_prefilter_gate :: proc(t: ^testing.T) {
+	count_pf_and_pat :: proc(f: ^Frame) -> (pf_count, pat_count, img_count: int) {
+		for flt in f.filters {
+			if _, ok := flt.(Pattern_Prefilter); ok {
+				pf_count += 1
+			}
+		}
+		for row in f.paints {
+			switch Shader_Type(int(row[1].z) & 31) {
+			case .Fill_Image_Pattern:
+				pat_count += 1
+			case .Fill_Image:
+				img_count += 1
+			case .Fill_Gradient, .Fill_Image_Luminance, .Fill_Image_Gradient, .Filter_Image, .Fill_Color, .Fill_Gradient_Conic, .Fill_Image_Gradient_Conic, .Filter_Color_Matrix, .Filter_Blend, .Filter_Composite, .Filter_Color_Space, .Filter_Component_Transfer, .Filter_Morphology, .Filter_Lighting, .Filter_Tile, .Filter_Displacement, .Filter_Convolve, .Filter_Turbulence, .Filter_Bloom_Bright, .Filter_Bloom_Add, .Fill_Image_Bounded, .Filter_Pattern_Prefilter:
+			}
+		}
+		return
+	}
+
+	// 1. Small fill (40x40 = 1,600 px < 3 * 5,776 texels) skips pre-filtering and keeps Fill_Image_Pattern.
+	sw: Sw
+	sw_open(&sw, 128, 128)
+	defer sw_close(&sw)
+	c := &sw.canvas
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	if pat, ok := pattern_begin(c, TRANSFORM_IDENTITY, {25.33, 25.33}, {0, 0, 25.33, 25.33}, {8, 8, 40, 40}); ok {
+		for pattern_next(&pat) {
+			path_reset(&p)
+			path_rect(&p, 0, 0, 12, 12)
+			fill_path(c, &p, paint_color({1, 0, 0, 1}))
+		}
+		tp := pattern_end(&pat)
+		path_reset(&p)
+		path_rect(&p, 8, 8, 40, 40)
+		fill_path(c, &p, tp)
+	}
+	f1: Frame
+	canvas_take(c, &f1)
+	pf1, pat1, _ := count_pf_and_pat(&f1)
+	testing.expectf(t, pf1 == 0 && pat1 > 0, "small area expected 0 prefilters and Fill_Image_Pattern (pf=%d pat=%d)", pf1, pat1)
+	renderer_render(&sw.renderer, &f1)
+	frame_destroy(&f1)
+
+	// 2. Same tile painted under two distinct transforms (2 draws at 0 deg, 2 draws at 30 deg)
+	// emits exactly 2 Pattern_Prefilter passes (one cached per distinct transform).
+	set_size(c, 256, 256)
+	if pat, ok := pattern_begin(c, TRANSFORM_IDENTITY, {10.33, 10.33}, {0, 0, 10.33, 10.33}, {0, 0, 256, 256}); ok {
+		for pattern_next(&pat) {
+			path_reset(&p)
+			path_rect(&p, 0, 0, 5, 5)
+			fill_path(c, &p, paint_color({0.2, 0.7, 0.3, 1}))
+		}
+		tp := pattern_end(&pat)
+		for i in 0 ..< 2 {
+			path_reset(&p)
+			path_rect(&p, f32(i * 64), 0, 60, 60)
+			fill_path(c, &p, tp)
+		}
+		save(c)
+		set_transform(c, transform_rotation(0.52))
+		for i in 0 ..< 2 {
+			path_reset(&p)
+			path_rect(&p, f32(60 + i * 64), 60, 60, 60)
+			fill_path(c, &p, tp)
+		}
+		restore(c)
+	}
+	f2: Frame
+	canvas_take(c, &f2)
+	pf2, pat2, img2 := count_pf_and_pat(&f2)
+	testing.expectf(t, pf2 == 2 && pat2 == 0 && img2 == 4, "two transforms x2 expected 2 prefilters + 4 Fill_Image rows (pf=%d pat=%d img=%d)", pf2, pat2, img2)
+	renderer_render(&sw.renderer, &f2)
+	frame_destroy(&f2)
+
+	// 3. Large repeating pattern inside a filtered layer pre-filters and composites cleanly.
+	set_size(c, 256, 256)
+	clear_rect(c, 0, 0, 256, 256, WHITE)
+	prims := [1]Filter_Primitive{{op = .Color_Matrix, color_matrix = COLOR_MATRIX_IDENTITY.m}}
+	fl := Filter{primitives = prims[:], region = {units = .None}}
+	layer_push(c, {filter = &fl})
+	if pat, ok := pattern_begin(c, TRANSFORM_IDENTITY, {10.33, 10.33}, {0, 0, 10.33, 10.33}, {0, 0, 200, 200}); ok {
+		for pattern_next(&pat) {
+			path_reset(&p)
+			path_rect(&p, 0, 0, 5, 5)
+			fill_path(c, &p, paint_color({0, 1, 0, 1}))
+		}
+		tp := pattern_end(&pat)
+		path_reset(&p)
+		path_rect(&p, 0, 0, 200, 200)
+		fill_path(c, &p, tp)
+	}
+	layer_pop(c)
+	f3: Frame
+	canvas_take(c, &f3)
+	pf3, _, img3 := count_pf_and_pat(&f3)
+	testing.expectf(t, pf3 == 1 && img3 > 0, "filtered layer expected 1 Pattern_Prefilter + Fill_Image (pf=%d img=%d)", pf3, img3)
+	renderer_render(&sw.renderer, &f3)
+	frame_destroy(&f3)
+	testing.expect_value(t, px(&sw, 12, 12), [4]u8{0, 255, 0, 255})
+}

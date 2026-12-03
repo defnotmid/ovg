@@ -67,6 +67,7 @@ Shader_Type :: enum u8 {
 	// (Copy, Source_In) composited with it leaves those pixels as they
 	// were (a layer's bounded composite).
 	Fill_Image_Bounded        = 23,
+	Filter_Pattern_Prefilter  = 24,
 }
 
 // A paint (a row of `Frame.paints`), shared by every draw of it: what it

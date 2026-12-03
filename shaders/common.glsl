@@ -35,6 +35,7 @@ const int FILTER_CONVOLVE = 19;
 const int FILTER_TURBULENCE = 20;
 const int FILTER_BLOOM_BRIGHT = 21;
 const int FILTER_BLOOM_ADD = 22;
+const int FILTER_PATTERN_PREFILTER = 24;
 
 const float TAU = 6.28318530717958647692528676655900577;
 
@@ -52,6 +53,123 @@ vec4 apply_tt(vec4 color, int tt) {
     if (tt == 1) return vec4(color.xyz * color.w, color.w);
     if (tt == 2) return vec4(color.x);
     return color;
+}
+
+// Pairs up to 4 adjacent texels overlapping `[c - h, c + h]` along one axis
+// into up to 2 bilinear tap coordinates `u` and normalized weights `w`.
+void pattern_axis_taps2(float c, float h, float inv_tex, out vec2 u, out vec2 w) {
+    if (h <= 1e-4) {
+        u = vec2(c * inv_tex, 0.0);
+        w = vec2(1.0, 0.0);
+        return;
+    }
+    float a = c - h;
+    float b = c + h;
+    float k0 = floor(a);
+    float w0a = max(0.0, min(b, k0 + 1.0) - max(a, k0));
+    float w0b = max(0.0, min(b, k0 + 2.0) - max(a, k0 + 1.0));
+    float w1a = max(0.0, min(b, k0 + 3.0) - max(a, k0 + 2.0));
+    float w1b = max(0.0, min(b, k0 + 4.0) - max(a, k0 + 3.0));
+    float s0 = w0a + w0b;
+    float s1 = w1a + w1b;
+    float inv_total = 1.0 / (s0 + s1);
+    w = vec2(s0, s1) * inv_total;
+    u = vec2(
+        (k0 + 0.5 + (s0 > 0.0 ? w0b / s0 : 0.0)) * inv_tex,
+        (k0 + 2.5 + (s1 > 0.0 ? w1b / s1 : 0.0)) * inv_tex
+    );
+}
+
+// Pairs up to 6 adjacent texels overlapping `[c - h, c + h]` along one axis
+// into up to 3 bilinear tap coordinates `u` and normalized weights `w`.
+void pattern_axis_taps(float c, float h, float inv_tex, out vec3 u, out vec3 w) {
+    if (h <= 1e-4) {
+        u = vec3(c * inv_tex, 0.0, 0.0);
+        w = vec3(1.0, 0.0, 0.0);
+        return;
+    }
+    float a = c - h;
+    float b = c + h;
+    float k0 = floor(a);
+    float w0a = max(0.0, min(b, k0 + 1.0) - max(a, k0));
+    float w0b = max(0.0, min(b, k0 + 2.0) - max(a, k0 + 1.0));
+    float w1a = max(0.0, min(b, k0 + 3.0) - max(a, k0 + 2.0));
+    float w1b = max(0.0, min(b, k0 + 4.0) - max(a, k0 + 3.0));
+    float w2a = max(0.0, min(b, k0 + 5.0) - max(a, k0 + 4.0));
+    float w2b = max(0.0, min(b, k0 + 6.0) - max(a, k0 + 5.0));
+    float s0 = w0a + w0b;
+    float s1 = w1a + w1b;
+    float s2 = w2a + w2b;
+    float inv_total = 1.0 / (s0 + s1 + s2);
+    w = vec3(s0, s1, s2) * inv_total;
+    u = vec3(
+        (k0 + 0.5 + (s0 > 0.0 ? w0b / s0 : 0.0)) * inv_tex,
+        (k0 + 2.5 + (s1 > 0.0 ? w1b / s1 : 0.0)) * inv_tex,
+        (k0 + 4.5 + (s2 > 0.0 ? w2b / s2 : 0.0)) * inv_tex
+    );
+}
+
+// Samples a repeating pattern tile of size `tex_size` at texel coordinate `c`
+// averaged over a pixel footprint `(du_tex, dv_tex)` in tile texels:
+// axis-aligned footprints integrate exact texel overlaps paired into 1..2
+// bilinear reads per axis (up to 4 taps at 3x), or 1..3 (up to 9 taps) on
+// wider aligned footprints; rotated/skewed or wider footprints fall back to
+// the `sx x sy` sub-pixel bilinear grid.
+vec4 sample_pattern_footprint(vec2 c, vec2 du_tex, vec2 dv_tex, vec2 tex_size, int sx, int sy) {
+    vec2 inv_tex = 1.0 / tex_size;
+    bool aligned = (abs(du_tex.y) <= 1e-4 && abs(dv_tex.x) <= 1e-4) || (abs(du_tex.x) <= 1e-4 && abs(dv_tex.y) <= 1e-4);
+    if (aligned) {
+        vec2 h = 0.5 * (abs(du_tex) + abs(dv_tex));
+        vec2 k0 = floor(c - h);
+        vec2 k1 = max(ceil(c + h) - 1.0, k0);
+        if (k1.x - k0.x <= 3.0 && k1.y - k0.y <= 3.0) {
+            vec2 ux, wx, uy, wy;
+            pattern_axis_taps2(c.x, h.x, inv_tex.x, ux, wx);
+            pattern_axis_taps2(c.y, h.y, inv_tex.y, uy, wy);
+            vec4 sum = TEX_LOD(vec2(ux.x, uy.x), 0.0) * (wx.x * wy.x);
+            if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.x), 0.0) * (wx.y * wy.x);
+            if (wy.y > 0.0) {
+                sum += TEX_LOD(vec2(ux.x, uy.y), 0.0) * (wx.x * wy.y);
+                if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.y), 0.0) * (wx.y * wy.y);
+            }
+            return sum;
+        }
+        if (k1.x - k0.x <= 5.0 && k1.y - k0.y <= 5.0) {
+            vec3 ux, wx, uy, wy;
+            pattern_axis_taps(c.x, h.x, inv_tex.x, ux, wx);
+            pattern_axis_taps(c.y, h.y, inv_tex.y, uy, wy);
+            vec4 sum = TEX_LOD(vec2(ux.x, uy.x), 0.0) * (wx.x * wy.x);
+            if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.x), 0.0) * (wx.y * wy.x);
+            if (wx.z > 0.0) sum += TEX_LOD(vec2(ux.z, uy.x), 0.0) * (wx.z * wy.x);
+            if (wy.y > 0.0) {
+                sum += TEX_LOD(vec2(ux.x, uy.y), 0.0) * (wx.x * wy.y);
+                if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.y), 0.0) * (wx.y * wy.y);
+                if (wx.z > 0.0) sum += TEX_LOD(vec2(ux.z, uy.y), 0.0) * (wx.z * wy.y);
+            }
+            if (wy.z > 0.0) {
+                sum += TEX_LOD(vec2(ux.x, uy.z), 0.0) * (wx.x * wy.z);
+                if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.z), 0.0) * (wx.y * wy.z);
+                if (wx.z > 0.0) sum += TEX_LOD(vec2(ux.z, uy.z), 0.0) * (wx.z * wy.z);
+            }
+            return sum;
+        }
+    }
+    vec2 du = du_tex * inv_tex;
+    vec2 dv = dv_tex * inv_tex;
+    float step_x = 1.0 / float(sx);
+    float step_y = 1.0 / float(sy);
+    vec2 start = c * inv_tex + du * (0.5 * step_x - 0.5) + dv * (0.5 * step_y - 0.5);
+    vec2 dx = du * step_x;
+    vec2 dy = dv * step_y;
+    vec4 sum = vec4(0.0);
+    for (int iy = 0; iy < sy; iy++) {
+        vec2 p = start + dy * float(iy);
+        for (int ix = 0; ix < sx; ix++) {
+            sum += TEX_LOD(p, 0.0);
+            p += dx;
+        }
+    }
+    return sum * (step_x * step_y);
 }
 
 #ifdef QUAD_UNIT
@@ -172,129 +290,17 @@ vec2 image_point(vec2 fpos) {
     return p;
 }
 
-// Pairs up to 4 adjacent texels overlapping `[c - h, c + h]` along one axis
-// into up to 2 bilinear tap coordinates `u` and normalized weights `w`.
-void pattern_axis_taps2(float c, float h, float inv_tex, out vec2 u, out vec2 w) {
-    if (h <= 1e-4) {
-        u = vec2(c * inv_tex, 0.0);
-        w = vec2(1.0, 0.0);
-        return;
-    }
-    float a = c - h;
-    float b = c + h;
-    float k0 = floor(a);
-    float w0a = max(0.0, min(b, k0 + 1.0) - max(a, k0));
-    float w0b = max(0.0, min(b, k0 + 2.0) - max(a, k0 + 1.0));
-    float w1a = max(0.0, min(b, k0 + 3.0) - max(a, k0 + 2.0));
-    float w1b = max(0.0, min(b, k0 + 4.0) - max(a, k0 + 3.0));
-    float s0 = w0a + w0b;
-    float s1 = w1a + w1b;
-    float inv_total = 1.0 / (s0 + s1);
-    w = vec2(s0, s1) * inv_total;
-    u = vec2(
-        (k0 + 0.5 + (s0 > 0.0 ? w0b / s0 : 0.0)) * inv_tex,
-        (k0 + 2.5 + (s1 > 0.0 ? w1b / s1 : 0.0)) * inv_tex
-    );
-}
-
-// Pairs up to 6 adjacent texels overlapping `[c - h, c + h]` along one axis
-// into up to 3 bilinear tap coordinates `u` and normalized weights `w`.
-void pattern_axis_taps(float c, float h, float inv_tex, out vec3 u, out vec3 w) {
-    if (h <= 1e-4) {
-        u = vec3(c * inv_tex, 0.0, 0.0);
-        w = vec3(1.0, 0.0, 0.0);
-        return;
-    }
-    float a = c - h;
-    float b = c + h;
-    float k0 = floor(a);
-    float w0a = max(0.0, min(b, k0 + 1.0) - max(a, k0));
-    float w0b = max(0.0, min(b, k0 + 2.0) - max(a, k0 + 1.0));
-    float w1a = max(0.0, min(b, k0 + 3.0) - max(a, k0 + 2.0));
-    float w1b = max(0.0, min(b, k0 + 4.0) - max(a, k0 + 3.0));
-    float w2a = max(0.0, min(b, k0 + 5.0) - max(a, k0 + 4.0));
-    float w2b = max(0.0, min(b, k0 + 6.0) - max(a, k0 + 5.0));
-    float s0 = w0a + w0b;
-    float s1 = w1a + w1b;
-    float s2 = w2a + w2b;
-    float inv_total = 1.0 / (s0 + s1 + s2);
-    w = vec3(s0, s1, s2) * inv_total;
-    u = vec3(
-        (k0 + 0.5 + (s0 > 0.0 ? w0b / s0 : 0.0)) * inv_tex,
-        (k0 + 2.5 + (s1 > 0.0 ? w1b / s1 : 0.0)) * inv_tex,
-        (k0 + 4.5 + (s2 > 0.0 ? w2b / s2 : 0.0)) * inv_tex
-    );
-}
-
-// Samples a supersampled pattern tile or Area-sampled frame image at `fpos`:
-// axis-aligned footprints integrate exact texel overlaps paired into 1..2
-// bilinear reads per axis (up to 4 taps at 3x), or 1..3 (up to 9 taps) on
-// wider aligned footprints; rotated/skewed or wider footprints fall back to
-// the `sx x sy` sub-pixel bilinear grid.
+// Samples a supersampled pattern tile or Area-sampled frame image at `fpos`.
 vec4 sample_pattern(vec2 fpos) {
     vec2 inv_ext = 1.0 / P(4).xy;
     vec2 du = vec2(P(0).x, P(0).y) * inv_ext;
     vec2 dv = vec2(P(0).z, P(0).w) * inv_ext;
     vec2 base = paint_point(fpos) * inv_ext;
     vec2 tex_size = vec2(textureSize(ovg_push.tex, 0));
-    vec2 du_tex = du * tex_size;
-    vec2 dv_tex = dv * tex_size;
-    bool aligned = (abs(du_tex.y) <= 1e-4 && abs(dv_tex.x) <= 1e-4) || (abs(du_tex.x) <= 1e-4 && abs(dv_tex.y) <= 1e-4);
-    if (aligned) {
-        vec2 c = base * tex_size;
-        vec2 h = 0.5 * (abs(du_tex) + abs(dv_tex));
-        vec2 k0 = floor(c - h);
-        vec2 k1 = max(ceil(c + h) - 1.0, k0);
-        vec2 inv_tex = 1.0 / tex_size;
-        if (k1.x - k0.x <= 3.0 && k1.y - k0.y <= 3.0) {
-            vec2 ux, wx, uy, wy;
-            pattern_axis_taps2(c.x, h.x, inv_tex.x, ux, wx);
-            pattern_axis_taps2(c.y, h.y, inv_tex.y, uy, wy);
-            vec4 sum = TEX_LOD(vec2(ux.x, uy.x), 0.0) * (wx.x * wy.x);
-            if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.x), 0.0) * (wx.y * wy.x);
-            if (wy.y > 0.0) {
-                sum += TEX_LOD(vec2(ux.x, uy.y), 0.0) * (wx.x * wy.y);
-                if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.y), 0.0) * (wx.y * wy.y);
-            }
-            return sum;
-        }
-        if (k1.x - k0.x <= 5.0 && k1.y - k0.y <= 5.0) {
-            vec3 ux, wx, uy, wy;
-            pattern_axis_taps(c.x, h.x, inv_tex.x, ux, wx);
-            pattern_axis_taps(c.y, h.y, inv_tex.y, uy, wy);
-            vec4 sum = TEX_LOD(vec2(ux.x, uy.x), 0.0) * (wx.x * wy.x);
-            if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.x), 0.0) * (wx.y * wy.x);
-            if (wx.z > 0.0) sum += TEX_LOD(vec2(ux.z, uy.x), 0.0) * (wx.z * wy.x);
-            if (wy.y > 0.0) {
-                sum += TEX_LOD(vec2(ux.x, uy.y), 0.0) * (wx.x * wy.y);
-                if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.y), 0.0) * (wx.y * wy.y);
-                if (wx.z > 0.0) sum += TEX_LOD(vec2(ux.z, uy.y), 0.0) * (wx.z * wy.y);
-            }
-            if (wy.z > 0.0) {
-                sum += TEX_LOD(vec2(ux.x, uy.z), 0.0) * (wx.x * wy.z);
-                if (wx.y > 0.0) sum += TEX_LOD(vec2(ux.y, uy.z), 0.0) * (wx.y * wy.z);
-                if (wx.z > 0.0) sum += TEX_LOD(vec2(ux.z, uy.z), 0.0) * (wx.z * wy.z);
-            }
-            return sum;
-        }
-    }
     int flags = paint_flags();
     int sx = ((flags >> 15) & 3) + 1;
     int sy = ((flags >> 17) & 3) + 1;
-    float step_x = 1.0 / float(sx);
-    float step_y = 1.0 / float(sy);
-    vec2 start = base + du * (0.5 * step_x - 0.5) + dv * (0.5 * step_y - 0.5);
-    vec2 dx = du * step_x;
-    vec2 dy = dv * step_y;
-    vec4 sum = vec4(0.0);
-    for (int iy = 0; iy < sy; iy++) {
-        vec2 p = start + dy * float(iy);
-        for (int ix = 0; ix < sx; ix++) {
-            sum += TEX_LOD(p, 0.0);
-            p += dx;
-        }
-    }
-    return sum * (step_x * step_y);
+    return sample_pattern_footprint(base * tex_size, du * tex_size, dv * tex_size, tex_size, sx, sy);
 }
 
 // The paint's colour at `fpos` for the fill types (gradients, images, solid

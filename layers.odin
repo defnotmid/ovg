@@ -596,6 +596,21 @@ pattern_tile_flags :: proc "contextless" (plan: Pattern_Tile_Plan) -> Image_Flag
 	return flags
 }
 
+// Pre-filtering parameters for a repeating supersampled tile sampled under
+// tile-to-target transform `to_space` (translation-independent).
+@(private)
+pattern_prefilter_params :: proc "contextless" (size: [2]u32, to_space: Transform2D) -> (pf: Pattern_Prefilter, ok: bool) {
+	inv := transform_inverse(to_space)
+	du := Vec2{inv[0] if size.x > 1 else 0, inv[1] if size.y > 1 else 0}
+	dv := Vec2{inv[2] if size.x > 1 else 0, inv[3] if size.y > 1 else 0}
+	sx := i32(clamp(int(math.round(math.hypot(du.x, du.y))), 1, 4))
+	sy := i32(clamp(int(math.round(math.hypot(dv.x, dv.y))), 1, 4))
+	if sx <= 1 && sy <= 1 {
+		return {}, false
+	}
+	return Pattern_Prefilter{du = du, dv = dv, sx = sx, sy = sy}, true
+}
+
 // Transforms between pattern cell space, tile image pixels, and outer space
 // for a planned pattern tile with cell-to-outer transform `t` and `origin`.
 @(private)
@@ -687,12 +702,10 @@ layer_image_release :: proc(ls: ^Layer_Stack, id: Image_Id) {
 	}
 }
 
-// An image of `pool` free this frame (exact size, format and flags), else
-// a new one, made the render target. Layers pushed until
-// `layer_offscreen_end` work in it: a blend reads it as the backdrop, so
-// its layers must be its size, and they keep its precision.
+// Claims a pooled image from `pool` free this frame (exact size, format and
+// flags), or creates one without switching render target.
 @(private)
-layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
+layer_pool_take :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
 	id := Image_Id{}
 	// Reused within the frame only once released, and then only where that
 	// is how images share memory (Backend.transient_by_lifetime).
@@ -712,6 +725,46 @@ layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pool
 		id, _ = create_image_empty(c, w, h, format, flags)
 		append(pool, Pooled_Layer{id, w, h, format, true, ls.frame, 0})
 	}
+	return id
+}
+
+// Records `rec_filter_image(c, target, filter, source)` hoisted before any
+// currently open layer pushed at or after `ready_cmd`, returning whether the
+// filtered output is visible outside all open layers (cacheable for the frame).
+@(private)
+layer_filter_image_hoisted :: proc(ls: ^Layer_Stack, c: ^Canvas, target: Image_Id, filter: Image_Filter, source: Image_Id, ready_cmd: int) -> (cacheable: bool) {
+	k0 := len(ls.frames)
+	for k0 > 0 && ls.frames[k0 - 1].mark.commands >= ready_cmd {
+		k0 -= 1
+	}
+	if k0 == len(ls.frames) {
+		rec_filter_image(c, target, filter, source)
+		return len(ls.frames) == 0
+	}
+	at := ls.frames[k0].mark.commands
+	f_at := ls.frames[k0].mark.filters
+	inject_at(&c.filters, f_at, filter)
+	for &cmd in c.commands[at:] {
+		if fi, ok := &cmd.type.(Cmd_Filter_Image); ok && int(fi.filter) >= f_at {
+			fi.filter += 1
+		}
+	}
+	inject_at(&c.commands, at, Command{type = Cmd_Filter_Image{target, u32(f_at)}, image = source})
+	for &f in ls.frames[k0:] {
+		f.mark.commands += 1
+		f.mark.filters += 1
+		f.content += 1
+	}
+	return k0 == 0
+}
+
+// An image of `pool` free this frame (exact size, format and flags), else
+// a new one, made the render target. Layers pushed until
+// `layer_offscreen_end` work in it: a blend reads it as the backdrop, so
+// its layers must be its size, and they keep its precision.
+@(private)
+layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
+	id := layer_pool_take(ls, c, pool, w, h, format, flags)
 	layer_offscreen_into(ls, c, id, w, h, format, false)
 	return id
 }

@@ -179,6 +179,14 @@ Bloom_Add :: struct {
 	encoded:   bool,
 }
 
+// Convolves a repeating supersampled pattern tile by the pixel footprint
+// `(du, dv)` in tile texels, falling back to an `sx x sy` sub-pixel grid
+// when rotated, so painted draws read it with one bilinear tap.
+Pattern_Prefilter :: struct {
+	du, dv: Vec2,
+	sx, sy: i32,
+}
+
 // SVG feColorMatrix: rows R, G, B, A of [r g b a 1] coefficients (the fifth
 // column is an offset in 0..1 units), applied to straight color, clamped,
 // then premultiplied.
@@ -475,6 +483,7 @@ Image_Filter :: union {
 	Turbulence,
 	Bloom_Bright,
 	Bloom_Add,
+	Pattern_Prefilter,
 }
 
 // The second input of a two-input filter (zero for one-input filters).
@@ -640,6 +649,10 @@ filter_plan :: proc "contextless" (filter: Image_Filter, src, dst: Image_Info, b
 		frag[10].w = f32(Shader_Type.Filter_Bloom_Add)
 		frag[0] = v.uv
 		frag[1] = {v.intensity, 1 if v.encoded else 0, 0, 0}
+	case Pattern_Prefilter:
+		frag[10].w = f32(Shader_Type.Filter_Pattern_Prefilter)
+		frag[0] = {v.du.x, v.du.y, v.dv.x, v.dv.y}
+		frag[1] = {f32(max(v.sx, 1)), f32(max(v.sy, 1)), 0, 0}
 	case Gaussian_Blur, Blur_XY, Morphology, Turbulence:
 		return {}, false
 	}

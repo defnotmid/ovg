@@ -122,9 +122,22 @@ Scene_Renderer :: struct {
 	// Per Scene paint, its row for this record (scene_paint_row), made in
 	// the mode current then: `mode` names the current one (main's, a
 	// pattern cell's, a knockout's shape pass), `modes` counts them.
-	paint_rows:  [dynamic]Scene_Paint_Row,
-	mode:        u32,
-	modes:       u32,
+	paint_rows:      [dynamic]Scene_Paint_Row,
+	mode:            u32,
+	modes:           u32,
+	// Active layer stack during scene_record and cached pre-filtered tiles.
+	ls:              ^Layer_Stack,
+	tile_prefilters: [dynamic]Scene_Tile_Prefilter,
+	target_stack:    [dynamic]Scene_Image_Id,
+	image_ready_cmd: [dynamic]int,
+	image_painted_px:[dynamic]f32,
+}
+
+@(private)
+Scene_Tile_Prefilter :: struct {
+	src: Image_Id,
+	pf:  Pattern_Prefilter,
+	dst: Image_Id,
 }
 
 // A Scene paint's row in the frame, the mode it was made in, and whether
@@ -172,10 +185,17 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 	space :: proc "contextless" (r: ^Scene_Renderer, s: ^Scene, t: Transform_Id, draw: Transform2D) -> Transform2D {
 		return global(local(r, transform_multiply(s.transforms[t - 1], r.base), draw), draw)
 	}
-	image_row :: proc(r: ^Scene_Renderer, c: ^Canvas, img: Scene_Image_Id, tint: Color, t: Transform2D, supersample := false) -> (Params, Image_Id) {
+	image_row :: proc(r: ^Scene_Renderer, c: ^Canvas, img: Scene_Image_Id, tint: Color, t: Transform2D, supersample := false, repeating := false) -> (Params, Image_Id) {
 		size := r.sizes[img - 1]
 		id := r.images[img - 1]
-		return params_image(&c.images, id, {}, {f32(size.x), f32(size.y)}, 0, tint, t, supersample), id
+		use_ss := supersample
+		if use_ss && repeating {
+			if pf_img, did_pf := scene_prefilter_tile(r, c, id, size, t, r.image_ready_cmd[img - 1], r.image_painted_px[img - 1]); did_pf {
+				id = pf_img
+				use_ss = false
+			}
+		}
+		return params_image(&c.images, id, {}, {f32(size.x), f32(size.y)}, 0, tint, t, use_ss), id
 	}
 	white := Color{1, 1, 1, alpha}
 	if r.shape_pass {
@@ -184,7 +204,7 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 	if r.white {
 		if ip, is_image := s.paints[id - 1].(Scene_Image_Paint); is_image {
 			_, is_frame := s.images[ip.image - 1].(Frame_Image)
-			p, image = image_row(r, c, ip.image, white, space(r, s, ip.transform, draw), is_frame && ip.sampling == .Area)
+			p, image = image_row(r, c, ip.image, white, space(r, s, ip.transform, draw), is_frame && ip.sampling == .Area, ip.repeat == {.X, .Y})
 			return p, image, false
 		}
 		return params_color(white), {}, true
@@ -220,7 +240,7 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 		tint := scene_color(v.tint)
 		tint.a *= alpha
 		_, is_frame := s.images[v.image - 1].(Frame_Image)
-		p, image = image_row(r, c, v.image, tint, space(r, s, v.transform, draw), is_frame && v.sampling == .Area)
+		p, image = image_row(r, c, v.image, tint, space(r, s, v.transform, draw), is_frame && v.sampling == .Area, v.repeat == {.X, .Y})
 		return p, image, false
 	case Scene_Pattern_Paint:
 		// The tile repeating, from its pixels to where it's painted; an
@@ -229,7 +249,15 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else Color{1, 1, 1, 1}
 		tint.a *= alpha
 		m := global(local(r, transform_multiply(t.to_space, r.base), draw), draw)
-		return params_image(&c.images, t.image, {}, {f32(t.plan.size.x), f32(t.plan.size.y)}, 0, tint, m, t.plan.supersampled.x || t.plan.supersampled.y), t.image, false
+		id := t.image
+		use_ss := t.plan.supersampled.x || t.plan.supersampled.y
+		if use_ss && !t.plan.device_box && t.plan.repeat.x && t.plan.repeat.y {
+			if pf_img, did_pf := scene_prefilter_tile(r, c, t.image, t.plan.size, m, t.ready_cmd, t.painted_px); did_pf {
+				id = pf_img
+				use_ss = false
+			}
+		}
+		return params_image(&c.images, id, {}, {f32(t.plan.size.x), f32(t.plan.size.y)}, 0, tint, m, use_ss), id, false
 	}
 	return params_color({}), {}, false
 }
@@ -272,10 +300,52 @@ Scene_Layer_Mask :: struct {
 // space its painters draw in (the cell transform's).
 @(private)
 Scene_Tile :: struct {
-	image:    Image_Id,
-	plan:     Pattern_Tile_Plan,
-	to_image: Transform2D,
-	to_space: Transform2D,
+	image:      Image_Id,
+	plan:       Pattern_Tile_Plan,
+	to_image:   Transform2D,
+	to_space:   Transform2D,
+	ready_cmd:  int,
+	painted_px: f32,
+}
+
+// Minimum painted-to-tile-texel ratio required to amortize pre-filtering
+// across measured SW crossovers (~2.7x axis-aligned, ~1.2x rotated).
+@(private = "file")
+PATTERN_PREFILTER_MIN_AREA_RATIO :: f32(3)
+
+// Pre-filters repeating supersampled tile `src` once per distinct sampled
+// transform (keyed by footprint `(du, dv, sx, sy)`) using a pooled tile image
+// when total painted area meets `PATTERN_PREFILTER_MIN_AREA_RATIO * tile_texels`.
+@(private = "file")
+scene_prefilter_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, src: Image_Id, size: [2]u32, m: Transform2D, ready_cmd: int, painted_px: f32) -> (Image_Id, bool) {
+	if r.ls == nil || !image_id_valid(src) {
+		return src, false
+	}
+	tile_texels := f32(size.x) * f32(size.y)
+	if tile_texels <= 0 || painted_px < PATTERN_PREFILTER_MIN_AREA_RATIO * tile_texels {
+		return src, false
+	}
+	pf, ok := pattern_prefilter_params(size, m)
+	if !ok {
+		return src, false
+	}
+	for e in r.tile_prefilters {
+		if e.src == src &&
+		   abs(e.pf.du.x - pf.du.x) <= 1e-4 && abs(e.pf.du.y - pf.du.y) <= 1e-4 &&
+		   abs(e.pf.dv.x - pf.dv.x) <= 1e-4 && abs(e.pf.dv.y - pf.dv.y) <= 1e-4 &&
+		   e.pf.sx == pf.sx && e.pf.sy == pf.sy {
+			return e.dst, true
+		}
+	}
+	info, info_ok := image_info(c, src)
+	if !info_ok {
+		return src, false
+	}
+	dst := layer_pool_take(r.ls, c, &r.ls.tiles, info.width, info.height, info.format, info.flags)
+	if layer_filter_image_hoisted(r.ls, c, dst, pf, src, ready_cmd) {
+		append(&r.tile_prefilters, Scene_Tile_Prefilter{src, pf, dst})
+	}
+	return dst, true
 }
 
 @(private)
@@ -295,6 +365,10 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 	r.tiles = make([dynamic]Scene_Tile, allocator)
 	r.layer_ops = make([dynamic]Composite_Operation, allocator)
 	r.bounded = make([dynamic]Image_Id, allocator)
+	r.tile_prefilters = make([dynamic]Scene_Tile_Prefilter, allocator)
+	r.target_stack = make([dynamic]Scene_Image_Id, allocator)
+	r.image_ready_cmd = make([dynamic]int, allocator)
+	r.image_painted_px = make([dynamic]f32, allocator)
 	r.base = TRANSFORM_IDENTITY
 }
 
@@ -321,6 +395,10 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Canvas) {
 	delete(r.paint_rows)
 	delete(r.layer_ops)
 	delete(r.bounded)
+	delete(r.tile_prefilters)
+	delete(r.target_stack)
+	delete(r.image_ready_cmd)
+	delete(r.image_painted_px)
 }
 
 // Frees what recording a scene made for one render (images for borrowed
@@ -378,7 +456,9 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 	root := r.root
 	ls.scene_renderer = r
 	ls.scene = s
+	r.ls = ls
 	defer {
+		r.ls = nil
 		ls.scene_renderer = nil
 		ls.scene = nil
 	}
@@ -396,6 +476,13 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 	clear(&r.pushed_layer)
 	clear(&r.layer_ops)
 	clear(&r.bounded)
+	clear(&r.tile_prefilters)
+	clear(&r.target_stack)
+	resize(&r.image_ready_cmd, len(s.images))
+	slice.zero(r.image_ready_cmd[:])
+	resize(&r.image_painted_px, len(s.images))
+	slice.zero(r.image_painted_px[:])
+	scene_image_painted_areas(r, s)
 	r.alpha_pass, r.shape_pass = false, false
 	resize(&r.paint_rows, len(s.paints))
 	slice.zero(r.paint_rows[:])
@@ -1173,9 +1260,14 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			rec_filter_image(c, r.images[v.target - 1], s.image_filters[v.filter - 1], r.images[v.source - 1])
 		case Target_Push:
 			scene_target_begin(r, c, ls, s, v.image)
+			append(&r.target_stack, v.image)
 		case Target_Pop:
 			restore(c)
 			layer_offscreen_end(ls, c)
+			if len(r.target_stack) > 0 {
+				img_id := pop(&r.target_stack)
+				r.image_ready_cmd[img_id - 1] = len(c.commands)
+			}
 		case Scene_Backdrop_Blur:
 			if v.opacity <= 0 {
 				continue
@@ -1381,6 +1473,7 @@ scene_frame_image :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^
 		scene_target_begin(r, c, ls, s, id)
 		restore(c)
 		layer_offscreen_end(ls, c)
+		r.image_ready_cmd[k] = len(c.commands)
 	}
 }
 
@@ -1834,6 +1927,123 @@ scene_range_refs :: proc(s: ^Scene, rg: Range, out: ^[dynamic]u32) {
 	}
 }
 
+@(private = "file")
+clamped_bounds_area :: #force_inline proc "contextless" (b: Bounds, ext: Vec2) -> f32 {
+	w := min(b.maxx, ext.x) - max(b.minx, 0)
+	h := min(b.maxy, ext.y) - max(b.miny, 0)
+	return w * h if w > 0 && h > 0 else 0
+}
+
+@(private = "file")
+scene_draw_device_bounds :: proc "contextless" (s: ^Scene, d: Scene_Draw, ext: Vec2) -> (b: Bounds, has_bounds: bool) {
+	#partial switch v in d {
+	case Scene_Fill:
+		sp := s.paths[v.path - 1]
+		if pb := sp.bounds; pb.minx <= pb.maxx && pb.miny <= pb.maxy {
+			xf := s.transforms[v.transform - 1]
+			if sp.shape != nil {
+				xf = transform_multiply(shape_local(sp.shape), xf)
+			}
+			pad := v.edge.feather * 3 if v.edge.kind == .Smooth else 0
+			return device_bounds(pb, xf, pad), true
+		}
+	case Scene_Stroke:
+		style := s.strokes[v.style - 1]
+		if style.width <= 0 {
+			return {}, false
+		}
+		sp := s.paths[v.path - 1]
+		if pb := sp.bounds; pb.minx <= pb.maxx && pb.miny <= pb.maxy {
+			xf := s.transforms[v.transform - 1]
+			if sp.shape != nil {
+				return device_bounds(pb, transform_multiply(shape_local(sp.shape), xf), style.width * 0.5), true
+			}
+			if style.hairline {
+				return device_bounds(pb, xf, style.width * 0.5), true
+			}
+			pad := stroke_bounds_pad(style.width, style.miter_limit, style.join)
+			expanded := Bounds{pb.minx - pad, pb.miny - pad, pb.maxx + pad, pb.maxy + pad}
+			return device_bounds(expanded, xf, 0), true
+		}
+	case Scene_Glyphs, Scene_Markers:
+		return {0, 0, ext.x, ext.y}, true
+	}
+	return {}, false
+}
+
+// Sums clamped device painted areas per Area-sampled repeating Frame_Image
+// across `s.main` (and `s.masks`), assigning `r.extent.x * r.extent.y` if used in
+// non-device spaces (`s.filter_draws` or `s.patterns`).
+@(private = "file")
+scene_image_painted_areas :: proc(r: ^Scene_Renderer, s: ^Scene) {
+	area_img_at :: proc "contextless" (s: ^Scene, p: Paint_Id) -> (Scene_Image_Id, bool) {
+		if p == 0 {
+			return 0, false
+		}
+		ip, ok := s.paints[p - 1].(Scene_Image_Paint)
+		if !ok || ip.sampling != .Area || ip.repeat != {.X, .Y} {
+			return 0, false
+		}
+		_, is_frame := s.images[ip.image - 1].(Frame_Image)
+		return ip.image, is_frame
+	}
+	add_paint_area :: proc "contextless" (out: []f32, s: ^Scene, p: Paint_Id, area: f32) {
+		if id, ok := area_img_at(s, p); ok {
+			out[id - 1] += area
+		}
+	}
+	scan_device_range :: proc(out: []f32, s: ^Scene, rng: Range, ext: Vec2) {
+		for k in rng.start ..< rng.start + rng.count {
+			d := s.draws[k]
+			db, ok := scene_draw_device_bounds(s, d, ext)
+			if !ok {
+				continue
+			}
+			area := clamped_bounds_area(db, ext)
+			if area <= 0 {
+				continue
+			}
+			#partial switch v in d {
+			case Scene_Fill:
+				add_paint_area(out, s, v.paint, area)
+			case Scene_Stroke:
+				add_paint_area(out, s, v.paint, area)
+			case Scene_Glyphs:
+				add_paint_area(out, s, v.paint, area)
+			case Scene_Markers:
+				add_paint_area(out, s, v.paint, area)
+				add_paint_area(out, s, v.stroke, area)
+			}
+		}
+	}
+	scan_device_range(r.image_painted_px[:], s, s.main, r.extent)
+	for mk in s.masks {
+		scan_device_range(r.image_painted_px[:], s, mk.draws, r.extent)
+	}
+	full := r.extent.x * r.extent.y
+	mark_range_full :: proc(out: []f32, s: ^Scene, rng: Range, full: f32) {
+		for k in rng.start ..< rng.start + rng.count {
+			#partial switch v in s.draws[k] {
+			case Scene_Fill:
+				if id, ok := area_img_at(s, v.paint); ok { out[id - 1] = max(out[id - 1], full) }
+			case Scene_Stroke:
+				if id, ok := area_img_at(s, v.paint); ok { out[id - 1] = max(out[id - 1], full) }
+			case Scene_Glyphs:
+				if id, ok := area_img_at(s, v.paint); ok { out[id - 1] = max(out[id - 1], full) }
+			case Scene_Markers:
+				if id, ok := area_img_at(s, v.paint); ok { out[id - 1] = max(out[id - 1], full) }
+				if id, ok := area_img_at(s, v.stroke); ok { out[id - 1] = max(out[id - 1], full) }
+			}
+		}
+	}
+	for dr in s.filter_draws {
+		mark_range_full(r.image_painted_px[:], s, dr, full)
+	}
+	for cell in s.patterns {
+		mark_range_full(r.image_painted_px[:], s, cell.draws, full)
+	}
+}
+
 // Each painted pattern's tile, planned from where it is painted: in device
 // space (main's draws, and those of masks read there) or in a pattern
 // cell's (its draws, and those of masks read in it). `pattern_tile_plan`
@@ -1861,12 +2071,16 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 	for &b in dev_bounds {
 		b = {max(f32), max(f32), min(f32), min(f32)}
 	}
+	painted_px := make([]f32, len(s.patterns), context.temp_allocator)
+	full := [4]f32{0, 0, r.extent.x, r.extent.y}
+	full_area := r.extent.x * r.extent.y
 	for dr in s.filter_draws {
 		scene_range_refs(s, dr, &refs)
 		for it in refs {
 			device[it] = true
 			if int(it) >= nm {
-				dev_bounds[int(it) - nm] = [4]f32{0, 0, r.extent.x, r.extent.y}
+				dev_bounds[int(it) - nm] = full
+				painted_px[int(it) - nm] = max(painted_px[int(it) - nm], full_area)
 			}
 		}
 	}
@@ -1877,49 +2091,36 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 		pp, ok := s.paints[p - 1].(Scene_Pattern_Paint)
 		return pp.pattern, ok
 	}
-	add_paint_bounds :: proc "contextless" (dev_bounds: [][4]f32, pat: Pattern_Id, db: [4]f32) {
+	add_paint_bounds :: proc "contextless" (dev_bounds: [][4]f32, painted_px: []f32, pat: Pattern_Id, db: Bounds, ext: Vec2) {
 		b := &dev_bounds[pat - 1]
-		b^ = {min(b[0], db[0]), min(b[1], db[1]), max(b[2], db[2]), max(b[3], db[3])}
+		b^ = {min(b[0], db.minx), min(b[1], db.miny), max(b[2], db.maxx), max(b[3], db.maxy)}
+		painted_px[pat - 1] += clamped_bounds_area(db, ext)
 	}
-	full := [4]f32{0, 0, r.extent.x, r.extent.y}
 	for k in s.main.start ..< s.main.start + s.main.count {
-		#partial switch v in s.draws[k] {
+		d := s.draws[k]
+		db, ok := scene_draw_device_bounds(s, d, r.extent)
+		if !ok {
+			continue
+		}
+		#partial switch v in d {
 		case Scene_Fill:
-			if pat, ok := pattern_paint_at(s, v.paint); ok {
-				if pb := s.paths[v.path - 1].bounds; pb.minx <= pb.maxx && pb.miny <= pb.maxy {
-					pad := v.edge.feather * 3 if v.edge.kind == .Smooth else 0
-					db := device_bounds(pb, s.transforms[v.transform - 1], pad)
-					add_paint_bounds(dev_bounds, pat, {db.minx, db.miny, db.maxx, db.maxy})
-				}
+			if pat, pok := pattern_paint_at(s, v.paint); pok {
+				add_paint_bounds(dev_bounds, painted_px, pat, db, r.extent)
 			}
 		case Scene_Stroke:
-			if pat, ok := pattern_paint_at(s, v.paint); ok {
-				style := s.strokes[v.style - 1]
-				if style.width <= 0 {
-					continue
-				}
-				if pb := s.paths[v.path - 1].bounds; pb.minx <= pb.maxx && pb.miny <= pb.maxy {
-					if style.hairline {
-						db := device_bounds(pb, s.transforms[v.transform - 1], style.width * 0.5)
-						add_paint_bounds(dev_bounds, pat, {db.minx, db.miny, db.maxx, db.maxy})
-					} else {
-						pad := stroke_bounds_pad(style.width, style.miter_limit, style.join)
-						expanded := Bounds{pb.minx - pad, pb.miny - pad, pb.maxx + pad, pb.maxy + pad}
-						db := device_bounds(expanded, s.transforms[v.transform - 1], 0)
-						add_paint_bounds(dev_bounds, pat, {db.minx, db.miny, db.maxx, db.maxy})
-					}
-				}
+			if pat, pok := pattern_paint_at(s, v.paint); pok {
+				add_paint_bounds(dev_bounds, painted_px, pat, db, r.extent)
 			}
 		case Scene_Glyphs:
-			if pat, ok := pattern_paint_at(s, v.paint); ok {
-				add_paint_bounds(dev_bounds, pat, full)
+			if pat, pok := pattern_paint_at(s, v.paint); pok {
+				add_paint_bounds(dev_bounds, painted_px, pat, db, r.extent)
 			}
 		case Scene_Markers:
-			if pat, ok := pattern_paint_at(s, v.paint); ok {
-				add_paint_bounds(dev_bounds, pat, full)
+			if pat, pok := pattern_paint_at(s, v.paint); pok {
+				add_paint_bounds(dev_bounds, painted_px, pat, db, r.extent)
 			}
-			if pat, ok := pattern_paint_at(s, v.stroke); ok {
-				add_paint_bounds(dev_bounds, pat, full)
+			if pat, pok := pattern_paint_at(s, v.stroke); pok {
+				add_paint_bounds(dev_bounds, painted_px, pat, db, r.extent)
 			}
 		}
 	}
@@ -1947,6 +2148,7 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 				device[ref] ||= device[it]
 				if device[it] && int(ref) >= nm {
 					dev_bounds[int(ref) - nm] = full
+					painted_px[int(ref) - nm] = max(painted_px[int(ref) - nm], full_area)
 				}
 				for k in 0 ..< cells {
 					if in_cell[k][0] == it {
@@ -2009,11 +2211,21 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 			}
 			pattern_tile_trim(&plan, lo, hi, extent)
 		}
+		area := painted_px[p]
+		if !top_device {
+			for k in 0 ..< cells {
+				if in_cell[k][0] == it {
+					o := r.tiles[in_cell[k][1]]
+					area += f32(o.plan.size.x) * f32(o.plan.size.y)
+				}
+			}
+		}
 		to_image, to_space := pattern_tile_transforms(plan, t, {cell.clip.minx, cell.clip.miny})
 		r.tiles[p] = {
-			plan     = plan,
-			to_image = to_image,
-			to_space = to_space,
+			plan       = plan,
+			to_image   = to_image,
+			to_space   = to_space,
+			painted_px = area,
 		}
 		scene_range_refs(s, cell.draws, &refs)
 		for ref in refs {
@@ -2099,6 +2311,7 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, 
 	}
 	r.base, r.white = base, white
 	restore(c)
+	t.ready_cmd = len(c.commands)
 }
 
 // Pattern cell `cell`'s draws under `copy_base` (cell-to-tile transform), cut
