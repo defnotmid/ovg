@@ -1474,6 +1474,7 @@ main :: proc() {
 
 	fonts: vg.Font_Collection
 	vg.font_collection_init(&fonts, vg.DEFAULT_FONT_DATA)
+	fonts.default_family = fonts.fallback.family
 	defer vg.font_collection_destroy(&fonts)
 	font_bufs := make([dynamic][]u8)
 	defer {
