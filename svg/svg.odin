@@ -792,6 +792,12 @@ parser_open :: proc(p: ^Parser, doc: ^Document, data: []u8, opts: Parse_Options,
 		warn(p, "unsupported CSS selectors or at-rules are ignored")
 	}
 	css_sort_rules(&p.sheet)
+	for &r in p.sheet.rules {
+		if r.selector.n > 1 || (r.selector.n > 0 && r.selector.parts[0].first_child) {
+			p.has_scoped_css = true
+			break
+		}
+	}
 	for i in 0 ..< int(x.element_count) {
 		e := &x.elements[i]
 		if e.kind == .Element && local_name(e.ident) == "use" {
@@ -903,6 +909,9 @@ Parser :: struct {
 	def_depth:          int,
 	def_cycle_min:      int,
 	uses_context_paint: bool,
+	// Active shadow-tree root element id during <use> expansion (0 outside <use>).
+	css_root:           u32,
+	has_scoped_css:     bool,
 	// Scratch buffers for marker placement (watermark-indexed for nested markers).
 	marker_subs:  [dynamic]vg.Svg_Path_Subpath,
 	marker_segs:  [dynamic]vg.Svg_Path_Seg,
@@ -936,6 +945,7 @@ Use_Def :: struct {
 	depth:              int,
 	next:               i32,
 	uses_context_paint: bool,
+	css_root:           u32,
 }
 
 // The computed style of an element (CSS cascade and inheritance resolved).
@@ -1304,7 +1314,7 @@ collect_decls :: proc(p: ^Parser, el: u32, d: ^Decls) {
 	important_prop: [Prop]bool
 	if len(p.sheet.rules) > 0 {
 		for &r in p.sheet.rules {
-			if css_matches(&r.selector, p.x, el, p.budget) {
+			if css_matches(&r.selector, p.x, el, p.budget, p.css_root) {
 				for dc in p.sheet.decls[r.decls.start:][:r.decls.count] {
 					set_decl(d, &important_prop, dc.prop, dc.value, dc.important)
 				}
@@ -2463,7 +2473,10 @@ convert_use :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32) {
 	cst.fill_decl, cst.stroke_decl, cst.visible_decl = false, false, false
 	f := def_open(p)
 	append(&p.use_stack, Use_Frame{ref, f.depth})
+	prev_css_root := p.css_root
+	p.css_root = ref
 	defer {
+		p.css_root = prev_css_root
 		pop(&p.use_stack)
 		_, child_uses := def_close(p, f)
 		if child_uses && !p.in_clip {
@@ -2583,7 +2596,7 @@ find_use_def :: proc(p: ^Parser, el: u32, st: ^Computed) -> i32 {
 	vp := viewport(p)
 	for k := p.use_def_of[el]; k >= 0; k = p.use_defs[k].next {
 		d := &p.use_defs[k]
-		if d.viewport == vp && d.style == st^ {
+		if d.viewport == vp && (!p.has_scoped_css || d.css_root == p.css_root) && d.style == st^ {
 			return k
 		}
 	}
@@ -2592,7 +2605,7 @@ find_use_def :: proc(p: ^Parser, el: u32, st: ^Computed) -> i32 {
 
 @(private)
 add_use_def :: proc(p: ^Parser, el: u32, st: ^Computed, node: i32, elements, depth: int, uses_context_paint: bool) {
-	append(&p.use_defs, Use_Def{el, st^, viewport(p), node, elements, depth, p.use_def_of[el], uses_context_paint})
+	append(&p.use_defs, Use_Def{el, st^, viewport(p), node, elements, depth, p.use_def_of[el], uses_context_paint, p.css_root})
 	p.use_def_of[el] = i32(len(p.use_defs) - 1)
 }
 
@@ -3688,6 +3701,9 @@ chain_transform :: proc(p: ^Parser, chain: []u32, name: string, tag: string = ""
 // which inherit from where they are written, not where they are used).
 @(private)
 style_chain :: proc(p: ^Parser, el: u32) -> Computed {
+	prev_css_root := p.css_root
+	p.css_root = 0
+	defer p.css_root = prev_css_root
 	path: [64]u32
 	n := 0
 	for cur := el; n < len(path); {

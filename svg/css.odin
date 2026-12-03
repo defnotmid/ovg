@@ -594,7 +594,7 @@ css_parse_selector :: proc(s: string) -> (sel: Css_Selector, spec: u32, ok: bool
 }
 
 @(private)
-css_compound_matches :: proc(c: ^Css_Compound, x: ^xml.Document, el: u32) -> bool {
+css_compound_matches :: proc(c: ^Css_Compound, x: ^xml.Document, el: u32, root: u32 = 0) -> bool {
 	e := &x.elements[el]
 	if e.kind != .Element {
 		return false
@@ -655,7 +655,7 @@ css_compound_matches :: proc(c: ^Css_Compound, x: ^xml.Document, el: u32) -> boo
 		if !has_attr || !strings.contains(attr_val, c.attr_value) {return false}
 	}
 	if c.first_child {
-		if el == 0 {
+		if el == root {
 			return false
 		}
 		for v in x.elements[e.parent].value {
@@ -674,30 +674,30 @@ css_compound_matches :: proc(c: ^Css_Compound, x: ^xml.Document, el: u32) -> boo
 // counts against the budget's Css_Steps (descendant combinators backtrack):
 // past it, nothing matches.
 @(private)
-css_matches :: proc(sel: ^Css_Selector, x: ^xml.Document, el: u32, budget: ^vg.Budget) -> bool {
-	return css_match_from(sel, x, int(sel.n) - 1, el, budget)
+css_matches :: proc(sel: ^Css_Selector, x: ^xml.Document, el: u32, budget: ^vg.Budget, root: u32 = 0) -> bool {
+	return css_match_from(sel, x, int(sel.n) - 1, el, budget, root)
 }
 
 @(private)
-css_match_from :: proc(sel: ^Css_Selector, x: ^xml.Document, k: int, el: u32, budget: ^vg.Budget) -> bool {
-	if !vg.budget_take(budget, .Css_Steps) || !css_compound_matches(&sel.parts[k], x, el) {
+css_match_from :: proc(sel: ^Css_Selector, x: ^xml.Document, k: int, el: u32, budget: ^vg.Budget, root: u32 = 0) -> bool {
+	if !vg.budget_take(budget, .Css_Steps) || !css_compound_matches(&sel.parts[k], x, el, root) {
 		return false
 	}
 	if k == 0 {
 		return true
 	}
-	if el == 0 {
+	if el == root {
 		return false
 	}
 	parent := x.elements[el].parent
 	if sel.combinators[k] == '>' {
-		return css_match_from(sel, x, k - 1, parent, budget)
+		return css_match_from(sel, x, k - 1, parent, budget, root)
 	}
 	for a := parent;; a = x.elements[a].parent {
-		if css_match_from(sel, x, k - 1, a, budget) {
+		if css_match_from(sel, x, k - 1, a, budget, root) {
 			return true
 		}
-		if a == 0 || .Css_Steps in budget.hit {
+		if a == root || .Css_Steps in budget.hit {
 			return false
 		}
 	}

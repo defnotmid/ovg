@@ -2700,3 +2700,30 @@ test_svg_ref_percent_decoded_id :: proc(t: ^testing.T) {
 	fx_draw(&s)
 	testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 255, 0, 255})
 }
+
+@(test)
+test_svg_use_shadow_tree_css_scoping :: proc(t: ^testing.T) {
+	// Per SVG 2 §5.5.3 (Style Scoping and Inheritance), CSS complex selectors inside a <use>
+	// shadow tree do not match ancestors above the <use> target element.
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+		<style>
+			.outer rect { fill: red; }
+			.inner rect { fill: lime; }
+		</style>
+		<defs>
+			<g class="outer">
+				<g id="target" class="inner">
+					<rect width="40" height="40"/>
+				</g>
+			</g>
+		</defs>
+		<g class="outer">
+			<use href="#target" x="0" y="0"/>
+		</g>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 255, 0, 255})
+}
