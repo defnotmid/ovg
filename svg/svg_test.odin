@@ -2056,3 +2056,123 @@ test_svg_pattern_large_cell_small_shape :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, max_diff <= 2, "trimmed large-cell SVG pattern diff %d", max_diff)
 }
+
+// `<feImage>` referencing document elements (`#id`, inside and outside `<defs>`,
+// with x/y, protruding subregion, opacity, transforms, objectBoundingBox
+// gradients, and chained filters), data-URI SVG images, and cyclic refs per
+// Filter Effects 1 §9.10 & SVG 2 §15.2.
+@(test)
+test_svg_fe_image_element_and_cycles :: proc(t: ^testing.T) {
+	// 1. Element ref with protruding subregion x/y, opacity, transform, OBB gradient,
+	//    and reference to an element outside <defs>.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+			<defs>
+				<linearGradient id="lg" x1="0" y1="0" x2="1" y2="0">
+					<stop offset="0" stop-color="#00ff00"/>
+					<stop offset="1" stop-color="#0000ff"/>
+				</linearGradient>
+				<filter id="f1">
+					<feImage href="#r_grad" x="20" y="30"/>
+				</filter>
+				<rect id="r_grad" x="0" y="0" width="80" height="80" fill="url(#lg)"/>
+				<filter id="f_skew" x="0" y="0" width="1" height="1">
+					<feImage href="#r_xform"/>
+				</filter>
+				<rect id="r_xform" x="0" y="0" width="20" height="20" fill="#00c000"/>
+			</defs>
+			<!-- Region [10..90] x [10..90]; r_grad placed at (20,30) clipped to [20..90] x [30..90]. -->
+			<rect x="20" y="20" width="60" height="60" fill="red" filter="url(#f1)"/>
+			<rect id="outside" x="80" y="10" width="10" height="10" fill="#0080ff"/>
+			<rect x="0" y="0" width="20" height="20" fill="red" filter="url(#f_skew)" transform="translate(10 0) rotate(90 10 10)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		// r_grad placed at (20,30) has green at its left edge and protrudes at y=22.
+		left := px(&s, 22, 40)
+		above := px(&s, 40, 22)
+		outside := px(&s, 85, 15)
+		rot := px(&s, 20, 10)
+		testing.expectf(t, left.g > 220 && left.r == 0, "left green=%v", left)
+		testing.expectf(t, above == {255, 255, 255, 255}, "protruding y=30 clipped row 22=%v", above)
+		testing.expectf(t, outside == {0, 128, 255, 255}, "outside defs=%v", outside)
+		testing.expectf(t, rot.g > 180 && rot.r == 0, "rotated feImage=%v", rot)
+	}
+
+	// 2. Chained `<feImage>` (outer filter references element whose own filter uses `<feImage>`).
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60">
+			<defs>
+				<filter id="f1" x="0" y="0" width="1" height="1"><feImage href="#r2"/></filter>
+				<rect id="r2" width="40" height="40" fill="red" filter="url(#f2)"/>
+				<filter id="f2" x="0" y="0" width="1" height="1"><feImage href="#r3"/></filter>
+				<rect id="r3" x="15" y="15" width="30" height="30" fill="#00ff00"/>
+			</defs>
+			<rect x="10" y="10" width="40" height="40" fill="blue" filter="url(#f1)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		testing.expect_value(t, px(&s, 30, 30), [4]u8{0, 255, 0, 255})
+		testing.expect_value(t, px(&s, 12, 12), [4]u8{255, 255, 255, 255})
+	}
+
+	// 3. External/data-URI SVG image in `<feImage>`.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60">
+			<defs>
+				<filter id="fsvg" x="0" y="0" width="1" height="1">
+					<feImage href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'&gt;&lt;rect width='10' height='10' fill='#00aa44'/&gt;&lt;/svg&gt;"/>
+				</filter>
+			</defs>
+			<rect x="10" y="10" width="40" height="40" fill="red" filter="url(#fsvg)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		testing.expect_value(t, px(&s, 30, 30), [4]u8{0, 170, 68, 255})
+	}
+
+	// 4. Circular references produce transparent black (keeping sibling filter output intact),
+	//    and a broken cycle on one element does not poison the filter cache for a non-cyclic user.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+			<defs>
+				<filter id="fself" x="0" y="0" width="1" height="1">
+					<feFlood flood-color="#0080ff" result="bg"/>
+					<feImage href="#r_self" result="fg"/>
+					<feMerge><feMergeNode in="bg"/><feMergeNode in="fg"/></feMerge>
+				</filter>
+				<filter id="fcycle_shared" x="0" y="0" width="1" height="1">
+					<feImage href="#elem_cycle"/>
+				</filter>
+				<g id="elem_cycle" filter="url(#fcycle_shared)"><rect x="0" y="0" width="20" height="20" fill="red"/></g>
+				<filter id="f_ok_after_cycle" x="0" y="0" width="1" height="1">
+					<feImage href="#g_outer"/>
+				</filter>
+				<g id="g_outer" filter="none">
+					<rect x="0" y="0" width="30" height="30" fill="#00aa44"/>
+					<rect x="0" y="0" width="5" height="5" fill="red" filter="url(#f_ok_after_cycle)"/>
+				</g>
+			</defs>
+			<rect id="r_self" x="5" y="5" width="30" height="30" fill="red" filter="url(#fself)"/>
+			<rect x="45" y="5" width="30" height="30" fill="red" filter="url(#fcycle_shared)"/>
+			<use href="#g_outer" x="85" y="5" visibility="hidden"/>
+			<rect x="85" y="5" width="30" height="30" fill="red" filter="url(#f_ok_after_cycle)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		// Self-recursive feImage evaluates to transparent black, leaving feFlood blue intact.
+		testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 128, 255, 255})
+		// Indirect cycle through elem_cycle evaluates to transparent black (white canvas).
+		testing.expect_value(t, px(&s, 60, 20), [4]u8{255, 255, 255, 255})
+		// Non-cyclic use of f_ok_after_cycle still renders g_outer's green rect despite the cycle inside g_outer.
+		testing.expect_value(t, px(&s, 100, 20), [4]u8{0, 170, 68, 255})
+	}
+}

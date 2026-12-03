@@ -126,8 +126,9 @@ Layer_Frame :: struct {
 	masked:     bool,
 	// A child blends with the layer, which then covers the whole canvas.
 	full:       bool,
-	has_filter: bool,
-	xform:      Transform2D,
+	has_filter:  bool,
+	filter_slot: int,
+	xform:       Transform2D,
 	blend:      Blend_Mode,
 	mask_alpha: bool,
 	mask_invert: bool,
@@ -148,6 +149,7 @@ Layer_Filter :: struct {
 	merge_refs: [dynamic]Filter_Ref,
 	values:     [dynamic]f32,
 	images:     [dynamic]Image_Id,
+	draws:      [dynamic]Range,
 }
 
 @(private)
@@ -157,14 +159,28 @@ Lattice_Image :: struct {
 	last_used: u32,
 }
 
+// Scratch arrays owned by `Layer_Stack` for one active `apply_filter` depth.
+@(private)
+Filter_Eval :: struct {
+	results: [dynamic]Image_Id,
+	rects:   [dynamic]Bounds,
+	last:    [dynamic]int,
+}
+
 @(private)
 Layer_Stack :: struct {
 	pool:      [dynamic]Pooled_Layer,
 	frames:    [dynamic]Layer_Frame,
 	// One pair per depth, reused across frames.
 	stand_ins: [dynamic]Layer_Stand_In,
-	// Filter copies, one per depth, reused across frames.
-	filters:   [dynamic]Layer_Filter,
+	// Filter copies, one active slot per filter evaluation (re-entrant).
+	filters:         [dynamic]Layer_Filter,
+	filter_top:      int,
+	filter_evals:    [dynamic]Filter_Eval,
+	filter_eval_top: int,
+	// Active scene recording state for `Filter_Op.Draw`.
+	scene_renderer: ^Scene_Renderer,
+	scene:          ^Scene,
 	// Repeating pattern tiles.
 	tiles:     [dynamic]Pooled_Layer,
 	// Offscreen images (`layer_image_begin`): shader children.
@@ -193,10 +209,6 @@ Layer_Stack :: struct {
 	// Counts `layer_release` calls.
 	releases:  u32,
 	scratch:   Path,
-	// Scratch arrays for `apply_filter`, reused across filter evaluations.
-	filter_results: [dynamic]Image_Id,
-	filter_rects:   [dynamic]Bounds,
-	filter_last:    [dynamic]int,
 }
 
 // Pooled images and tiles unused for this many frames (rec_layer_stack_begin
@@ -258,14 +270,18 @@ layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 		delete(lf.merge_refs)
 		delete(lf.values)
 		delete(lf.images)
+		delete(lf.draws)
 	}
 	delete(ls.filters)
+	for &ev in ls.filter_evals {
+		delete(ev.results)
+		delete(ev.rects)
+		delete(ev.last)
+	}
+	delete(ls.filter_evals)
 	delete(ls.pool)
 	delete(ls.frames)
 	delete(ls.targets)
-	delete(ls.filter_results)
-	delete(ls.filter_rects)
-	delete(ls.filter_last)
 	path_destroy(&ls.scratch)
 	ls^ = {}
 }
@@ -282,6 +298,7 @@ rec_layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, width, height: u32, 
 	clear(&ls.targets)
 	append(&ls.targets, Layer_Target{target = target, velocity = target == nil})
 	clear(&ls.frames)
+	ls.filter_top = 0
 	layer_pool_reset(c, &ls.pool, ls.frame)
 	layer_pool_reset(c, &ls.tiles, ls.frame)
 	layer_pool_reset(c, &ls.images, ls.frame)
@@ -717,7 +734,7 @@ layer_offscreen_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 
 // Redirects drawing into a new layer until the matching `layer_pop`.
 @(private)
-rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params) {
+rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params, filter_draws: []Range = nil) {
 	depth := len(ls.frames)
 	f: Layer_Frame
 	f.mark = rec_mark(c)
@@ -737,10 +754,12 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params) {
 		ls.frames[depth - 1].full = true
 	}
 	if params.filter != nil {
-		for len(ls.filters) <= depth {
+		slot := ls.filter_top
+		ls.filter_top += 1
+		for len(ls.filters) <= slot {
 			append(&ls.filters, Layer_Filter{})
 		}
-		lf, src := &ls.filters[depth], params.filter
+		lf, src := &ls.filters[slot], params.filter
 		lf.srgb, lf.region = src.srgb, src.region
 		clear(&lf.primitives)
 		append(&lf.primitives, ..src.primitives)
@@ -750,7 +769,10 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params) {
 		append(&lf.values, ..src.values)
 		clear(&lf.images)
 		append(&lf.images, ..src.images)
+		clear(&lf.draws)
+		append(&lf.draws, ..filter_draws)
 		f.has_filter = true
+		f.filter_slot = slot
 	}
 	for len(ls.stand_ins) <= depth {
 		info := Image_Info{{.Premultiplied}, ls.width, ls.height, .RGBA8}
@@ -789,10 +811,13 @@ rec_layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	depth := len(ls.frames) - 1
 	f := pop(&ls.frames)
+	defer if f.has_filter {
+		ls.filter_top -= 1
+	}
 	drawn := len(c.commands)
 	layer_target_end(ls, c)
 	si := ls.stand_ins[depth]
-	win, bounds, visible := layer_window(ls, c, &f, si, depth)
+	win, bounds, visible := layer_window(ls, c, &f, si)
 	if !visible {
 		rec_truncate(c, f.mark)
 		return
@@ -819,10 +844,10 @@ rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	// layer's coverage, whatever image that ends in.
 	drew := content
 	if f.has_filter {
-		fl := layer_filter(ls, depth)
+		fl, fdraws := layer_filter(ls, f.filter_slot)
 		// The region cuts what the filter sees and what it makes.
 		filter_region_clip(ls, c, &fl, f.xform, content)
-		content = apply_filter(ls, c, &fl, content, f.xform)
+		content = apply_filter(ls, c, &fl, content, f.xform, draws = fdraws)
 		filter_region_clip(ls, c, &fl, f.xform, content)
 	}
 	if f.blur_px > 0 {
@@ -953,19 +978,18 @@ layer_group :: proc(c: ^Canvas, f: ^Layer_Frame, drawn: []Command, bounds: Bound
 	return true
 }
 
-// The filter of the layer at `depth`: its copy, valid until the next push
-// at that depth.
+// The filter at `slot`: its copy, valid until that slot is released.
 @(private = "file")
-layer_filter :: proc(ls: ^Layer_Stack, depth: int) -> Filter {
-	lf := &ls.filters[depth]
-	return {primitives = lf.primitives[:], merge_refs = lf.merge_refs[:], srgb = lf.srgb, region = lf.region, values = lf.values[:], images = lf.images[:]}
+layer_filter :: proc(ls: ^Layer_Stack, slot: int) -> (Filter, []Range) {
+	lf := &ls.filters[slot]
+	return {primitives = lf.primitives[:], merge_refs = lf.merge_refs[:], srgb = lf.srgb, region = lf.region, values = lf.values[:], images = lf.images[:]}, lf.draws[:]
 }
 
-// The window of the layer `f` ending at `depth` and the bounds of what it
+// The window of the layer `f` and the bounds of what it
 // drew (empty for a whole-canvas layer), false when nothing of it would
 // show.
 @(private = "file")
-layer_window :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Layer_Frame, si: Layer_Stand_In, depth: int) -> (win: Layer_Window, drawn: Bounds, visible: bool) {
+layer_window :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Layer_Frame, si: Layer_Stand_In) -> (win: Layer_Window, drawn: Bounds, visible: bool) {
 	cw, ch := ls.width, ls.height
 	if cw == 0 || ch == 0 {
 		return {}, EMPTY_BOUNDS, false
@@ -981,7 +1005,7 @@ layer_window :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Layer_Frame, si: Layer_St
 	bounded := true
 	region := Bounds{0, 0, f32(cw), f32(ch)}
 	if f.has_filter {
-		fl := layer_filter(ls, depth)
+		fl, _ := layer_filter(ls, f.filter_slot)
 		reach, bounded = filter_reach(&fl, f.xform)
 		if rb, ok := filter_region_device(&fl, f.xform); ok {
 			region = rb

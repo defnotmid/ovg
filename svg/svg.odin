@@ -31,7 +31,7 @@ import cv "deps:ocurves"
 // text-anchor, dominant-baseline, letter-spacing), image (data: URIs,
 // other hrefs through `Parse_Options.load_file`; raster or SVG), linearGradient,
 // radialGradient (fx, fy, fr), pattern, clipPath, mask, filter (every SVG
-// 1.1 primitive; feImage of images, not elements),
+// 1.1 primitive, including feImage bitmaps, SVG images, and element references),
 // opacity, fill / stroke properties with dashes, context-fill, context-stroke,
 // paint-order, visibility, display,
 // mix-blend-mode, isolation, shape-rendering. Anything else is skipped with
@@ -342,15 +342,25 @@ Filter :: struct {
 	// the bounding box for primitiveUnits="objectBoundingBox").
 	primitives: vg.Range,
 	refs:       vg.Range,
-	// Into `filter_values` and `filter_bitmaps`.
+	// Into `filter_values`, `filter_bitmaps`, and `filter_draws`.
 	values:     vg.Range,
 	bitmaps:    vg.Range,
+	draws:      vg.Range,
 	srgb:       bool,
 	// Units and rectangle; the bounding box is filled in when drawn.
 	region:     vg.Filter_Region,
 	prim_bbox:  bool,
 	// Some primitive has a subregion (resolved per element when finishing).
 	subregions: bool,
+}
+
+// Target of a filter `<feImage>` referencing a document element or an SVG image.
+Filter_Draw :: struct {
+	node:         i32,
+	is_svg_image: bool,
+	vb:           vg.Rect,
+	root_t:       vg.Transform2D,
+	aspect:       Aspect,
 }
 
 // A primitive's x / y / width / height as written (`set` bit i: component
@@ -388,8 +398,9 @@ Document :: struct {
 	filter_subs:   [dynamic]Subregion,
 	// Component transfer tables and convolution kernels.
 	filter_values: [dynamic]f32,
-	// feImage bitmaps (into `bitmaps`).
+	// feImage bitmaps (into `bitmaps`) and recorded targets (`filter_draws`).
 	filter_bitmaps: [dynamic]i32,
+	filter_draws:   [dynamic]Filter_Draw,
 	// Every shape's and textPath's contours.
 	geometry:      vg.Path,
 	dashes:        [dynamic]f32,
@@ -477,6 +488,7 @@ destroy :: proc(doc: ^Document) {
 	delete(doc.filter_subs)
 	delete(doc.filter_values)
 	delete(doc.filter_bitmaps)
+	delete(doc.filter_draws)
 	vg.path_destroy(&doc.geometry)
 	delete(doc.dashes)
 	delete(doc.ids)
@@ -729,6 +741,7 @@ parser_open :: proc(p: ^Parser, doc: ^Document, data: []u8, opts: Parse_Options,
 	slice.fill(p.use_def_of, -1)
 	p.use_defs = make([dynamic]Use_Def, tmp)
 	p.use_stack = make([dynamic]Use_Frame, tmp)
+	p.el_stack = make([dynamic]Use_Frame, tmp)
 	p.viewports = make([dynamic]vg.Vec2, tmp)
 	p.markers = make([dynamic]Marker_Def, tmp)
 	p.def_cycle_min = max(int)
@@ -826,7 +839,9 @@ Parser :: struct {
 	bitmap_of:   map[string]i32,
 	// Shared with nested SVG images' parsers.
 	warned:      ^map[string]bool,
-	use_stack:   [dynamic]Use_Frame,
+	use_stack:      [dynamic]Use_Frame,
+	el_stack:       [dynamic]Use_Frame,
+	fe_image_depth: int,
 	// SVG images nested inside this one.
 	image_depth: int,
 	// Width and height that percentages refer to.
@@ -2097,6 +2112,8 @@ convert_styled :: proc(p: ^Parser, el: u32, parent_st: ^Computed, parent: i32) -
 	if vg.budget_over(p.budget, .Depth, p.depth + 1) || !vg.budget_take(p.budget, .Svg_Elements) {
 		return
 	}
+	append(&p.el_stack, Use_Frame{el, p.def_depth})
+	defer pop(&p.el_stack)
 	p.depth += 1
 	defer p.depth -= 1
 	p.deepest = max(p.deepest, p.depth)
@@ -4185,13 +4202,16 @@ place_shape_markers :: proc(p: ^Parser, tag: string, st: ^Computed, contours: vg
 @(private)
 filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 	if idx, seen := def_seen(p, .Filter, el); seen {
+		if def_is_active(idx) {
+			p.def_cycle_min = min(p.def_cycle_min, def_active_depth(idx))
+		}
 		return max(idx, -1)
 	}
 	df := def_open(p)
 	idx := i32(-1)
 	defer {
-		def_close(p, df)
-		p.defs[.Filter][el] = idx
+		cacheable, _ := def_close(p, df)
+		p.defs[.Filter][el] = idx if cacheable else DEF_UNSEEN
 	}
 	doc := p.doc
 	e := &p.x.elements[el]
@@ -4239,6 +4259,7 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 	ref_start := len(doc.filter_refs)
 	value_start := len(doc.filter_values)
 	bitmap_start := len(doc.filter_bitmaps)
+	draw_start := len(doc.filter_draws)
 	// Appends a number list to the filter's values: (first, count).
 	number_list :: proc(doc: ^Document, value_start: int, v: string) -> (first, count: u16) {
 		first_idx := len(doc.filter_values) - value_start
@@ -4585,18 +4606,29 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 				prim.color = {}
 			}
 		case "feImage":
-			// Images only: an element reference makes transparent black.
+			// Inferred from SVG 2 §16.1.2 (a circular reference is an invalid
+			// reference) and Filter Effects 1 §9.15 feImage (a non-existent
+			// reference fills the subregion with transparent black), since
+			// neither states the cycle result directly.
 			prim.op = .Flood
 			prim.color = {}
 			href, _ := href(ce)
 			if strings.has_prefix(href, "#") {
-				warn(p, "<feImage> referencing an element is not supported")
+				if fd, fd_ok := fe_element_image(p, href); fd_ok {
+					prim.op = .Draw
+					prim.image = u16(len(doc.filter_draws) - draw_start)
+					append(&doc.filter_draws, fd)
+				}
 			} else if strings.has_prefix(href, "http:") || strings.has_prefix(href, "https:") {
 				warn(p, "<feImage> external URLs are not loaded")
 			} else if href != "" {
 				bm, svg_data := bitmap(p, href)
 				if svg_data != nil {
-					warn(p, "<feImage> with an SVG image is not supported")
+					if fd, fd_ok := fe_svg_image(p, ce, svg_data); fd_ok {
+						prim.op = .Draw
+						prim.image = u16(len(doc.filter_draws) - draw_start)
+						append(&doc.filter_draws, fd)
+					}
 				} else if bm >= 0 {
 					prim.op = .Image
 					prim.image = u16(len(doc.filter_bitmaps) - bitmap_start)
@@ -4700,9 +4732,85 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 	f.refs = {u32(ref_start), u32(len(doc.filter_refs) - ref_start)}
 	f.values = {u32(value_start), u32(len(doc.filter_values) - value_start)}
 	f.bitmaps = {u32(bitmap_start), u32(len(doc.filter_bitmaps) - bitmap_start)}
+	f.draws = {u32(draw_start), u32(len(doc.filter_draws) - draw_start)}
 	idx = i32(len(doc.filters))
 	append(&doc.filters, f)
 	return idx
+}
+
+// Converts `#id` element target of `<feImage>` into a detached node group for
+// rendering in filter user space; returns false on missing target or cycle.
+@(private)
+fe_element_image :: proc(p: ^Parser, href: string) -> (Filter_Draw, bool) {
+	target, found := ref(p, href)
+	if !found || target == 0 {
+		return {}, false
+	}
+	for ef in p.el_stack {
+		if ef.el == target {
+			p.def_cycle_min = min(p.def_cycle_min, ef.depth)
+			return {}, false
+		}
+	}
+	if p.fe_image_depth >= 16 {
+		warn(p, "nested <feImage> element references are truncated")
+		return {}, false
+	}
+	p.fe_image_depth += 1
+	defer p.fe_image_depth -= 1
+
+	parent_st := style_chain(p, p.x.elements[target].parent)
+	parent_st.fill_decl, parent_st.stroke_decl, parent_st.visible_decl = false, false, false
+	holder := new_node(p, .Group, -1)
+	p.doc.nodes[holder].flags += {.Fill_Inherited, .Stroke_Inherited, .Visibility_Inherited}
+	convert_styled(p, target, &parent_st, holder)
+	if p.doc.nodes[holder].first_child < 0 {
+		return {}, false
+	}
+	return Filter_Draw{node = holder}, true
+}
+
+// Parses an external/data-URI SVG image for `<feImage>` into a detached node
+// group with its viewBox, root transform, and preserveAspectRatio.
+@(private)
+fe_svg_image :: proc(p: ^Parser, ce: ^xml.Element, data: []u8) -> (Filter_Draw, bool) {
+	if p.image_depth >= 4 {
+		warn(p, "SVG images nested too deep are skipped")
+		return {}, false
+	}
+	doc := p.doc
+	sub: Parser
+	if parser_open(&sub, doc, data, p.opts, p.sa, p.tmp, p.warned) != nil {
+		warn(p, "an SVG <feImage> does not parse")
+		return {}, false
+	}
+	defer vg.path_destroy(&sub.path)
+	sub.image_depth = p.image_depth + 1
+	sub.budget, sub.depth = p.budget, p.depth
+	root_style := initial_style()
+	sst := compute_style(&sub, 0, &root_style)
+	sw, sh, vb, has_vb := root_size(&sub, &sst)
+	if !has_vb {
+		vb = {0, 0, sw, sh}
+	}
+	if vb.w <= 0 || vb.h <= 0 {
+		return {}, false
+	}
+	root_t := element_transform_in(&sub, &sub.x.elements[0], &sst, {vb.w, vb.h})
+	if !invertible(root_t) {
+		root_t = vg.TRANSFORM_IDENTITY
+	}
+	holder := new_node(p, .Group, -1)
+	doc.nodes[holder].flags += {.Fill_Inherited, .Stroke_Inherited, .Visibility_Inherited}
+	append(&sub.viewports, vg.Vec2{vb.w, vb.h})
+	sst.fill_decl, sst.stroke_decl, sst.visible_decl = false, false, false
+	sub.deepest = p.depth
+	convert_children(&sub, 0, &sst, holder)
+	p.deepest = max(p.deepest, sub.deepest)
+	if doc.nodes[holder].first_child < 0 {
+		return {}, false
+	}
+	return Filter_Draw{node = holder, is_svg_image = true, vb = vb, root_t = root_t, aspect = aspect(ce)}, true
 }
 
 // ---- finishing --------------------------------------------------------------------------

@@ -687,3 +687,107 @@ test_filter_user_space_transforms :: proc(t: ^testing.T) {
 		testing.expectf(t, abs(int(bot2.r) - int(bot.r)) <= 4 && abs(int(top2.r) - int(top.r)) <= 4, "2x rotated lighting matches 1x brightness: 1x=(%d,%d) 2x=(%d,%d)", top.r, bot.r, top2.r, bot2.r)
 	}
 }
+
+// `Filter_Op.Draw` renders a recorded draw range in filter user space under
+// identity, scaling, and rotation, respects subregion and filter region
+// clipping, handles linearRGB conversion, and supports chained nested filters.
+@(test)
+test_filter_draw :: proc(t: ^testing.T) {
+	px_at :: proc(sw: ^Software_Backend, w: u32, x, y: u32) -> [4]u8 {
+		i := (y * w + x) * 4
+		return {sw.pixels[i], sw.pixels[i + 1], sw.pixels[i + 2], sw.pixels[i + 3]}
+	}
+
+	// Identity, scaled, and rotated/skewed transforms with protruding subregion clipping.
+	for tc, idx in ([3]struct {
+		xf:    Transform2D,
+		probe: [2]u32,
+		out:   [2]u32,
+	}{
+		{TRANSFORM_IDENTITY, {30, 30}, {15, 30}},
+		{transform_scaling(2, 2), {60, 60}, {30, 60}},
+		{transform_multiply(transform_rotation(math.PI / 2), transform_translation(100, 0)), {70, 30}, {70, 15}},
+	}) {
+		sw: Software_Backend
+		software_backend_init(&sw)
+		defer software_backend_destroy(&sw)
+		r: Renderer
+		renderer_init(&r, software_backend(&sw))
+		defer renderer_destroy(&r)
+		c: Canvas
+		canvas_init(&c, renderer_target(&r))
+		defer canvas_destroy(&c)
+		set_size(&c, 100, 100)
+		clear_rect(&c, 0, 0, 100, 100, TRANSPARENT)
+
+		prims := [?]Filter_Primitive{{op = .Draw, image = 0, subregion = {20, 20, 40, 40}, has_subregion = true}}
+		f := Filter{primitives = prims[:], srgb = idx != 1, region = {units = .User_Space_On_Use, x = 10, y = 10, w = 40, h = 40}}
+
+		p, target_p: Path
+		path_init(&p)
+		path_init(&target_p)
+		defer path_destroy(&p)
+		defer path_destroy(&target_p)
+		path_rect(&p, 0, 0, 50, 50)
+		path_rect(&target_p, 10, 10, 40, 40)
+
+		set_transform(&c, tc.xf)
+		layer_push(&c, {filter = &f})
+		layer_filter_draw_begin(&c, 0)
+		// Subregion clip [20,50) x [20,50) intersected with region [10,50) x [10,50).
+		fill_path(&c, &target_p, paint_color({0, 1, 0, 1}))
+		layer_filter_draw_end(&c)
+		fill_path(&c, &p, paint_color({1, 0, 0, 1}))
+		layer_pop(&c)
+		renderer_flush(&r, &c)
+
+		inside := px_at(&sw, 100, tc.probe[0], tc.probe[1])
+		outside := px_at(&sw, 100, tc.out[0], tc.out[1])
+		testing.expectf(t, inside == {0, 255, 0, 255}, "case %d inside=%v", idx, inside)
+		testing.expectf(t, outside.a == 0, "case %d outside=%v", idx, outside)
+	}
+
+	// Chained nested `Filter_Op.Draw` (re-entrant `apply_filter` and `ls.filters`).
+	{
+		sw: Software_Backend
+		software_backend_init(&sw)
+		defer software_backend_destroy(&sw)
+		r: Renderer
+		renderer_init(&r, software_backend(&sw))
+		defer renderer_destroy(&r)
+		c: Canvas
+		canvas_init(&c, renderer_target(&r))
+		defer canvas_destroy(&c)
+		set_size(&c, 80, 80)
+		clear_rect(&c, 0, 0, 80, 80, TRANSPARENT)
+
+		p1 := [?]Filter_Primitive{{op = .Draw, image = 0}}
+		p2 := [?]Filter_Primitive{{op = .Draw, image = 0}}
+		f1 := Filter{primitives = p1[:], srgb = true, region = {units = .User_Space_On_Use, x = 0, y = 0, w = 80, h = 80}}
+		f2 := Filter{primitives = p2[:], srgb = false, region = {units = .User_Space_On_Use, x = 0, y = 0, w = 80, h = 80}}
+
+		q1, q2: Path
+		path_init(&q1)
+		path_init(&q2)
+		defer path_destroy(&q1)
+		defer path_destroy(&q2)
+		path_rect(&q1, 10, 10, 60, 60)
+		path_rect(&q2, 20, 20, 40, 40)
+
+		layer_push(&c, {filter = &f1})
+		layer_filter_draw_begin(&c, 0)
+		layer_push(&c, {filter = &f2})
+		layer_filter_draw_begin(&c, 0)
+		fill_path(&c, &q2, paint_color({0, 1, 0, 1}))
+		layer_filter_draw_end(&c)
+		fill_path(&c, &q1, paint_color({1, 0, 0, 1}))
+		layer_pop(&c)
+		layer_filter_draw_end(&c)
+		fill_path(&c, &q1, paint_color({0, 0, 1, 1}))
+		layer_pop(&c)
+		renderer_flush(&r, &c)
+
+		testing.expect_value(t, px_at(&sw, 80, 40, 40), [4]u8{0, 255, 0, 255})
+		testing.expect_value(t, px_at(&sw, 80, 15, 15).a, 0)
+	}
+}

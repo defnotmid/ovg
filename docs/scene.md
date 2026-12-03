@@ -145,11 +145,12 @@ Scene :: struct {
 	luts:       [dynamic][256]u8,       // masks' transfer functions
 
 	// Effects
-	filters:           [dynamic]Scene_Filter,     // a filter graph: ranges of the four below, region, sRGB
+	filters:           [dynamic]Scene_Filter,     // a filter graph: ranges of the five below, region, sRGB
 	filter_primitives: [dynamic]Filter_Primitive,
 	filter_refs:       [dynamic]Filter_Ref,       // merge inputs
 	filter_values:     [dynamic]f32,              // transfer tables, convolution kernels
-	filter_images:     [dynamic]Scene_Image_Id,   // feImage inputs
+	filter_images:     [dynamic]Scene_Image_Id,   // feImage bitmap inputs
+	filter_draws:      [dynamic]Range,            // feImage element/SVG draw ranges
 	motions:           [dynamic]Transform2D,      // where a moving draw was at the opening
 	bytes:             [dynamic]u8,               // program uniform blocks
 }
@@ -420,10 +421,12 @@ A layer carries a blur (a standard deviation) and a filter graph
 (`Filter_Id`, none: 0), both in the user space of its transform
 (`Layer_Push.transform`), as `Layer_Params` takes them under the current
 transform. A graph is a `Scene_Filter` row: ranges of `filter_primitives`,
-`filter_refs`, `filter_values` and `filter_images`, its region and whether
-it works in sRGB. A primitive's merge inputs, kernel or transfer values and
-feImage index into its own graph's ranges, so a graph is rows and ranges,
-with no pointer, and two layers may share one. The filter code is today's:
+`filter_refs`, `filter_values`, `filter_images` and `filter_draws`, its region
+and whether it works in sRGB. A primitive's merge inputs, kernel or transfer
+values and feImage index into its own graph's ranges (`filter_images` for
+`Filter_Op.Image`, `filter_draws` for `Filter_Op.Draw` recorded via
+`layer_filter_draw_begin`/`layer_filter_draw_end`), so a graph is rows and
+ranges, with no pointer, and two layers may share one. The filter code is today's:
 the layer's image runs through it. A filtered or blurred layer is isolated
 and composites source-over (an SVG filter makes a group), with any blend
 mode and mask.

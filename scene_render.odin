@@ -376,6 +376,12 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 		}
 	}
 	root := r.root
+	ls.scene_renderer = r
+	ls.scene = s
+	defer {
+		ls.scene_renderer = nil
+		ls.scene = nil
+	}
 	rec_layer_stack_begin(ls, c, c.width, c.height, nil, root)
 	// A frame that starts by clearing all of its target says every pixel:
 	// its root replaces the screen, rather than composite over the last
@@ -451,6 +457,9 @@ scene_backdrop_groups :: proc(s: ^Scene) -> []u32 {
 	}
 	for cell in s.patterns {
 		walk(s, cell.draws, &opens, &out)
+	}
+	for dr in s.filter_draws {
+		walk(s, dr, &opens, &out)
 	}
 	slice.sort(out[:])
 	return slice.unique(out[:])
@@ -555,12 +564,15 @@ scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene) -> Sce
 	r.extent = {f32(c.width), f32(c.height)}
 	r.mask_readers = make([]int, len(s.masks), context.temp_allocator)
 	r.mask_in_passes = make([]bool, len(s.masks), context.temp_allocator)
-	// A mask read in a pattern cell is made ready there (scene_mask_ready).
+	// A mask read in a pattern cell or filter draw is made ready there (scene_mask_ready).
 	in_cell: []bool
-	if len(s.patterns) > 0 {
+	if len(s.patterns) > 0 || len(s.filter_draws) > 0 {
 		in_cell = make([]bool, len(s.draws), context.temp_allocator)
 		for cell in s.patterns {
 			slice.fill(in_cell[cell.draws.start:][:cell.draws.count], true)
+		}
+		for dr in s.filter_draws {
+			slice.fill(in_cell[dr.start:][:dr.count], true)
 		}
 	}
 	for d, k in s.draws {
@@ -1096,6 +1108,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 				set_transform(c, scene_xf(r, s, v.transform))
 				params.blur = v.blur
 			}
+			fdraws: []Range
 			if v.filter != 0 {
 				f := s.filters[v.filter - 1]
 				images := make([]Image_Id, f.images.count, context.temp_allocator)
@@ -1111,9 +1124,10 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 					images     = images,
 				}
 				params.filter = &fl
+				fdraws = s.filter_draws[f.draws.start:][:f.draws.count]
 			}
 			img, made := scene_mask_ready(r, c, ls, s, v.mask)
-			rec_layer_push(ls, c, params)
+			rec_layer_push(ls, c, params, fdraws)
 			append(&r.layer_masks, Scene_Layer_Mask{v.mask, img, made})
 			append(&r.layer_ops, v.blend.op)
 		case Layer_Pop:
@@ -1831,6 +1845,15 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 	dev_bounds := make([][4]f32, len(s.patterns), context.temp_allocator)
 	for &b in dev_bounds {
 		b = {max(f32), max(f32), min(f32), min(f32)}
+	}
+	for dr in s.filter_draws {
+		scene_range_refs(s, dr, &refs)
+		for it in refs {
+			device[it] = true
+			if int(it) >= nm {
+				dev_bounds[int(it) - nm] = [4]f32{0, 0, r.extent.x, r.extent.y}
+			}
+		}
 	}
 	pattern_paint_at :: proc "contextless" (s: ^Scene, p: Paint_Id) -> (Pattern_Id, bool) {
 		if p == 0 {
@@ -2627,7 +2650,7 @@ scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s
 	set_composite_operation(c, .Source_Over)
 	reset_scissor(c)
 	filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
-	content = apply_filter(ls, c, &fl, content, buf_xform, user_space = true)
+	content = apply_filter(ls, c, &fl, content, buf_xform, user_space = true, draws = s.filter_draws[f.draws.start:][:f.draws.count])
 	filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
 	restore(c)
 	ls.width, ls.height, ls.window = outer_w, outer_h, outer_win
@@ -2685,6 +2708,32 @@ scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s
 		}
 	}
 	layer_release(ls, content)
+}
+
+// Records filter draw range `dr` into the open filter target (`win`, placed at
+// `win.x, win.y` under `xform`) in the filter's user space.
+@(private)
+scene_record_filter_draw :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, dr: Range, xform: Transform2D, win: Layer_Window) {
+	base, cells, alpha, op, white, alpha_pass, shape_pass := r.base, r.cells, r.alpha, r.op, r.white, r.alpha_pass, r.shape_pass
+	outer_win := ls.window
+	mode := scene_mode_begin(r)
+	r.base = transform_multiply(xform, transform_translation(-f32(win.x), -f32(win.y)))
+	r.cells += 1
+	r.alpha = 1
+	r.op = .Source_Over
+	r.white = false
+	r.alpha_pass = false
+	r.shape_pass = false
+	save(c)
+	reset_transform(c)
+	reset_scissor(c)
+	set_global_alpha(c, 1)
+	set_composite_operation(c, .Source_Over)
+	scene_record_range(r, c, ls, s, dr)
+	restore(c)
+	scene_mode_end(r, mode)
+	ls.window = outer_win
+	r.base, r.cells, r.alpha, r.op, r.white, r.alpha_pass, r.shape_pass = base, cells, alpha, op, white, alpha_pass, shape_pass
 }
 
 @(private = "file")

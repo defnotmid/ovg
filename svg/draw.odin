@@ -608,6 +608,7 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 			params.mask_alpha = doc.masks[n.mask].alpha
 		}
 		vg.layer_push(c, params)
+		draw_filter_draws(d, n, fl)
 		if n.mask >= 0 {
 			vg.layer_mask_begin(c)
 			draw_mask(d, n.mask, n.bbox)
@@ -630,10 +631,55 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 	params.filter = fl
 	params.mask_alpha = true
 	vg.layer_push(c, params)
+	draw_filter_draws(d, n, fl)
 	vg.layer_mask_begin(c)
 	draw_clip_content(d, n.clip, n.bbox)
 	vg.layer_mask_end(c)
 	return count + 1
+}
+
+// Records the vector draws for `<feImage>` primitives that reference an
+// internal element or external SVG image on the just-pushed filtered layer.
+@(private)
+draw_filter_draws :: proc(d: ^Draw, n: ^Node, fl: ^vg.Filter) {
+	if fl == nil || n.filter < 0 {
+		return
+	}
+	doc, c := d.doc, d.c
+	dr := doc.filters[n.filter].draws
+	if dr.count == 0 {
+		return
+	}
+	draws := doc.filter_draws[dr.start:][:dr.count]
+	rr, has_rr := vg.filter_region_rect(fl.region)
+	for &prim in fl.primitives {
+		if prim.op != .Draw || int(prim.image) >= len(draws) {
+			continue
+		}
+		box, has_box := rr, has_rr
+		if prim.has_subregion {
+			box, has_box = prim.subregion, true
+		}
+		if !has_box || box.w <= 0 || box.h <= 0 {
+			continue
+		}
+		target := draws[prim.image]
+		vg.layer_filter_draw_begin(c, prim.image)
+		if target.is_svg_image {
+			vt := view_box_transform(target.vb, target.aspect, box.w, box.h)
+			if target.root_t != vg.TRANSFORM_IDENTITY {
+				vt = vg.transform_multiply(vt, target.root_t)
+			}
+			vg.apply_transform(c, vg.transform_multiply(vt, vg.transform_translation(box.x, box.y)))
+		} else {
+			vg.translate(c, box.x, box.y)
+		}
+		prev_ctx := d.ctx
+		d.ctx = nil
+		draw_node(d, target.node, {}, false)
+		d.ctx = prev_ctx
+		vg.layer_filter_draw_end(c)
+	}
 }
 
 // Whether the node draws one paint onto its target: one fill or stroke, an

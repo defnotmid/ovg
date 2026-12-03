@@ -30,8 +30,8 @@ Builder :: struct {
 	segs:       [dynamic][dynamic]Scene_Draw,
 	nsegs:      int,
 	cur:        int,
-	// Masks in the order they ended, with their segments.
-	ended:      [dynamic][2]int,
+	// Masks and filter draws in the order they ended, with their segments.
+	ended:      [dynamic]Builder_Ended,
 	hoists:     [dynamic]Builder_Hoist,
 	// Open layers, masks and brackets, innermost last; contexts[0] is the
 	// frame's clip context, contexts[i + 1] that of opens[i].
@@ -85,30 +85,41 @@ Builder_Hoist :: struct {
 }
 
 @(private)
+Builder_Ended :: struct {
+	kind: enum u8 {Mask, Filter_Draw},
+	id:   int,
+	seg:  int,
+}
+
+@(private)
 Builder_Open_Kind :: enum u8 {
 	Layer,
 	Mask,
+	Filter_Draw,
 	Bracket,
 	Render_Target,
 }
 
 @(private)
 Builder_Open :: struct {
-	kind:   Builder_Open_Kind,
+	kind:        Builder_Open_Kind,
 	// The segment its draws go to, and its push's index there.
-	seg:    int,
-	at:     int,
+	seg:         int,
+	at:          int,
 	// A bracket's image and format; the segment drawing resumes in after
-	// a mask or a hoisted bracket ends.
-	image:  Scene_Image_Id,
-	format: Pixel_Format,
-	size:   [2]u32,
-	back:   int,
-	// A layer's mask reading: alpha, inverted, its luminance weights.
+	// a mask, filter draw, or hoisted bracket ends.
+	image:       Scene_Image_Id,
+	format:      Pixel_Format,
+	size:        [2]u32,
+	back:        int,
+	// A layer's mask reading: alpha, inverted, its luminance weights, or
+	// its filter row (`Filter_Draw` holds an index into `Scene.filter_draws`).
 	mask_alpha:     bool,
 	mask_invert:    bool,
 	mask_luminance: Mask_Luminance,
 	mask:           Mask_Id,
+	filter:         Filter_Id,
+	filter_draw:    int,
 	cull_reach:     Vec2,
 	cull_unbounded: bool,
 }
@@ -148,7 +159,7 @@ builder_init :: proc(b: ^Builder, allocator := context.allocator) {
 	scene_init(&b.scene, allocator)
 	scene_renderer_init(&b.render, allocator)
 	b.segs = make([dynamic][dynamic]Scene_Draw, allocator)
-	b.ended = make([dynamic][2]int, allocator)
+	b.ended = make([dynamic]Builder_Ended, allocator)
 	b.hoists = make([dynamic]Builder_Hoist, allocator)
 	b.opens = make([dynamic]Builder_Open, allocator)
 	b.contexts = make([dynamic]Builder_Context, allocator)
@@ -389,7 +400,7 @@ b_motion :: proc(c: ^Canvas) -> Motion_Id {
 		return 0
 	}
 	for o in b.opens {
-		if o.kind == .Mask {
+		if o.kind == .Mask || o.kind == .Filter_Draw {
 			return 0
 		}
 	}
@@ -420,6 +431,9 @@ b_outside :: proc(c: ^Canvas, box: Bounds, reach: f32) -> bool {
 	b := &c.build
 	for i := len(b.opens) - 1; i >= 0; i -= 1 {
 		o := b.opens[i]
+		if o.kind == .Filter_Draw {
+			return false
+		}
 		if o.kind == .Bracket || o.kind == .Render_Target {
 			w, h = f32(o.size[0]), f32(o.size[1])
 			break
@@ -584,9 +598,9 @@ b_hoist_point :: proc(c: ^Canvas) -> (seg, at: int) {
 	at = -1
 	seg = b.contexts[first].seg
 	for o in b.opens[first:] {
-		if o.kind == .Mask {
-			// A mask's draws are rendered first, outside main: what is
-			// begun in them stays there (and the check refuses it).
+		if o.kind == .Mask || o.kind == .Filter_Draw {
+			// A mask's or filter draw's draws are rendered outside main: what
+			// is begun in them stays there (and the check refuses it).
 			return seg, -1
 		}
 		if at < 0 || o.at < at {
@@ -974,6 +988,7 @@ target_size :: proc(c: ^Canvas) -> (w, h: u32) {
 }
 
 layer_push :: proc(c: ^Canvas, params: Layer_Params) {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	b := &c.build
 	// The composite is cut to the scissor's whole pixels, as the canvas's
 	// layers are; the drawing inside, to the scissor itself.
@@ -995,17 +1010,21 @@ layer_push :: proc(c: ^Canvas, params: Layer_Params) {
 		for id, i in f.images {
 			images[i] = b_image(c, id)
 		}
-		d.filter = scene_add_filter(&b.scene, f^, images)
+		draw_slots := 0
+		for &p in f.primitives {
+			if p.op == .Draw {
+				draw_slots = max(draw_slots, int(p.image) + 1)
+			}
+			if p.op == .Tile || p.op == .Draw {
+				cull_unbounded = true
+			}
+		}
+		draws := make([]Range, draw_slots, context.temp_allocator)
+		d.filter = scene_add_filter(&b.scene, f^, images, draws)
 		fr, bounded := filter_reach(f, t)
 		cull_reach += fr
 		if !bounded {
 			cull_unbounded = true
-		}
-		for &p in f.primitives {
-			if p.op == .Tile {
-				cull_unbounded = true
-				break
-			}
 		}
 	}
 	if params.blur > 0 {
@@ -1020,6 +1039,7 @@ layer_push :: proc(c: ^Canvas, params: Layer_Params) {
 		mask_alpha     = params.mask_alpha,
 		mask_invert    = params.mask_invert,
 		mask_luminance = params.mask_luminance,
+		filter         = d.filter,
 		cull_reach     = cull_reach,
 		cull_unbounded = cull_unbounded,
 	})
@@ -1052,13 +1072,55 @@ layer_mask_end :: proc(c: ^Canvas) {
 	}
 	b_context_close(c)
 	o := pop(&b.opens)
-	append(&b.ended, [2]int{int(o.mask), o.seg})
+	append(&b.ended, Builder_Ended{kind = .Mask, id = int(o.mask), seg = o.seg})
+	b.cur = o.back
+}
+
+// Begins recording draws for `Filter_Op.Draw` slot `slot` of the open filtered
+// layer's filter, in that filter's plain user space, until `layer_filter_draw_end`.
+layer_filter_draw_begin :: proc(c: ^Canvas, slot: u16) {
+	b := &c.build
+	n := len(b.opens)
+	if n == 0 || b.opens[n - 1].kind != .Layer {
+		return
+	}
+	layer := &b.opens[n - 1]
+	if layer.filter == 0 {
+		return
+	}
+	sf := b.scene.filters[layer.filter - 1]
+	if u32(slot) >= sf.draws.count {
+		return
+	}
+	seg := b_seg_new(c)
+	append(&b.opens, Builder_Open{kind = .Filter_Draw, seg = seg, back = b.cur, filter_draw = int(sf.draws.start) + int(slot)})
+	b.cur = seg
+	b_context_push(c, seg)
+	save(c)
+	reset_transform(c)
+	reset_scissor(c)
+	set_global_alpha(c, 1)
+	set_composite_operation(c, .Source_Over)
+}
+
+// Ends recording the current `Filter_Op.Draw` slot begun by `layer_filter_draw_begin`.
+layer_filter_draw_end :: proc(c: ^Canvas) {
+	b := &c.build
+	n := len(b.opens)
+	if n == 0 || b.opens[n - 1].kind != .Filter_Draw {
+		return
+	}
+	restore(c)
+	b_context_close(c)
+	o := pop(&b.opens)
+	append(&b.ended, Builder_Ended{kind = .Filter_Draw, id = o.filter_draw, seg = o.seg})
 	b.cur = o.back
 }
 
 layer_pop :: proc(c: ^Canvas) {
 	b := &c.build
 	layer_mask_end(c)
+	layer_filter_draw_end(c)
 	n := len(b.opens)
 	if n == 0 || b.opens[n - 1].kind != .Layer {
 		return
@@ -1266,6 +1328,8 @@ b_assemble :: proc(c: ^Canvas) {
 			layer_pop(c)
 		case .Mask:
 			layer_mask_end(c)
+		case .Filter_Draw:
+			layer_filter_draw_end(c)
 		case .Bracket, .Render_Target:
 			b_bracket_end(c, o.kind)
 		}
@@ -1281,8 +1345,14 @@ b_assemble :: proc(c: ^Canvas) {
 	s.main = {0, u32(len(s.draws))}
 	for e in b.ended {
 		at := u32(len(s.draws))
-		b_expand(b, b.segs[e[1]][:], e[1])
-		s.masks[e[0] - 1].draws = {at, u32(len(s.draws)) - at}
+		b_expand(b, b.segs[e.seg][:], e.seg)
+		rg := Range{at, u32(len(s.draws)) - at}
+		switch e.kind {
+		case .Mask:
+			s.masks[e.id - 1].draws = rg
+		case .Filter_Draw:
+			s.filter_draws[e.id] = rg
+		}
 	}
 }
 

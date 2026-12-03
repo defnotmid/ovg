@@ -1030,3 +1030,59 @@ test_blurred_group_offscreen_culling :: proc(t: ^testing.T) {
 	edge := tgt.backend.pixels[(32 * W + 63) * 4:]
 	testing.expect(t, edge[0] > 0 && edge[1] == 0 && edge[2] > 0 && edge[3] > 0)
 }
+
+// Direct `Scene` construction with `Filter_Op.Draw` validates dependency order
+// and rejects later-ordered filter draws or masks.
+@(test)
+test_scene_filter_draw :: proc(t: ^testing.T) {
+	W, H :: 32, 32
+	tg: Effects_Target
+	effects_open(&tg, W, H)
+	defer effects_close(&tg)
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	p_bg := effects_polygon(&s, {{0, 0}, {32, 0}, {32, 32}, {0, 32}})
+	p_fg := effects_polygon(&s, {{8, 8}, {24, 8}, {24, 24}, {8, 24}})
+	green := scene_look(scene_add_paint(&s, Scene_Solid{{0, 1, 0, 1}}))
+	red := scene_look(scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}}))
+
+	dr := scene_add_draws(&s, {Scene_Fill{path = p_fg, transform = id, look = green}})
+	prims := [?]Filter_Primitive{{op = .Draw, image = 0}}
+	fl := Filter{primitives = prims[:], srgb = true, region = {units = .User_Space_On_Use, x = 0, y = 0, w = 32, h = 32}}
+	fid := scene_add_filter(&s, fl, draws = {dr})
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, filter = fid, transform = id})
+	scene_draw(&s, Scene_Fill{path = p_bg, transform = id, look = red})
+	scene_draw(&s, Layer_Pop{})
+	p := effects_record(&tg, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+	px := tg.backend.pixels[:]
+	at :: proc(px: []u8, x, y: int) -> [4]u8 {
+		i := (y * W + x) * 4
+		return {px[i], px[i + 1], px[i + 2], px[i + 3]}
+	}
+	testing.expect_value(t, at(px, 16, 16), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, at(px, 4, 4).a, 0)
+
+	// A mask's draw range naming a filter whose draw range starts after the mask's
+	// range fails dependency checking.
+	scene_clear(&s)
+	id = scene_add_transform(&s, TRANSFORM_IDENTITY)
+	p_bg = effects_polygon(&s, {{0, 0}, {32, 0}, {32, 32}, {0, 32}})
+	red = scene_look(scene_add_paint(&s, Scene_Solid{{1, 0, 0, 1}}))
+	later_dr := scene_add_draws(&s, {Scene_Fill{path = p_bg, transform = id, look = red}})
+	bad_fid := scene_add_filter(&s, fl, draws = {later_dr})
+	mask_start := u32(len(s.draws))
+	mk_draws := scene_add_draws(&s, {
+		Layer_Push{opacity = 1, isolated = true, filter = bad_fid, transform = id},
+		Scene_Fill{path = p_bg, transform = id, look = red},
+		Layer_Pop{},
+	})
+	append(&s.masks, Scene_Mask{draws = mk_draws, read = .Alpha})
+	// Put mask draws physically before later_dr? Here mk_draws starts at mask_start >= later_dr.end;
+	// test the reverse order by placing bad_dr after mk_draws via manual Range.
+	s.filter_draws[len(s.filter_draws) - 1] = {mk_draws.start + mk_draws.count, 0}
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Dependency_Order, .Draws, int(mask_start)})
+}

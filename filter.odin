@@ -10,9 +10,9 @@ import "core:math"
 // time. Like SVG's default `color-interpolation-filters`, primitives work in
 // linear RGB unless `srgb` is set.
 //
-// Every SVG 1.1 primitive; feImage shows an image (`Filter.images`), not
-// an element. Lighting ignores kernelUnitLength, as resvg; feConvolveMatrix
-// takes at most CONVOLVE_MAX_KERNEL kernel values. The feTurbulence lattice
+// Every SVG 1.1 primitive, including feImage for bitmaps (`Filter.images`),
+// external SVGs, and document elements via recorded filter draws (`Filter_Op.Draw`).
+// Lighting ignores kernelUnitLength, as resvg; feConvolveMatrix takes at most CONVOLVE_MAX_KERNEL kernel values. The feTurbulence lattice
 // and the component transfer tables are computed on the CPU and uploaded.
 //
 // The filter region (`Filter.region`) cuts both the source graphic and the
@@ -43,6 +43,9 @@ Filter_Op :: enum u8 {
 	// feImage: `Filter.images[image]` fitted into the subregion (by
 	// default the filter region) as preserveAspectRatio says.
 	Image,
+	// feImage referencing an element or external SVG: recorded draw slot
+	// `image` in the filter's draws rendered in filter user space.
+	Draw,
 	// in1's light above `threshold`, a Gaussian of `std` over it, `intensity` of
 	// that added to in1 (layer_bloom_into).
 	Bloom,
@@ -235,7 +238,7 @@ filter_device_ok :: proc "contextless" (f: ^Filter) -> bool {
 			if abs(p.std.x - p.std.y) > 1e-4 * max(abs(p.std.x), abs(p.std.y), 1) {
 				return false
 			}
-		case .Offset, .Flood, .Merge, .Composite, .Blend, .Color_Matrix, .Component_Transfer, .Image:
+		case .Offset, .Flood, .Merge, .Composite, .Blend, .Color_Matrix, .Component_Transfer, .Image, .Draw:
 		case .Morphology, .Turbulence, .Diffuse_Lighting, .Specular_Lighting, .Tile, .Displacement_Map, .Convolve_Matrix:
 			return false
 		}
@@ -307,17 +310,27 @@ merge_refs_of :: proc "contextless" (f: ^Filter, p: Filter_Primitive) -> []Filte
 // Applies `f` to `source` (released) and returns the filtered layer.
 // `xform` is the transform the lengths are measured in; `user_space` selects
 // isotropic user-space buffer semantics (covering `ceil(max)` bounds and
-// user-space `surface_scale` in lighting).
+// user-space `surface_scale` in lighting). `draws` supplies recorded draw
+// ranges for `Filter_Op.Draw` primitives, indexed by `Filter_Primitive.image`.
 @(private)
-apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id, xform: Transform2D, user_space := false) -> Image_Id {
+apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id, xform: Transform2D, user_space := false, draws: []Range = nil) -> Image_Id {
 	n_prims := len(f.primitives)
 	if n_prims == 0 {
 		return source
 	}
-	resize(&ls.filter_results, n_prims)
-	resize(&ls.filter_rects, n_prims)
-	resize(&ls.filter_last, n_prims)
-	results := ls.filter_results[:]
+	eval_depth := ls.filter_eval_top
+	ls.filter_eval_top += 1
+	defer ls.filter_eval_top -= 1
+	for len(ls.filter_evals) <= eval_depth {
+		append(&ls.filter_evals, Filter_Eval{})
+	}
+	ev := &ls.filter_evals[eval_depth]
+	resize(&ev.results, n_prims)
+	resize(&ev.rects, n_prims)
+	resize(&ev.last, n_prims)
+	results := ev.results[:]
+	rects := ev.rects[:]
+	last := ev.last[:]
 	for &r in results {
 		r = {}
 	}
@@ -340,7 +353,6 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 		clamp(region_b.maxy - wy, 0, f32(h)),
 	}
 	// Each result's subregion on the canvas (feTile repeats its input's).
-	rects := ls.filter_rects[:]
 	ref_rect :: proc(ref: Filter_Ref, i: int, rects: []Bounds, region: Bounds) -> Bounds {
 		switch ref.kind {
 		case .Previous:
@@ -395,7 +407,6 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 	}
 	// The last primitive reading each result, which releases it for the
 	// next to reuse (the final result is returned).
-	last := ls.filter_last[:]
 	result_of :: proc(ref: Filter_Ref, i: int) -> int {
 		switch ref.kind {
 		case .Previous:
@@ -409,7 +420,7 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 	for p, i in f.primitives {
 		last[i] = i
 		reads := [2]Filter_Ref{p.in1, p.in2}
-		n_reads := 0 if p.op == .Flood || p.op == .Turbulence || p.op == .Image || p.op == .Merge else (2 if p.op == .Composite || p.op == .Blend || p.op == .Displacement_Map else 1)
+		n_reads := 0 if p.op == .Flood || p.op == .Turbulence || p.op == .Image || p.op == .Draw || p.op == .Merge else (2 if p.op == .Composite || p.op == .Blend || p.op == .Displacement_Map else 1)
 		for ref in reads[:n_reads] {
 			if r := result_of(ref, i); r >= 0 {
 				last[r] = i
@@ -425,7 +436,7 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 	}
 	last[len(last) - 1] = len(last)
 	for &p, i in f.primitives {
-		uses_in1 := p.op != .Flood && p.op != .Turbulence && p.op != .Image && p.op != .Merge
+		uses_in1 := p.op != .Flood && p.op != .Turbulence && p.op != .Image && p.op != .Draw && p.op != .Merge
 		in1 := resolve(ls, c, p.in1, i, results, graphic, &alpha, format) if uses_in1 else Image_Id{}
 		// Turbulence is made in the layer's format: rounded to 8 bits as
 		// resvg's in an RGBA8 one, unrounded in an RGBA16F one.
@@ -498,6 +509,8 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 			rec_filter_image(c, out, Displacement_Map{in2, p.scale * axis_scale, p.channels, valid}, in1)
 		case .Image:
 			filter_draw_image(ls, c, f, &p, out, xform)
+		case .Draw:
+			filter_draw_recorded(ls, c, f, &p, out, xform, draws)
 		case .Convolve_Matrix:
 			if m, ok := filter_convolve(&p, f.values, valid); ok {
 				rec_filter_image(c, out, m, in1)
@@ -613,6 +626,28 @@ filter_draw_image :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, p: ^Filter_P
 	layer_target_end(ls, c)
 	if !f.srgb {
 		rec_filter_image(c, out, Color_Space_Convert{to_linear = true}, out)
+	}
+}
+
+// Recorded-draw feImage into `out`: renders the draw slot in the filter's user
+// space (clipped by the window and subsequently by the subregion/region),
+// converting sRGB output to linear when needed.
+@(private = "file")
+filter_draw_recorded :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, p: ^Filter_Primitive, out: Image_Id, xform: Transform2D, draws: []Range) {
+	dr := draws[p.image] if int(p.image) < len(draws) else Range{}
+	if dr.count == 0 || ls.scene_renderer == nil || ls.scene == nil {
+		filter_clear(ls, c, out)
+		return
+	}
+	w, h := ls.window.w, ls.window.h
+	win := ls.window
+	dst := out if f.srgb else layer_acquire(ls, c, w, h, format = ls.format)
+	layer_offscreen_into(ls, c, dst, w, h, ls.format, keep = false)
+	scene_record_filter_draw(ls.scene_renderer, c, ls, ls.scene, dr, xform, win)
+	layer_offscreen_end(ls, c)
+	if !f.srgb {
+		rec_filter_image(c, out, Color_Space_Convert{to_linear = true}, dst)
+		layer_release(ls, dst)
 	}
 }
 
@@ -747,7 +782,7 @@ filter_reach :: proc "contextless" (f: ^Filter, xform: Transform2D) -> (reach: V
 			reach += blur_reach(p.std * axis, BLUR_MAX_EXACT_SIGMA) + {abs(d.x), abs(d.y)}
 		case .Flood:
 			b = p.color.a <= 0
-		case .Turbulence, .Diffuse_Lighting, .Specular_Lighting, .Tile, .Image:
+		case .Turbulence, .Diffuse_Lighting, .Specular_Lighting, .Tile, .Image, .Draw:
 			b = false
 		case .Component_Transfer:
 			b = b1 && transfer_value(p.transfer[3], f.values, 0) == 0

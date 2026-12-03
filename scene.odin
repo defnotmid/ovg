@@ -385,13 +385,14 @@ Scene_Draw :: union {
 }
 
 // A filter graph (filter.odin's Filter, as rows): ranges of the scene's
-// filter tables. A primitive's merge inputs, kernel and transfer values
-// and feImage index into its own graph's ranges.
+// filter tables. A primitive's merge inputs, kernel and transfer values,
+// feImage images, and feImage draw slots index into its own graph's ranges.
 Scene_Filter :: struct {
 	primitives: Range,
 	refs:       Range,
 	values:     Range,
 	images:     Range,
+	draws:      Range,
 	region:     Filter_Region,
 	srgb:       bool,
 }
@@ -454,6 +455,7 @@ Scene :: struct {
 	filter_refs:       [dynamic]Filter_Ref,
 	filter_values:     [dynamic]f32,
 	filter_images:     [dynamic]Scene_Image_Id,
+	filter_draws:      [dynamic]Range,
 	// Image filters (Scene_Image_Filter's).
 	image_filters:     [dynamic]Image_Filter,
 	// Where a moving draw was when the shutter opened: set_motion's
@@ -485,6 +487,7 @@ scene_init :: proc(s: ^Scene, allocator := context.allocator) {
 	s.filter_refs = make([dynamic]Filter_Ref, allocator)
 	s.filter_values = make([dynamic]f32, allocator)
 	s.filter_images = make([dynamic]Scene_Image_Id, allocator)
+	s.filter_draws = make([dynamic]Range, allocator)
 	s.image_filters = make([dynamic]Image_Filter, allocator)
 	s.motions = make([dynamic]Transform2D, allocator)
 	s.bytes = make([dynamic]u8, allocator)
@@ -511,6 +514,7 @@ scene_destroy :: proc(s: ^Scene) {
 	delete(s.filter_refs)
 	delete(s.filter_values)
 	delete(s.filter_images)
+	delete(s.filter_draws)
 	delete(s.image_filters)
 	delete(s.motions)
 	delete(s.bytes)
@@ -541,6 +545,7 @@ scene_clear :: proc(s: ^Scene) {
 	clear(&s.filter_refs)
 	clear(&s.filter_values)
 	clear(&s.filter_images)
+	clear(&s.filter_draws)
 	clear(&s.image_filters)
 	clear(&s.motions)
 	clear(&s.bytes)
@@ -603,13 +608,15 @@ scene_add_image :: proc(s: ^Scene, image: Scene_Image) -> Scene_Image_Id {
 }
 
 // A filter graph copied into the scene's tables, its feImage inputs as
-// Scene images (`images[i]` for `f.images[i]`).
-scene_add_filter :: proc(s: ^Scene, f: Filter, images: []Scene_Image_Id = nil) -> Filter_Id {
+// Scene images (`images[i]` for `f.images[i]`) and optional recorded draw
+// ranges (`draws[i]` for `Filter_Op.Draw` slot `i`).
+scene_add_filter :: proc(s: ^Scene, f: Filter, images: []Scene_Image_Id = nil, draws: []Range = nil) -> Filter_Id {
 	row := Scene_Filter {
 		primitives = {u32(len(s.filter_primitives)), u32(len(f.primitives))},
 		refs       = {u32(len(s.filter_refs)), u32(len(f.merge_refs))},
 		values     = {u32(len(s.filter_values)), u32(len(f.values))},
 		images     = {u32(len(s.filter_images)), u32(len(images))},
+		draws      = {u32(len(s.filter_draws)), u32(len(draws))},
 		// By field: the compiler takes a whole copy out of a filter (which
 		// holds the caller's slices) as keeping a reference.
 		region     = {f.region.units, f.region.x, f.region.y, f.region.w, f.region.h, {f.region.bbox.x, f.region.bbox.y, f.region.bbox.w, f.region.bbox.h}},
@@ -619,6 +626,7 @@ scene_add_filter :: proc(s: ^Scene, f: Filter, images: []Scene_Image_Id = nil) -
 	append(&s.filter_refs, ..f.merge_refs)
 	append(&s.filter_values, ..f.values)
 	append(&s.filter_images, ..images)
+	append(&s.filter_draws, ..draws)
 	append(&s.filters, row)
 	return Filter_Id(len(s.filters))
 }
@@ -820,7 +828,7 @@ scene_check :: proc(s: ^Scene) -> Scene_Problem {
 		}
 	}
 	for f, i in s.filters {
-		if !in_range(f.primitives, len(s.filter_primitives)) || !in_range(f.refs, len(s.filter_refs)) || !in_range(f.values, len(s.filter_values)) || !in_range(f.images, len(s.filter_images)) {
+		if !in_range(f.primitives, len(s.filter_primitives)) || !in_range(f.refs, len(s.filter_refs)) || !in_range(f.values, len(s.filter_values)) || !in_range(f.images, len(s.filter_images)) || !in_range(f.draws, len(s.filter_draws)) {
 			return {.Range_Out_Of_Bounds, .Filters, i}
 		}
 		for img in s.filter_images[f.images.start:][:f.images.count] {
@@ -828,12 +836,18 @@ scene_check :: proc(s: ^Scene) -> Scene_Problem {
 				return {e, .Filters, i}
 			}
 		}
+		for dr in s.filter_draws[f.draws.start:][:f.draws.count] {
+			if !in_range(dr, len(s.draws)) {
+				return {.Range_Out_Of_Bounds, .Filters, i}
+			}
+		}
 	}
 	if !in_range(s.main, len(s.draws)) {
 		return {.Range_Out_Of_Bounds, .Draws, int(s.main.start)}
 	}
-	// Each range on its own: main may name any mask or pattern; a mask's or
-	// a cell's draws only those whose ranges end before theirs starts.
+	// Each range on its own: main may name any mask, pattern or filter draw;
+	// a mask's, cell's or filter draw's draws only those whose ranges end
+	// before theirs starts.
 	if p := scene_check_draws(s, s.main, true); p.error != .None {
 		return p
 	}
@@ -844,6 +858,11 @@ scene_check :: proc(s: ^Scene) -> Scene_Problem {
 	}
 	for c in s.patterns {
 		if p := scene_check_draws(s, c.draws, false); p.error != .None {
+			return p
+		}
+	}
+	for dr in s.filter_draws {
+		if p := scene_check_draws(s, dr, false); p.error != .None {
 			return p
 		}
 	}
@@ -1035,6 +1054,11 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				for img in s.filter_images[f.images.start:][:f.images.count] {
 					if e == .None {
 						e = reads(s, img, state)
+					}
+				}
+				for dr in s.filter_draws[f.draws.start:][:f.draws.count] {
+					if e == .None && !before(dr, r, is_main) {
+						e = .Dependency_Order
 					}
 				}
 			}
