@@ -2497,3 +2497,21 @@ test_svg_obb_absolute_units :: proc(t: ^testing.T) {
 	testing.expect_value(t, doc.servers[0].v[2], 96)
 	testing.expect_value(t, doc.servers[0].v[3], 0.5)
 }
+
+@(test)
+test_svg_radial_gradient_negative_fr :: proc(t: ^testing.T) {
+	markup := `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<defs>
+			<radialGradient id="rg" gradientUnits="userSpaceOnUse" cx="50" cy="50" r="50" fr="-25">
+				<stop offset="0" stop-color="blue"/>
+				<stop offset="1" stop-color="lime"/>
+			</radialGradient>
+		</defs>
+		<rect width="100" height="100" fill="url(#rg)"/>
+	</svg>`
+	doc, err := parse(transmute([]u8)markup)
+	defer destroy(&doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(doc.servers), 1)
+	testing.expect_value(t, doc.servers[0].v[5], 0)
+}

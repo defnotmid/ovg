@@ -3767,6 +3767,9 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 			fx := coord(p, chain, tag, "fx", 0, "50%", b, fs) if has_fx else cx
 			fy := coord(p, chain, tag, "fy", 1, "50%", b, fs) if has_fy else cy
 			fr := coord(p, chain, tag, "fr", 2, "0%", b, fs)
+			if fr < 0 {
+				fr = 0
+			}
 			s.v = {cx, cy, r, fx, fy, fr}
 			if r <= 0 {
 				// Painted with the last stop's color (below).
