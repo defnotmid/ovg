@@ -2147,7 +2147,7 @@ convert_children :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32) {
 // Whether the conditional processing attributes let the element render.
 @(private)
 conditions_pass :: proc(e: ^xml.Element) -> bool {
-	if v, ok := attr(e, "requiredExtensions"); ok && strings.trim_space(v) != "" {
+	if _, ok := attr(e, "requiredExtensions"); ok {
 		return false
 	}
 	if v, ok := attr(e, "systemLanguage"); ok {

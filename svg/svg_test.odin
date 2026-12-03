@@ -2657,3 +2657,30 @@ test_svg_pathlength_zero_and_textpath_offset :: proc(t: ^testing.T) {
 	fx_draw(&s)
 	testing.expect_value(t, px(&s, 15, 10), [4]u8{0, 255, 0, 255})
 }
+
+@(test)
+test_svg_required_extensions_empty :: proc(t: ^testing.T) {
+	// Per SVG 2 §5.6.4 / §5.6.1, an empty requiredExtensions="" evaluates to false on
+	// rendered graphics elements, while never-rendered resource containers
+	// (<clipPath>, gradients, etc.) remain usable unless their own children
+	// fail conditional processing.
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+		<defs>
+			<linearGradient id="g" requiredExtensions="">
+				<stop offset="0" stop-color="lime"/>
+			</linearGradient>
+			<clipPath id="cp" requiredExtensions="">
+				<rect x="40" y="0" width="40" height="40"/>
+				<rect x="0" y="0" width="40" height="40" requiredExtensions=""/>
+			</clipPath>
+		</defs>
+		<rect x="0" y="0" width="40" height="40" fill="red" requiredExtensions=""/>
+		<rect x="0" y="0" width="80" height="40" fill="url(#g)" clip-path="url(#cp)"/>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	testing.expect_value(t, px(&s, 20, 20), [4]u8{255, 255, 255, 255})
+	testing.expect_value(t, px(&s, 60, 20), [4]u8{0, 255, 0, 255})
+}
