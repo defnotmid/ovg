@@ -9,8 +9,8 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import cv "deps:ocurves"
-import common "deps:oicut/common"
 import "deps:oksl"
+import work "deps:oplat/work"
 
 // CPU rasterizer writing RGBA8. It runs the GPU backends' shaders
 // (shaders/) on oksl's CPU program, textures bound to oksl as images, so its
@@ -66,10 +66,10 @@ Software_Backend :: struct {
 	lend_order: [dynamic][2]int,
 	lend_live:  [dynamic]int,
 	lend_free:  [dynamic][2]int,
-	// The caller's pool a frame's row bands run on (oicut's Work_Pool: one
+	// The caller's pool a frame's row bands run on (oplat's `work.Pool`: one
 	// band a range); nil runs them all on the calling thread. A band takes
 	// its shading memory from `lanes_free`.
-	pool:      ^common.Work_Pool,
+	pool:      ^work.Pool,
 	// Motion blur (Frame.motion): the velocity twins of the screen and of
 	// each image a frame draws into with `velocity`, one block carved for a
 	// render (sw_twins) and kept at the largest render's size; `twin_at`
@@ -1654,7 +1654,7 @@ sw_bands :: proc(b: ^Software_Backend, rows: int, data: rawptr, band: proc(data:
 		sw_band_range(&job, 0, count)
 		return
 	}
-	b.pool.run(b.pool, count, sw_band_range, &job)
+	_ = work.run(b.pool, count, sw_band_range, &job)
 }
 
 @(private = "file")
@@ -3579,7 +3579,7 @@ sw_glyph_fill :: proc(b: ^Software_Backend, frame: Backend_Frame) {
 		sw_glyph_fill_range(&job, 0, n - first)
 		return
 	}
-	b.pool.run(b.pool, n - first, sw_glyph_fill_range, &job)
+	_ = work.run(b.pool, n - first, sw_glyph_fill_range, &job)
 }
 
 @(private = "file")

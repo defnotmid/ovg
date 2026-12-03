@@ -22,6 +22,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import image "deps:oicut/image"
+import work "deps:oplat/work"
 
 import "../../svg"
 import vg "../.."
@@ -115,8 +116,12 @@ main :: proc() {
 	}
 	slice.sort(files[:])
 
+	pool: work.Pool
+	_ = work.pool_init(&pool, work.default_threads())
+	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
+	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 	vr: vg.Renderer
 	vg.renderer_init(&vr, vg.software_backend(&sw))
@@ -315,8 +320,12 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	h := u32(f32(w) * doc.height / doc.width)
 	xf := vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height)
 
+	pool: work.Pool
+	_ = work.pool_init(&pool, work.default_threads())
+	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
+	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 	vr: vg.Renderer
 	vg.renderer_init(&vr, vg.software_backend(&sw))

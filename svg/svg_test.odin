@@ -9,9 +9,9 @@ import "core:slice"
 import "core:strings"
 import "core:testing"
 
-import common "deps:oicut/common"
 import vg ".."
 import cv "deps:ocurves"
+import work "deps:oplat/work"
 
 // SVG import: parsing into the document tables, then drawing on the
 // software backend and reading pixels back.
@@ -556,13 +556,13 @@ test_svg_clip_text_fill_none :: proc(t: ^testing.T) {
 	testing.expectf(t, blue > 100, "clipped area: %d blue pixels", blue)
 }
 
-// Bands on the caller's pool (oicut's Work_Pool) draw what one thread draws:
+// Bands on the caller's pool (oplat's work.Pool) draw what one thread draws:
 // a frame's runs, a group, a two-pass blur and feTurbulence.
 @(test)
 test_sw_pool_bands_match :: proc(t: ^testing.T) {
-	pool: common.Static_Pool
-	common.init_static_pool(&pool, 2)
-	defer common.destroy_static_pool(&pool)
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, 2))
+	defer work.pool_destroy(&pool)
 	s: Fx
 	defer fx_close(&s)
 	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="128">
@@ -574,7 +574,7 @@ test_sw_pool_bands_match :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error.None)
 	fx_draw(&s)
 	alone := slice.clone(s.backend.pixels, context.temp_allocator)
-	s.backend.pool = &pool.work_pool
+	s.backend.pool = &pool
 	fx_draw(&s)
 	s.backend.pool = nil
 	testing.expect(t, slice.equal(alone, s.backend.pixels))

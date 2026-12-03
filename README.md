@@ -76,9 +76,9 @@ dev-2026-12, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image`, `deps:oicut/common` ([oicut](https://github.com/defnotmid/oicut) v0.1.16), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.25) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image` ([oicut](https://github.com/defnotmid/oicut) v0.1.16), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.25), `deps:oplat/work` ([oplat](https://github.com/defnotmid/oplat) v0.1.15) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
-| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.13); Vulkan 1.3 or Metal 3 at runtime |
+| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.15); Vulkan 1.3 or Metal 3 at runtime |
 
 ## Use
 
@@ -88,7 +88,7 @@ git clone -b v0.1.6 https://github.com/defnotmid/oglyph
 git clone -b v0.1.5 https://github.com/defnotmid/ocurves
 git clone -b v0.1.16 https://github.com/defnotmid/oicut
 git clone -b v0.1.25 https://github.com/defnotmid/oksl
-git clone -b v0.1.13 https://github.com/defnotmid/oplat   # for ovg/gpu
+git clone -b v0.1.15 https://github.com/defnotmid/oplat   # for ovg/gpu and Software_Backend.pool
 ```
 
 ```odin
@@ -989,8 +989,8 @@ every part follows:
   externals are a run, each instance is binned once into the bands it
   reaches (counted, summed, filled), and each band draws its own in order,
   so every pixel gets the same draws in the same order on any number of
-  threads. Bands run on the caller's `Software_Backend.pool` (oicut's
-  `Work_Pool`; nil draws them all on the calling thread), as do blurs and
+  threads. Bands run on the caller's `Software_Backend.pool` (oplat's
+  `work.Pool`; nil draws them all on the calling thread), as do blurs and
   morphology (two banded passes) and the other filters. Images flagged
   `.Transient`, which the layer stack's layers, tiles and offscreen images
   are (cleared as they become targets, holding nothing between frames), get

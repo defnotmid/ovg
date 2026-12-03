@@ -25,6 +25,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import image "deps:oicut/image"
+import work "deps:oplat/work"
 
 import "../../lottie"
 import vg "../.."
@@ -49,8 +50,9 @@ Renderer :: struct {
 	r:  lottie.Renderer,
 }
 
-renderer_init :: proc(rd: ^Renderer) {
+renderer_init :: proc(rd: ^Renderer, pool: ^work.Pool = nil) {
 	vg.software_backend_init(&rd.sw)
+	rd.sw.pool = pool
 	vg.renderer_init(&rd.vr, vg.software_backend(&rd.sw))
 	vg.canvas_init(&rd.c, vg.renderer_target(&rd.vr))
 }
@@ -126,8 +128,11 @@ main :: proc() {
 			append(&inputs, a)
 		}
 	}
+	pool: work.Pool
+	_ = work.pool_init(&pool, work.default_threads())
+	defer work.pool_destroy(&pool)
 	rd: Renderer
-	renderer_init(&rd)
+	renderer_init(&rd, &pool)
 	defer renderer_destroy(&rd)
 
 	if bench != "" {

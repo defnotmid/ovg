@@ -15,6 +15,7 @@ import "core:slice"
 
 import image "deps:oicut/image"
 import gpu "deps:oplat/gpu"
+import work "deps:oplat/work"
 
 import vg "../.."
 import vgg "../../gpu"
@@ -57,8 +58,12 @@ main :: proc() {
 	defer vgg.destroy(&g)
 	fmt.println("gpu device:", device.name)
 
+	pool: work.Pool
+	_ = work.pool_init(&pool, work.default_threads())
+	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
+	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 
 	sw_side, gpu_side: Side

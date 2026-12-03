@@ -65,6 +65,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import image "deps:oicut/image"
+import work "deps:oplat/work"
 
 import "../../svg"
 import vg "../.."
@@ -1113,8 +1114,12 @@ run_suite :: proc(inputs: []string, opts: Options, fonts: ^vg.Font_Collection) -
 	runnable_unsup := make([dynamic]bool)
 	defer delete(runnable_unsup)
 
+	pool: work.Pool
+	_ = work.pool_init(&pool, work.default_threads())
+	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
+	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 	vr: vg.Renderer
 	vg.renderer_init(&vr, vg.software_backend(&sw))
