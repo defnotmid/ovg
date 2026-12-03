@@ -996,103 +996,24 @@ pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect, pt: vg.Transform2D) -
 	if !vg.budget_take(&d.budget, .Svg_Effect_Passes) {
 		return {}, false
 	}
-	c := d.c
 	rect := s.rect
 	if s.bbox_units {
 		rect = {bbox.x + rect.x * bbox.w, bbox.y + rect.y * bbox.h, rect.w * bbox.w, rect.h * bbox.h}
 	}
-	if rect.w <= 0 || rect.h <= 0 {
+	cell_to_user := vg.transform_multiply(vg.transform_translation(rect.x, rect.y), pt)
+	pat, ok := vg.pattern_begin(d.c, cell_to_user, {rect.w, rect.h}, {0, 0, rect.w, rect.h}, draw_bbox)
+	if !ok {
 		return {}, false
 	}
-	cur_t := vg.current_transform(c)
-	tw, th := vg.target_size(c)
-	reach := [4]f32{0, 0, f32(tw), f32(th)}
-	if draw_bbox.w > 0 && draw_bbox.h > 0 {
-		x0, y0, x1, y1 := max(f32), max(f32), min(f32), min(f32)
-		for q in ([4]vg.Vec2{{draw_bbox.x, draw_bbox.y}, {draw_bbox.x + draw_bbox.w, draw_bbox.y}, {draw_bbox.x, draw_bbox.y + draw_bbox.h}, {draw_bbox.x + draw_bbox.w, draw_bbox.y + draw_bbox.h}}) {
-			v := vg.transform_point(cur_t, q.x, q.y)
-			x0, y0 = min(x0, v.x), min(y0, v.y)
-			x1, y1 = max(x1, v.x), max(y1, v.y)
+	for vg.pattern_next(&pat) {
+		if s.has_view_box {
+			vg.apply_transform(d.c, view_box_transform(s.view_box, s.aspect, rect.w, rect.h))
+		} else if s.content_bbox {
+			vg.apply_transform(d.c, {bbox.w, 0, 0, bbox.h, 0, 0})
 		}
-		reach = {max(x0, 0), max(y0, 0), min(x1, f32(tw)), min(y1, f32(th))}
+		draw_children_no_ctx(d, s.content, false)
 	}
-	if reach[2] <= reach[0] || reach[3] <= reach[1] {
-		return {}, false
-	}
-	t := vg.transform_multiply(pt, cur_t)
-	step := vg.Vec2{rect.w, rect.h}
-	plan := vg.pattern_tile_plan(t, 1, step, {rect.x, rect.y}, step, reach, true)
-	rep: vg.Image_Repeat
-	if plan.repeat.x {
-		rep += {.X}
-	}
-	if plan.repeat.y {
-		rep += {.Y}
-	}
-	super := plan.supersampled.x || plan.supersampled.y
-	tile := vg.layer_pattern_begin(c, plan.size.x, plan.size.y, rep, .Area if super else .Nearest)
-	vg.save(c)
-	vg.reset_transform(c)
-	vg.reset_scissor(c)
-	vg.set_global_alpha(c, 1)
-	vg.set_composite_operation(c, .Source_Over)
-	if plan.device_box {
-		if plan.first.x <= plan.last.x && plan.first.y <= plan.last.y {
-			i, j := plan.first.x, plan.first.y
-			copy_t := vg.transform_multiply(vg.transform_multiply(vg.transform_translation(rect.x + f32(i) * rect.w, rect.y + f32(j) * rect.h), t), vg.transform_translation(-plan.origin.x, -plan.origin.y))
-			clip_p: vg.Path
-			vg.path_init(&clip_p)
-			defer vg.path_destroy(&clip_p)
-			c0 := vg.transform_point(copy_t, 0, 0)
-			c1 := vg.transform_point(copy_t, rect.w, 0)
-			c2 := vg.transform_point(copy_t, rect.w, rect.h)
-			c3 := vg.transform_point(copy_t, 0, rect.h)
-			vg.path_move_to(&clip_p, c0.x, c0.y)
-			vg.path_line_to(&clip_p, c1.x, c1.y)
-			vg.path_line_to(&clip_p, c2.x, c2.y)
-			vg.path_line_to(&clip_p, c3.x, c3.y)
-			vg.path_close(&clip_p)
-			vg.clip_path(c, &clip_p)
-			vg.apply_transform(c, copy_t)
-			if s.has_view_box {
-				vg.apply_transform(c, view_box_transform(s.view_box, s.aspect, rect.w, rect.h))
-			} else if s.content_bbox {
-				vg.apply_transform(c, {bbox.w, 0, 0, bbox.h, 0, 0})
-			}
-			draw_children_no_ctx(d, s.content, false)
-		}
-		vg.restore(c)
-		vg.layer_pattern_end(c)
-		p := vg.paint_image(tile, plan.origin.x, plan.origin.y, f32(plan.size.x), f32(plan.size.y), 0)
-		p.transform = vg.transform_inverse(cur_t)
-		return p, true
-	}
-	for j in plan.first.y ..= plan.last.y {
-		for i in plan.first.x ..= plan.last.x {
-			vg.save(c)
-			at := vg.Vec2{f32(i) * plan.step.x - plan.origin.x, f32(j) * plan.step.y - plan.origin.y}
-			clip := vg.Vec2{rect.w * plan.k.x, rect.h * plan.k.y}
-			if !plan.repeat.x || !plan.repeat.y {
-				vg.scissor(c, at.x, at.y, clip.x, clip.y)
-			}
-			vg.translate(c, at.x, at.y)
-			vg.scale(c, plan.k.x, plan.k.y)
-			if s.has_view_box {
-				vg.apply_transform(c, view_box_transform(s.view_box, s.aspect, rect.w, rect.h))
-			} else if s.content_bbox {
-				vg.apply_transform(c, {bbox.w, 0, 0, bbox.h, 0, 0})
-			}
-			draw_children_no_ctx(d, s.content, false)
-			vg.restore(c)
-		}
-	}
-	vg.restore(c)
-	vg.layer_pattern_end(c)
-	p := vg.paint_image(tile, rect.x + plan.origin.x / plan.k.x, rect.y + plan.origin.y / plan.k.y, f32(plan.size.x) / plan.k.x, f32(plan.size.y) / plan.k.y, 0)
-	if pt != vg.TRANSFORM_IDENTITY {
-		p.transform = pt
-	}
-	return p, true
+	return vg.pattern_end(&pat), true
 }
 
 @(private)

@@ -1466,14 +1466,16 @@ test_layer_image_rgba16f :: proc(t: ^testing.T) {
 		fill_path(c, &q, paint_color({1, 1, 1, 0.4 / 255}))
 		layer_pop(c)
 		restore(c)
-		tile := layer_pattern_begin(c, 4, 4)
-		path_reset(&q)
-		path_rect(&q, 0, 0, 4, 4)
-		fill_path(c, &q, paint_color({1, 1, 1, 0.4 / 255}))
-		layer_pattern_end(c)
+		pat, _ := pattern_begin(c, TRANSFORM_IDENTITY, {4, 4}, {0, 0, 4, 4})
+		for pattern_next(&pat) {
+			path_reset(&q)
+			path_rect(&q, 0, 0, 4, 4)
+			fill_path(c, &q, paint_color({1, 1, 1, 0.4 / 255}))
+		}
+		tp := pattern_end(&pat)
 		path_reset(&q)
 		path_rect(&q, 8, 0, 8, 16)
-		fill_path(c, &q, paint_image(tile, 0, 0, 4, 4, 0))
+		fill_path(c, &q, tp)
 		layer_image_end(c)
 		scaled := layer_image_begin(c, 16, 16)
 		layer_image_end(c)
@@ -2733,4 +2735,95 @@ test_sw_transient_by_lifetime :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, len(s.backend.transient) < apart / 4, "the block holds %d bytes of %d apart", len(s.backend.transient), apart)
 	testing.expectf(t, len(s.backend.transient) >= largest, "the block (%d) is smaller than its largest image (%d)", len(s.backend.transient), largest)
+}
+
+// pattern_tile_plan trims large repeating periods down to a narrow painted reach.
+@(test)
+test_pattern_tile_plan_trims_reach :: proc(t: ^testing.T) {
+	plan := pattern_tile_plan(TRANSFORM_IDENTITY, 1, {500, 500}, {0, 0}, {500, 500}, {490.25, 490.25, 510.25, 510.25}, true)
+	testing.expect(t, !plan.repeat.x && !plan.repeat.y, "expected repeating axes trimmed to false")
+	testing.expectf(t, plan.size.x < 100 && plan.size.y < 100, "expected trimmed tile << 1500, got %v", plan.size)
+	testing.expect_value(t, plan.first, [2]i32{0, 0})
+	testing.expect_value(t, plan.last, [2]i32{1, 1})
+}
+
+// Canvas pattern_begin / pattern_next / pattern_end handles fractional periods,
+// rotated patterns, non-zero cell origins, sparse steps, and overlapping cells.
+@(test)
+test_pattern_canvas_fractional_and_rotated :: proc(t: ^testing.T) {
+	W, H :: 64, 64
+	s, s_ref: Sw
+	sw_open(&s, W, H)
+	defer sw_close(&s)
+	sw_open(&s_ref, W, H)
+	defer sw_close(&s_ref)
+	c, cr := &s.canvas, &s_ref.canvas
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+
+	// Fractional period filled solid green across a whole rect: must match solid green without seams.
+	clear_rect(c, 0, 0, W, H, TRANSPARENT)
+	if pat, ok := pattern_begin(c, TRANSFORM_IDENTITY, {7.25, 9.75}, {0, 0, 7.25, 9.75}, {4, 4, 56, 56}); ok {
+		for pattern_next(&pat) {
+			path_reset(&p)
+			path_rect(&p, 0, 0, 7.25, 9.75)
+			fill_path(c, &p, paint_color({0, 1, 0, 1}))
+		}
+		tp := pattern_end(&pat)
+		path_reset(&p)
+		path_rect(&p, 4, 4, 56, 56)
+		fill_path(c, &p, tp)
+	}
+	clear_rect(cr, 0, 0, W, H, TRANSPARENT)
+	path_reset(&p)
+	path_rect(&p, 4, 4, 56, 56)
+	fill_path(cr, &p, paint_color({0, 1, 0, 1}))
+	renderer_flush(&s.renderer, c)
+	renderer_flush(&s_ref.renderer, cr)
+	for i in 0 ..< len(s.backend.pixels) {
+		testing.expectf(t, s.backend.pixels[i] == s_ref.backend.pixels[i], "fractional solid mismatch at byte %d: got %d want %d", i, s.backend.pixels[i], s_ref.backend.pixels[i])
+	}
+
+	// Rotated single-copy cell with non-zero clip origin and overlapping multi-copy cell render without error.
+	clear_rect(c, 0, 0, W, H, TRANSPARENT)
+	rot := transform_rotation(0.35)
+	if pat, ok := pattern_begin(c, rot, {40, 40}, {2, 3, 40, 40}, {8, 8, 30, 30}); ok {
+		for pattern_next(&pat) {
+			path_reset(&p)
+			path_rect(&p, 2, 3, 20, 20)
+			fill_path(c, &p, paint_color({1, 0, 0, 1}))
+		}
+		tp := pattern_end(&pat)
+		path_reset(&p)
+		path_rect(&p, 8, 8, 30, 30)
+		fill_path(c, &p, tp)
+	}
+	if pat, ok := pattern_begin(c, TRANSFORM_IDENTITY, {6, 6}, {0, 0, 10, 10}, {40, 40, 16, 16}); ok {
+		for pattern_next(&pat) {
+			path_reset(&p)
+			path_rect(&p, 0, 0, 10, 10)
+			fill_path(c, &p, paint_color({0, 0, 1, 0.5}))
+		}
+		tp := pattern_end(&pat)
+		path_reset(&p)
+		path_rect(&p, 40, 40, 16, 16)
+		fill_path(c, &p, tp)
+	}
+	if pat, ok := pattern_begin(c, TRANSFORM_IDENTITY, {12, 12}, {0, 0, 6, 6}, {40, 8, 16, 16}); ok {
+		for pattern_next(&pat) {
+			path_reset(&p)
+			path_rect(&p, 0, 0, 6, 6)
+			fill_path(c, &p, paint_color({1, 1, 0, 1}))
+		}
+		tp := pattern_end(&pat)
+		path_reset(&p)
+		path_rect(&p, 40, 8, 16, 16)
+		fill_path(c, &p, tp)
+	}
+	renderer_flush(&s.renderer, c)
+	testing.expect_value(t, px(&s, 12, 16), [4]u8{255, 0, 0, 255})
+	testing.expect(t, px(&s, 48, 48).b > 128, "overlapping cell pixel empty")
+	testing.expect_value(t, px(&s, 50, 14), [4]u8{255, 255, 0, 255})
+	testing.expect_value(t, px(&s, 44, 14), [4]u8{0, 0, 0, 0})
 }

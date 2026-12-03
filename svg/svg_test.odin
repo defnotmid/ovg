@@ -2007,3 +2007,52 @@ test_pattern_single_copy_layered_no_conflation :: proc(t: ^testing.T) {
 		testing.expectf(t, max_diff == 0, "cx=%v layered pattern leaked bottom layer: max diff %d", center, max_diff)
 	}
 }
+
+// An SVG pattern whose period is much larger than the shape painted with it
+// trims the tile to the painted reach while matching plain clipped rectangles.
+@(test)
+test_svg_pattern_large_cell_small_shape :: proc(t: ^testing.T) {
+	s_pat, s_ref: Fx
+	defer fx_close(&s_pat)
+	defer fx_close(&s_ref)
+	err := fx_open(&s_pat, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="1960 1960 80 80">
+		<defs>
+			<pattern id="p" patternUnits="userSpaceOnUse" x="0" y="0" width="2000" height="2000">
+				<rect x="0" y="0" width="2000" height="2000" fill="#2040c0"/>
+				<rect x="1985" y="1985" width="15" height="15" fill="#e03020"/>
+				<rect x="0" y="0" width="15" height="15" fill="#20c050"/>
+			</pattern>
+		</defs>
+		<rect x="1980.25" y="1980.25" width="40" height="40" fill="url(#p)"/>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	err = fx_open(&s_ref, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="1960 1960 80 80">
+		<defs><clipPath id="cp"><rect x="1980.25" y="1980.25" width="40" height="40"/></clipPath></defs>
+		<g clip-path="url(#cp)">
+			<rect x="0" y="0" width="2000" height="2000" fill="#2040c0"/>
+			<rect x="1985" y="1985" width="15" height="15" fill="#e03020"/>
+			<rect x="2000" y="2000" width="2000" height="2000" fill="#2040c0"/>
+			<rect x="2000" y="2000" width="15" height="15" fill="#20c050"/>
+			<rect x="2000" y="0" width="2000" height="2000" fill="#2040c0"/>
+			<rect x="0" y="2000" width="2000" height="2000" fill="#2040c0"/>
+		</g>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	vg.set_size(&s_pat.canvas, 80, 80)
+	vg.set_size(&s_ref.canvas, 80, 80)
+	vg.clear_rect(&s_pat.canvas, 0, 0, 80, 80, vg.TRANSPARENT)
+	vg.clear_rect(&s_ref.canvas, 0, 0, 80, 80, vg.TRANSPARENT)
+	draw(&s_pat.canvas, &s_pat.r, &s_pat.doc, &s_pat.text, vg.TRANSFORM_IDENTITY)
+	draw(&s_ref.canvas, &s_ref.r, &s_ref.doc, &s_ref.text, vg.TRANSFORM_IDENTITY)
+	vg.renderer_flush(&s_pat.renderer, &s_pat.canvas)
+	vg.renderer_flush(&s_ref.renderer, &s_ref.canvas)
+	max_diff := 0
+	for y in 0 ..< 80 {
+		for x in 0 ..< 80 {
+			a := px(&s_pat, x, y)
+			b := px(&s_ref, x, y)
+			max_diff = max(max_diff, abs(int(a.r) - int(b.r)), abs(int(a.g) - int(b.g)), abs(int(a.b) - int(b.b)), abs(int(a.a) - int(b.a)))
+		}
+	}
+	testing.expectf(t, max_diff <= 2, "trimmed large-cell SVG pattern diff %d", max_diff)
+}

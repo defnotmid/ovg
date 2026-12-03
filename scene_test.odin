@@ -771,7 +771,7 @@ test_scene_truth_pattern_dense_steps :: proc(t: ^testing.T) {
 		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
 		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
 		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
-		testing.expect_value(t, tg.canvas.build.render.tiles[0].size, [2]u32{1, 1})
+		testing.expect_value(t, tg.canvas.build.render.tiles[0].plan.size, [2]u32{1, 1})
 		renderer_flush(&tg.renderer, &tg.canvas)
 		worst: f32
 		for y in 0 ..< H {
@@ -837,7 +837,7 @@ test_scene_truth_pattern_long_step :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
 	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
-	tile := tg.canvas.build.render.tiles[0].size
+	tile := tg.canvas.build.render.tiles[0].plan.size
 	testing.expectf(t, tile.x <= W && tile.y <= H, "a long step's tile is %v pixels", tile)
 	renderer_flush(&tg.renderer, &tg.canvas)
 	worst: f32
@@ -1382,7 +1382,7 @@ test_scene_truth_pattern_long_step_fractional :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
 	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
-	tile := tg.canvas.build.render.tiles[0].size
+	tile := tg.canvas.build.render.tiles[0].plan.size
 	testing.expectf(t, tile.x <= W * 3 + 4 && tile.y <= H, "fractional long step tile is %v", tile)
 	renderer_flush(&tg.renderer, &tg.canvas)
 	// Visible copy lands at x in [10.5, 18.5], y in [2, 10).
@@ -1460,7 +1460,7 @@ test_scene_truth_pattern_large_single_copy_shading :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {cell_w, 0}, {cell_w, cell_w}, {0, cell_w}}), transform = scene_add_transform(&s, transform_scaling(scale, scale)), look = scene_look(paint)})
 	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
 	tile := tg.canvas.build.render.tiles[0]
-	testing.expect(t, image_id_valid(tile.image) && tile.size == {834, 834} && !tile.repeat.x && !tile.repeat.y)
+	testing.expect(t, image_id_valid(tile.image) && tile.plan.size == {834, 834} && !tile.plan.repeat.x && !tile.plan.repeat.y)
 	renderer_flush(&tg.renderer, &tg.canvas)
 	// Interior (139, 139): exact gradient.
 	mid := target_px(&tg, 139, 139)
@@ -1508,9 +1508,9 @@ test_scene_truth_pattern_large_multi_copy_no_cliff :: proc(t: ^testing.T) {
 		scene_draw(&s, Scene_Clear{{0, 0, W, H}, {0, 0, 0, 1}})
 		scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, H}, {0, H}}), transform = id, look = scene_look(paint)})
 		testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
-		testing.expect(t, tg.canvas.build.render.tiles[0].supersampled.x)
+		testing.expect(t, tg.canvas.build.render.tiles[0].plan.supersampled.x)
 		// Period keeps s=3 without dropping to 2x on few-copy spans.
-		testing.expect_value(t, tg.canvas.build.render.tiles[0].size.x, u32(math.ceil(period * 3 - 1e-3)))
+		testing.expect_value(t, tg.canvas.build.render.tiles[0].plan.size.x, u32(math.ceil(period * 3 - 1e-3)))
 		renderer_flush(&tg.renderer, &tg.canvas)
 		worst: f32
 		for x in 0 ..< W {

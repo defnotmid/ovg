@@ -134,13 +134,15 @@ scene_layer_masks :: proc(c: ^vg.Canvas, r: ^Resources) {
 	vg.restore(c)
 	// A pattern tile drawn inside a blurred layer.
 	vg.layer_push(c, {blur = 1})
-	tile := vg.layer_pattern_begin(c, 8, 8)
-	rect(c, r, 0, 0, 4, 4, vg.rgb(0, 0, 0))
-	rect(c, r, 4, 4, 4, 4, vg.rgb(255, 255, 255))
-	vg.layer_pattern_end(c)
+	pat, _ := vg.pattern_begin(c, vg.TRANSFORM_IDENTITY, {8, 8}, {0, 0, 8, 8})
+	for vg.pattern_next(&pat) {
+		rect(c, r, 0, 0, 4, 4, vg.rgb(0, 0, 0))
+		rect(c, r, 4, 4, 4, 4, vg.rgb(255, 255, 255))
+	}
+	pat_paint := vg.pattern_end(&pat)
 	vg.path_reset(p)
 	vg.path_rect(p, 120, 120, 40, 40)
-	vg.fill_path(c, p, vg.paint_image(tile, 0, 0, 8, 8, 0))
+	vg.fill_path(c, p, pat_paint)
 	vg.layer_pop(c)
 }
 
@@ -480,13 +482,15 @@ scene_layer_image :: proc(c: ^vg.Canvas, r: ^Resources) {
 	vg.layer_push(c, {filter = &fn, opacity = 0.08})
 	rect(c, r, 92, 2, 4, 4, vg.rgb(0, 0, 0))
 	vg.layer_pop(c)
-	tile := vg.layer_pattern_begin(c, 8, 8)
-	rect(c, r, 0, 0, 4, 4, vg.rgba(200, 255, 220, 9))
-	rect(c, r, 4, 4, 4, 4, vg.rgba(200, 255, 220, 4))
-	vg.layer_pattern_end(c)
+	pat, _ := vg.pattern_begin(c, vg.TRANSFORM_IDENTITY, {8, 8}, {0, 0, 8, 8})
+	for vg.pattern_next(&pat) {
+		rect(c, r, 0, 0, 4, 4, vg.rgba(200, 255, 220, 9))
+		rect(c, r, 4, 4, 4, 4, vg.rgba(200, 255, 220, 4))
+	}
+	pat_paint := vg.pattern_end(&pat)
 	vg.path_reset(p)
 	vg.path_rect(p, 76, 76, 48, 16)
-	vg.fill_path(c, p, vg.paint_image(tile, 0, 0, 8, 8, 0))
+	vg.fill_path(c, p, pat_paint)
 	vg.set_composite_operation(c, .Lighter)
 	circle(c, r, 88, 40, 20, vg.rgba(255, 140, 60, 200))
 	circle(c, r, 104, 52, 20, vg.rgba(255, 140, 60, 200))

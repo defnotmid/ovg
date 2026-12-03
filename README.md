@@ -588,12 +588,14 @@ svg.draw(&c, &r, &doc, &text, vg.transform_scaling(w / doc.width, h / doc.height
   mask, filter, blend; a path clip is `clip_path` around it), two when a
   non-path clip meets a mask; one paint (a fill, a stroke or an image, or a
   group or use of one) folds its opacity into the alpha and takes its path
-  clip per draw, with no layer. `svg.draw` plans each pattern tile via
-  `ovg.pattern_tile_plan` against the painted shape's bounds: aligned
+  clip per draw, with no layer. Patterns use `ovg.pattern_begin` /
+  `ovg.pattern_next` / `ovg.pattern_end` (planning and trimming each tile
+  via `ovg.pattern_tile_plan` against the painted shape's bounds): aligned
   and whole-pixel single-copy 1× tiles read nearest (non-repeating when
-  a single copy covers the painted reach), fractional or rotated
-  multi-copy tiles supersample at 3× (exact at thirds of a pixel, worst
-  edge error ~21.25/255 at arbitrary phases) and `sample_pattern` integrates
+  a single copy covers the painted reach, or sliced to a narrow reach on
+  large repeating tiles), fractional or rotated multi-copy tiles
+  supersample at 3× (exact at thirds of a pixel, worst edge error
+  ~21.25/255 at arbitrary phases) and `sample_pattern` integrates
   texel-footprint overlaps (up to 4 bilinear reads at 3× axis-aligned, up
   to 9 on wider aligned footprints, `sx × sy` on rotated tiles). `svg.Override{id,
   transform, replace_transform, opacity, fill, stroke, visible}` changes

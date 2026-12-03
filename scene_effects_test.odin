@@ -540,13 +540,15 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 		fill_path(c, q, p)
 	}
 	redp, greenp := paint_color({1, 0.1 / 0.9, 0.1 / 0.9, 0.9}), paint_color({0, 1, 0, 0.6})
-	img := layer_pattern_begin(c, 8, 8)
-	fill(c, &q, tri[:], redp)
-	layer_pattern_end(c)
+	pat, _ := pattern_begin(c, TRANSFORM_IDENTITY, {8, 8}, {0, 0, 8, 8})
+	for pattern_next(&pat) {
+		fill(c, &q, tri[:], redp)
+	}
+	tp := pattern_end(&pat)
+	img := pat.tile
 	set_render_target(c, c_store)
 	fill(c, &q, disc[:], redp)
 	set_render_target(c, nil)
-	tp := paint_image_tint(img, 0, 0, 8, 8, 0, {1, 1, 1, 1})
 	sp := paint_image_tint(c_store, 20, 4, 24, 24, 0, {1, 1, 1, 1})
 	fill(c, &q, left[:], tp)
 	fill(c, &q, right[:], sp)

@@ -1065,29 +1065,129 @@ layer_image_end :: proc(c: ^Canvas) {
 	b_bracket_end(c, .Bracket)
 }
 
-layer_pattern_begin :: proc(c: ^Canvas, w, h: u32, repeat: Image_Repeat = {.X, .Y}, sampling: Image_Sampling = .Nearest) -> Image_Id {
-	format := b_format(c)
-	flags := Image_Flags{.Premultiplied, .Transient}
-	if .X in repeat {
-		flags += {.Repeat_X}
-	}
-	if .Y in repeat {
-		flags += {.Repeat_Y}
-	}
-	switch sampling {
-	case .Linear:
-	case .Nearest:
-		flags += {.Nearest}
-	case .Area:
-		flags += {.Generate_Mipmaps}
-	}
-	id, row := b_frame_image(c, w, h, format, flags)
-	b_bracket_begin(c, row, .Bracket, format, {w, h})
-	return id
+// Cursor for drawing one pattern cell's copies into a planned tile on a
+// Canvas (`pattern_begin`, `pattern_next`, `pattern_end`).
+Pattern :: struct {
+	c:            ^Canvas,
+	tile:         Image_Id,
+	plan:         Pattern_Tile_Plan,
+	cell_to_user: Transform2D,
+	cur_t:        Transform2D,
+	to_image:     Transform2D,
+	step:         Vec2,
+	clip:         Rect,
+	i, j:         i32,
+	started:      bool,
+	in_copy:      bool,
 }
 
-layer_pattern_end :: proc(c: ^Canvas) {
+// Plans a pattern tile for a cell whose transform to current user space is
+// `cell_to_user`, lattice period `step`, cell clip rectangle `clip`, and
+// painted user-space bounds `reach` (empty for the whole target), then begins
+// drawing into the planned tile. Returns `false` when nothing reaches the
+// target; otherwise iterate with `pattern_next` and finish with `pattern_end`.
+pattern_begin :: proc(c: ^Canvas, cell_to_user: Transform2D, step: Vec2, clip: Rect, reach: Rect = {}) -> (pat: Pattern, ok: bool) {
+	abs_step := Vec2{abs(step.x), abs(step.y)}
+	if abs_step.x <= 0 || abs_step.y <= 0 || clip.w <= 0 || clip.h <= 0 {
+		return {}, false
+	}
+	cur_t := current_transform(c)
+	tw, th := target_size(c)
+	dev_reach := [4]f32{0, 0, f32(tw), f32(th)}
+	if reach.w > 0 && reach.h > 0 {
+		db := device_bounds({reach.x, reach.y, reach.x + reach.w, reach.y + reach.h}, cur_t, 0)
+		dev_reach = {max(db.minx, 0), max(db.miny, 0), min(db.maxx, f32(tw)), min(db.maxy, f32(th))}
+	}
+	if dev_reach[2] <= dev_reach[0] || dev_reach[3] <= dev_reach[1] {
+		return {}, false
+	}
+	t := transform_multiply(cell_to_user, cur_t)
+	plan := pattern_tile_plan(t, 1, abs_step, {clip.x, clip.y}, {clip.w, clip.h}, dev_reach, true)
+	to_image, _ := pattern_tile_transforms(plan, t, {clip.x, clip.y})
+	format := b_format(c)
+	flags := pattern_tile_flags(plan)
+	if plan.supersampled.x || plan.supersampled.y {
+		flags += {.Generate_Mipmaps}
+	}
+	id, row := b_frame_image(c, plan.size.x, plan.size.y, format, flags)
+	b_bracket_begin(c, row, .Bracket, format, plan.size)
+	save(c)
+	reset_transform(c)
+	reset_scissor(c)
+	set_global_alpha(c, 1)
+	set_composite_operation(c, .Source_Over)
+	return Pattern {
+			c            = c,
+			tile         = id,
+			plan         = plan,
+			cell_to_user = cell_to_user,
+			cur_t        = cur_t,
+			to_image     = to_image,
+			step         = abs_step,
+			clip         = clip,
+			i            = plan.first.x,
+			j            = plan.first.y,
+		},
+		true
+}
+
+// Advances to the next copy of `pat` that reaches the tile, setting its clip
+// and cell-to-tile transform on the canvas; returns `false` once all copies
+// are done.
+pattern_next :: proc(pat: ^Pattern) -> bool {
+	c := pat.c
+	if pat.in_copy {
+		restore(c)
+		pat.in_copy = false
+	}
+	if !pat.started {
+		pat.started = true
+	} else {
+		pat.i += 1
+		if pat.i > pat.plan.last.x {
+			pat.i = pat.plan.first.x
+			pat.j += 1
+		}
+	}
+	if pat.i > pat.plan.last.x || pat.j > pat.plan.last.y {
+		return false
+	}
+	save(c)
+	pat.in_copy = true
+	copy_xform, sc := pattern_copy_placement(pat.plan, pat.to_image, pat.step, pat.clip, pat.i, pat.j)
+	if pat.plan.device_box {
+		clip_p: Path
+		path_init(&clip_p)
+		defer path_destroy(&clip_p)
+		pattern_device_clip_path(&clip_p, copy_xform, pat.clip)
+		clip_path(c, &clip_p)
+	} else if !pat.plan.repeat.x || !pat.plan.repeat.y || sc.x > 1e-3 || sc.y > 1e-3 || sc.x + sc.w < f32(pat.plan.size.x) - 1e-3 || sc.y + sc.h < f32(pat.plan.size.y) - 1e-3 {
+		scissor(c, sc.x, sc.y, sc.w, sc.h)
+	}
+	apply_transform(c, copy_xform)
+	return true
+}
+
+// Finishes `pat`, closes the pattern tile bracket, and returns the repeating or
+// clamped image paint mapped into user space.
+pattern_end :: proc(pat: ^Pattern) -> Paint {
+	c := pat.c
+	if pat.in_copy {
+		restore(c)
+		pat.in_copy = false
+	}
+	restore(c)
 	b_bracket_end(c, .Bracket)
+	if pat.plan.device_box {
+		p := paint_image(pat.tile, pat.plan.origin.x, pat.plan.origin.y, f32(pat.plan.size.x), f32(pat.plan.size.y), 0)
+		p.transform = transform_inverse(pat.cur_t)
+		return p
+	}
+	p := paint_image(pat.tile, pat.clip.x + pat.plan.origin.x / pat.plan.k.x, pat.clip.y + pat.plan.origin.y / pat.plan.k.y, f32(pat.plan.size.x) / pat.plan.k.x, f32(pat.plan.size.y) / pat.plan.k.y, 0)
+	if pat.cell_to_user != TRANSFORM_IDENTITY {
+		p.transform = pat.cell_to_user
+	}
+	return p
 }
 
 layer_backdrop_blur :: proc(c: ^Canvas, p: ^Path, sigma: f32) {

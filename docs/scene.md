@@ -564,13 +564,15 @@ nothing of the layer it leaves (that layer isn't drawn yet), so the result
 is the same. Clips and scissors still open at `flush` are pushed again at
 the start of the next Scene, so a clip held across a flush still holds.
 
-**Images the canvas makes.** `layer_image_begin` and `layer_pattern_begin`
-return an `Image_Id` the caller paints with at once, while the Scene names
-a `Frame_Image` row. They return a virtual id (as layer stand-ins are
-today), which the builder maps to the frame image when a paint, a program
-channel or a filter names it; `layer_pattern_begin` sets per-tile repeat and
-`Image_Sampling` (`Nearest` or `Area` on the virtual id) from the planner
-rather than from repeat flags. `set_render_target(img)` is a bracket into a store image. An
+**Images the canvas makes.** `layer_image_begin` and `pattern_begin` /
+`pattern_next` / `pattern_end` return images the caller paints with at
+once, while the Scene names a `Frame_Image` row. They return a virtual
+id (as layer stand-ins are today), which the builder maps to the frame
+image when a paint, a program channel or a filter names it;
+`pattern_begin` plans and trims the tile via `pattern_tile_plan` and sets
+per-tile repeat and `Image_Sampling` (`Nearest` or `Area` on the virtual
+id) while `pattern_next` places each copy's clip and transform and
+`pattern_end` returns the paint. `set_render_target(img)` is a bracket into a store image. An
 image operation while a bracket is open (`filter_image`, `run_program`,
 `run_external`, which ignore the target anyway) closes the bracket and
 opens it again after, so an image can be drawn, filtered and drawn into

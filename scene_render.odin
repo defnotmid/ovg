@@ -229,7 +229,7 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else Color{1, 1, 1, 1}
 		tint.a *= alpha
 		m := global(local(r, transform_multiply(t.to_space, r.base), draw), draw)
-		return params_image(&c.images, t.image, {}, {f32(t.size.x), f32(t.size.y)}, 0, tint, m, t.supersampled.x || t.supersampled.y), t.image, false
+		return params_image(&c.images, t.image, {}, {f32(t.plan.size.x), f32(t.plan.size.y)}, 0, tint, m, t.plan.supersampled.x || t.plan.supersampled.y), t.image, false
 	}
 	return params_color({}), {}, false
 }
@@ -272,17 +272,10 @@ Scene_Layer_Mask :: struct {
 // space its painters draw in (the cell transform's).
 @(private)
 Scene_Tile :: struct {
-	image:        Image_Id,
-	size:         [2]u32,
-	step:         Vec2,
-	origin:       Vec2,
-	k:            Vec2,
-	first, last:  [2]i32,
-	repeat:       [2]bool,
-	supersampled: [2]bool,
-	device_box:   bool,
-	to_image:     Transform2D,
-	to_space:     Transform2D,
+	image:    Image_Id,
+	plan:     Pattern_Tile_Plan,
+	to_image: Transform2D,
+	to_space: Transform2D,
 }
 
 @(private)
@@ -1689,7 +1682,7 @@ scene_render_masks :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 		}
 	}
 	for cell, i in s.patterns {
-		if r.tiles[i].size.x > 0 {
+		if r.tiles[i].plan.size.x > 0 {
 			append(&order, [3]u32{cell.draws.start, 1, u32(i)})
 		}
 	}
@@ -1879,7 +1872,7 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 			if in_cell[k][0] == it {
 				in_any_cell = true
 				o := r.tiles[in_cell[k][1]]
-				u = max(u, o.k.x, o.k.y)
+				u = max(u, o.plan.k.x, o.plan.k.y)
 			}
 		}
 		if u == 0 {
@@ -1890,11 +1883,7 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 		top_device := device[it] && !in_any_cell
 		if top_device && (dev_bounds[p][2] <= dev_bounds[p][0] || dev_bounds[p][3] <= dev_bounds[p][1]) {
 			r.tiles[p] = {
-				size     = {1, 1},
-				step     = {1, 1},
-				k        = {1, 1},
-				first    = {1, 1},
-				last     = {0, 0},
+				plan     = {size = {1, 1}, step = {1, 1}, k = {1, 1}, first = {1, 1}, last = {0, 0}},
 				to_image = TRANSFORM_IDENTITY,
 				to_space = t,
 			}
@@ -1902,76 +1891,35 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 		}
 		reach_box := dev_bounds[p] if top_device else [4]f32{}
 		plan := pattern_tile_plan(t, u, step, {cell.clip.minx, cell.clip.miny}, extent, reach_box, top_device)
-		if plan.device_box {
-			r.tiles[p] = {
-				size         = plan.size,
-				step         = plan.step,
-				origin       = plan.origin,
-				k            = plan.k,
-				first        = plan.first,
-				last         = plan.last,
-				repeat       = plan.repeat,
-				supersampled = plan.supersampled,
-				device_box   = true,
-				to_image     = transform_multiply(t, transform_translation(-plan.origin.x, -plan.origin.y)),
-				to_space     = transform_translation(plan.origin.x, plan.origin.y),
-			}
-		} else {
+		if !plan.device_box && !top_device && (plan.repeat.x || plan.repeat.y) {
+			// Nested pattern cells determine their painted reach across the
+			// outer pattern tiles that reference them.
 			to_tile := transform_multiply(transform_translation(-cell.clip.minx, -cell.clip.miny), transform_scaling(plan.k.x, plan.k.y))
 			from_space := transform_multiply(transform_inverse(t), to_tile)
-			if plan.repeat.x || plan.repeat.y {
-				lo, hi := Vec2{max(f32), max(f32)}, Vec2{min(f32), min(f32)}
-				reach_corners :: proc(lo, hi: ^Vec2, m: Transform2D, x0, y0, x1, y1: f32) {
-					for q in ([4]Vec2{{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}}) {
-						v := transform_point(m, q.x, q.y)
-						lo^ = {min(lo.x, v.x), min(lo.y, v.y)}
-						hi^ = {max(hi.x, v.x), max(hi.y, v.y)}
-					}
-				}
-				if device[it] {
-					if top_device {
-						reach_corners(&lo, &hi, from_space, reach_box[0], reach_box[1], reach_box[2], reach_box[3])
-					} else {
-						reach_corners(&lo, &hi, from_space, 0, 0, r.extent.x, r.extent.y)
-					}
-				}
-				for j in 0 ..< cells {
-					if in_cell[j][0] == it {
-						o := r.tiles[in_cell[j][1]]
-						reach_corners(&lo, &hi, transform_multiply(transform_inverse(o.to_image), from_space), 0, 0, f32(o.size.x), f32(o.size.y))
-					}
-				}
-				if hi.x >= lo.x && hi.y >= lo.y {
-					EPS :: f32(1e-3)
-					for a in 0 ..< 2 {
-						if !plan.repeat[a] {
-							continue
-						}
-						pad: f32 = 0.5 if plan.supersampled[a] else 0
-						l, h := math.floor(lo[a] - pad), math.ceil(hi[a] + pad)
-						if h - l < f32(plan.size[a]) {
-							plan.origin[a], plan.size[a] = l, u32(max(h - l, 1))
-							plan.repeat[a] = false
-							clip_a := extent[a] * plan.k[a]
-							plan.first[a] = i32(math.floor((plan.origin[a] + EPS - clip_a) / plan.step[a]) + 1)
-							plan.last[a] = i32(math.ceil((plan.origin[a] + f32(plan.size[a]) - EPS) / plan.step[a]) - 1)
-						}
-					}
+			lo, hi := Vec2{max(f32), max(f32)}, Vec2{min(f32), min(f32)}
+			reach_corners :: proc(lo, hi: ^Vec2, m: Transform2D, x0, y0, x1, y1: f32) {
+				for q in ([4]Vec2{{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}}) {
+					v := transform_point(m, q.x, q.y)
+					lo^ = {min(lo.x, v.x), min(lo.y, v.y)}
+					hi^ = {max(hi.x, v.x), max(hi.y, v.y)}
 				}
 			}
-			to_image := transform_multiply(to_tile, transform_translation(-plan.origin.x, -plan.origin.y))
-			r.tiles[p] = {
-				size         = plan.size,
-				step         = plan.step,
-				origin       = plan.origin,
-				k            = plan.k,
-				first        = plan.first,
-				last         = plan.last,
-				repeat       = plan.repeat,
-				supersampled = plan.supersampled,
-				to_image     = to_image,
-				to_space     = transform_multiply(transform_inverse(to_image), t),
+			if device[it] {
+				reach_corners(&lo, &hi, from_space, 0, 0, r.extent.x, r.extent.y)
 			}
+			for j in 0 ..< cells {
+				if in_cell[j][0] == it {
+					o := r.tiles[in_cell[j][1]]
+					reach_corners(&lo, &hi, transform_multiply(transform_inverse(o.to_image), from_space), 0, 0, f32(o.plan.size.x), f32(o.plan.size.y))
+				}
+			}
+			pattern_tile_trim(&plan, lo, hi, extent)
+		}
+		to_image, to_space := pattern_tile_transforms(plan, t, {cell.clip.minx, cell.clip.miny})
+		r.tiles[p] = {
+			plan     = plan,
+			to_image = to_image,
+			to_space = to_space,
 		}
 		scene_range_refs(s, cell.draws, &refs)
 		for ref in refs {
@@ -1996,38 +1944,20 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
 	t := &r.tiles[id - 1]
 	cell := s.patterns[id - 1]
-	flags := Image_Flags{.Premultiplied, .Transient}
-	if t.repeat.x {
-		flags += {.Repeat_X}
-	}
-	if t.repeat.y {
-		flags += {.Repeat_Y}
-	}
-	if !t.supersampled.x && !t.supersampled.y {
-		flags += {.Nearest}
-	}
+	flags := pattern_tile_flags(t.plan)
+	clip_rect := Rect{cell.clip.minx, cell.clip.miny, cell.clip.maxx - cell.clip.minx, cell.clip.maxy - cell.clip.miny}
 	save(c)
 	reset_transform(c)
 	set_global_alpha(c, 1)
 	set_composite_operation(c, .Source_Over)
 	base, white := r.base, r.white
 	r.white = cell.uncoloured
-	if t.device_box {
-		t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y, flags)
-		abs_step := Vec2{abs(cell.step.x), abs(cell.step.y)}
-		for j in t.first.y ..= t.last.y {
-			for i in t.first.x ..= t.last.x {
-				copy_base := transform_multiply(transform_translation(f32(i) * abs_step.x, f32(j) * abs_step.y), t.to_image)
-				path_reset(&r.clip)
-				p0 := transform_point(copy_base, cell.clip.minx, cell.clip.miny)
-				p1 := transform_point(copy_base, cell.clip.maxx, cell.clip.miny)
-				p2 := transform_point(copy_base, cell.clip.maxx, cell.clip.maxy)
-				p3 := transform_point(copy_base, cell.clip.minx, cell.clip.maxy)
-				path_move_to(&r.clip, p0.x, p0.y)
-				path_line_to(&r.clip, p1.x, p1.y)
-				path_line_to(&r.clip, p2.x, p2.y)
-				path_line_to(&r.clip, p3.x, p3.y)
-				path_close(&r.clip)
+	if t.plan.device_box {
+		t.image = rec_layer_pattern_begin(ls, c, t.plan.size.x, t.plan.size.y, flags)
+		for j in t.plan.first.y ..= t.plan.last.y {
+			for i in t.plan.first.x ..= t.plan.last.x {
+				copy_base, _ := pattern_copy_placement(t.plan, t.to_image, cell.step, clip_rect, i, j)
+				pattern_device_clip_path(&r.clip, copy_base, clip_rect)
 				save(c)
 				reset_scissor(c)
 				rec_clip_path(c, &r.clip, .Non_Zero)
@@ -2042,30 +1972,32 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, 
 		}
 		rec_layer_pattern_end(ls, c)
 	} else {
-		clip := Vec2{(cell.clip.maxx - cell.clip.minx) * t.k.x, (cell.clip.maxy - cell.clip.miny) * t.k.y}
-		overlap := t.first.x <= t.last.x && t.first.y <= t.last.y && t.first != t.last
+		clip := Vec2{clip_rect.w * t.plan.k.x, clip_rect.h * t.plan.k.y}
+		overlap := t.plan.first.x <= t.plan.last.x && t.plan.first.y <= t.plan.last.y && t.plan.first != t.plan.last
 		if !overlap || scene_cell_reads_backdrop(s, cell.draws) {
-			t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y, flags)
-			for j := t.first.y; j <= t.last.y; j += 1 {
-				for i := t.first.x; i <= t.last.x; i += 1 {
-					scene_tile_cell(r, c, ls, s, t^, cell, Vec2{f32(i), f32(j)} * t.step - t.origin, clip)
+			t.image = rec_layer_pattern_begin(ls, c, t.plan.size.x, t.plan.size.y, flags)
+			for j := t.plan.first.y; j <= t.plan.last.y; j += 1 {
+				for i := t.plan.first.x; i <= t.plan.last.x; i += 1 {
+					copy_base, sc := pattern_copy_placement(t.plan, t.to_image, cell.step, clip_rect, i, j)
+					scene_tile_cell(r, c, ls, s, cell, copy_base, sc)
 				}
 			}
 			rec_layer_pattern_end(ls, c)
 		} else {
 			w, h := u32(math.ceil(clip.x)), u32(math.ceil(clip.y))
 			img := rec_layer_image_begin(ls, c, w, h, ls.format)
-			scene_tile_cell(r, c, ls, s, t^, cell, {}, clip)
+			copy_base := transform_multiply(t.to_image, transform_translation(t.plan.origin.x, t.plan.origin.y))
+			scene_tile_cell(r, c, ls, s, cell, copy_base, {0, 0, clip.x, clip.y})
 			rec_layer_image_end(ls, c)
-			band := rec_layer_image_begin(ls, c, t.size.x, h, ls.format)
-			for i := t.first.x; i <= t.last.x; i += 1 {
-				layer_blit(ls, c, img, f32(i) * t.step.x - t.origin.x, 0, w, h, 1)
+			band := rec_layer_image_begin(ls, c, t.plan.size.x, h, ls.format)
+			for i := t.plan.first.x; i <= t.plan.last.x; i += 1 {
+				layer_blit(ls, c, img, f32(i) * t.plan.step.x - t.plan.origin.x, 0, w, h, 1)
 			}
 			rec_layer_image_end(ls, c)
 			layer_image_release(ls, img)
-			t.image = rec_layer_pattern_begin(ls, c, t.size.x, t.size.y, flags)
-			for j := t.first.y; j <= t.last.y; j += 1 {
-				layer_blit(ls, c, band, 0, f32(j) * t.step.y - t.origin.y, t.size.x, h, 1)
+			t.image = rec_layer_pattern_begin(ls, c, t.plan.size.x, t.plan.size.y, flags)
+			for j := t.plan.first.y; j <= t.plan.last.y; j += 1 {
+				layer_blit(ls, c, band, 0, f32(j) * t.plan.step.y - t.plan.origin.y, t.plan.size.x, h, 1)
 			}
 			rec_layer_pattern_end(ls, c)
 			layer_image_release(ls, band)
@@ -2075,14 +2007,13 @@ scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, 
 	restore(c)
 }
 
-// Pattern cell `cell`'s draws (tile `t`'s), from cell space onto the
-// current target with the clip rectangle's corner at `at` (in its pixels),
-// cut to the rectangle (`clip` pixels).
+// Pattern cell `cell`'s draws under `copy_base` (cell-to-tile transform), cut
+// to `sc` (tile pixels).
 @(private = "file")
-scene_tile_cell :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, t: Scene_Tile, cell: Pattern_Cell, at, clip: Vec2) {
+scene_tile_cell :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, cell: Pattern_Cell, copy_base: Transform2D, sc: Rect) {
 	reset_scissor(c)
-	scissor(c, at.x, at.y, clip.x, clip.y)
-	r.base = transform_multiply(t.to_image, transform_translation(at.x + t.origin.x, at.y + t.origin.y))
+	scissor(c, sc.x, sc.y, sc.w, sc.h)
+	r.base = copy_base
 	r.cells += 1
 	mode := scene_mode_begin(r)
 	scene_record_range(r, c, ls, s, cell.draws)

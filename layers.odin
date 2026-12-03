@@ -512,12 +512,112 @@ pattern_tile_plan :: proc "contextless" (t: Transform2D, u: f32, step, origin, e
 			plan.supersampled[a] = s > 1
 		}
 		if !done {
-			clip_a := extent[a] * plan.k[a]
-			plan.first[a] = i32(math.floor((plan.origin[a] + EPS - clip_a) / plan.step[a]) + 1)
-			plan.last[a] = i32(math.ceil((plan.origin[a] + f32(plan.size[a]) - EPS) / plan.step[a]) - 1)
+			plan.first[a], plan.last[a] = pattern_tile_copy_range(plan.origin[a], f32(plan.size[a]), plan.step[a], extent[a] * plan.k[a])
 		}
 	}
+	if has_reach && (plan.repeat.x || plan.repeat.y) {
+		inv_t := transform_inverse(t)
+		inv_u := 1 / u
+		lo, hi := Vec2{max(f32), max(f32)}, Vec2{min(f32), min(f32)}
+		for q in ([4]Vec2{{reach[0], reach[1]}, {reach[2], reach[1]}, {reach[0], reach[3]}, {reach[2], reach[3]}}) {
+			v := (transform_point(inv_t, q.x * inv_u, q.y * inv_u) - origin) * plan.k
+			lo = {min(lo.x, v.x), min(lo.y, v.y)}
+			hi = {max(hi.x, v.x), max(hi.y, v.y)}
+		}
+		pattern_tile_trim(&plan, lo, hi, extent)
+	}
 	return
+}
+
+// Inclusive lattice copy index range `[first, last]` whose clipped cells
+// overlap `[origin, origin + size)`.
+@(private)
+pattern_tile_copy_range :: proc "contextless" (origin, size, step, clip: f32) -> (first, last: i32) {
+	EPS :: f32(1e-3)
+	first = i32(math.floor((origin + EPS - clip) / step) + 1)
+	last = i32(math.ceil((origin + size - EPS) / step) - 1)
+	return
+}
+
+// Trims repeating axes of `plan` to the painted range `[lo, hi]` in tile
+// pixel coordinates when that range is strictly narrower than one period.
+@(private)
+pattern_tile_trim :: proc "contextless" (plan: ^Pattern_Tile_Plan, lo, hi, extent: Vec2) {
+	if hi.x < lo.x || hi.y < lo.y {
+		return
+	}
+	for a in 0 ..< 2 {
+		if !plan.repeat[a] {
+			continue
+		}
+		pad: f32 = 0.5 if plan.supersampled[a] else 0
+		l, h := math.floor(lo[a] - pad), math.ceil(hi[a] + pad)
+		if h - l < f32(plan.size[a]) {
+			plan.origin[a] = l
+			plan.size[a] = u32(max(h - l, 1))
+			plan.repeat[a] = false
+			plan.first[a], plan.last[a] = pattern_tile_copy_range(plan.origin[a], f32(plan.size[a]), plan.step[a], extent[a] * plan.k[a])
+		}
+	}
+}
+
+// Image flags for a planned pattern tile.
+@(private)
+pattern_tile_flags :: proc "contextless" (plan: Pattern_Tile_Plan) -> Image_Flags {
+	flags := Image_Flags{.Premultiplied, .Transient}
+	if plan.repeat.x {
+		flags += {.Repeat_X}
+	}
+	if plan.repeat.y {
+		flags += {.Repeat_Y}
+	}
+	if !plan.supersampled.x && !plan.supersampled.y {
+		flags += {.Nearest}
+	}
+	return flags
+}
+
+// Transforms between pattern cell space, tile image pixels, and outer space
+// for a planned pattern tile with cell-to-outer transform `t` and `origin`.
+@(private)
+pattern_tile_transforms :: proc "contextless" (plan: Pattern_Tile_Plan, t: Transform2D, origin: Vec2) -> (to_image, to_space: Transform2D) {
+	if plan.device_box {
+		to_image = transform_multiply(t, transform_translation(-plan.origin.x, -plan.origin.y))
+		to_space = transform_translation(plan.origin.x, plan.origin.y)
+		return
+	}
+	to_tile := transform_multiply(transform_translation(-origin.x, -origin.y), transform_scaling(plan.k.x, plan.k.y))
+	to_image = transform_multiply(to_tile, transform_translation(-plan.origin.x, -plan.origin.y))
+	to_space = transform_multiply(transform_inverse(to_image), t)
+	return
+}
+
+// Cell-to-tile transform and tile-space clip rectangle for copy `(i, j)`.
+@(private)
+pattern_copy_placement :: proc "contextless" (plan: Pattern_Tile_Plan, to_image: Transform2D, step: Vec2, clip: Rect, i, j: i32) -> (copy_xform: Transform2D, scissor_rect: Rect) {
+	if plan.device_box {
+		copy_xform = transform_multiply(transform_translation(f32(i) * abs(step.x), f32(j) * abs(step.y)), to_image)
+		return
+	}
+	at := Vec2{f32(i) * plan.step.x - plan.origin.x, f32(j) * plan.step.y - plan.origin.y}
+	copy_xform = transform_multiply(to_image, transform_translation(at.x + plan.origin.x, at.y + plan.origin.y))
+	scissor_rect = {at.x, at.y, clip.w * plan.k.x, clip.h * plan.k.y}
+	return
+}
+
+// Builds a closed quad clip path for a single rotated/skewed `device_box` copy.
+@(private)
+pattern_device_clip_path :: proc(p: ^Path, copy_xform: Transform2D, clip: Rect) {
+	path_reset(p)
+	p0 := transform_point(copy_xform, clip.x, clip.y)
+	p1 := transform_point(copy_xform, clip.x + clip.w, clip.y)
+	p2 := transform_point(copy_xform, clip.x + clip.w, clip.y + clip.h)
+	p3 := transform_point(copy_xform, clip.x, clip.y + clip.h)
+	path_move_to(p, p0.x, p0.y)
+	path_line_to(p, p1.x, p1.y)
+	path_line_to(p, p2.x, p2.y)
+	path_line_to(p, p3.x, p3.y)
+	path_close(p)
 }
 
 // A pattern tile image (`w x h` pixels) to draw a pattern into: drawing
