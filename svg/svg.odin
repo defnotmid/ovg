@@ -3202,9 +3202,20 @@ text_path :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed) -> i32 {
 	vg.path_reset(path)
 	// The referenced path's transform maps it into the text's space.
 	t := vg.TRANSFORM_IDENTITY
+	has_path := false
 	if data, ok := attr(e, "path"); ok {
 		vg.path_svg(path, data)
-	} else {
+		for ct in path.contours {
+			if ct.segs > 0 {
+				has_path = true
+				break
+			}
+		}
+		if !has_path {
+			vg.path_reset(path)
+		}
+	}
+	if !has_path {
 		href, _ := href(e)
 		el, found := ref(p, href)
 		if !found || local_name(p.x.elements[el].ident) != "path" {

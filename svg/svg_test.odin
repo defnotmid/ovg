@@ -2597,3 +2597,27 @@ test_svg_rotated_text_gradient_userspace :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, saw_lime)
 }
+
+@(test)
+test_svg_textpath_path_attr_fallback :: proc(t: ^testing.T) {
+	// Per SVG 2 §11.8.2, an empty, invalid, or segment-less `path` attribute on
+	// <textPath> yields no usable geometry and falls back to `href`. A valid
+	// `path` attribute overrides `href`.
+	markup := `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<defs><path id="p" d="M 0 50 H 80"/></defs>
+		<text font-size="16">
+			<textPath href="#p" path="">A</textPath>
+			<textPath href="#p" path="invalid">B</textPath>
+			<textPath href="#p" path="M 10 10">C</textPath>
+			<textPath href="#p" path="M 0 10 H 40">D</textPath>
+		</text>
+	</svg>`
+	doc, err := parse(transmute([]u8)markup)
+	defer destroy(&doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(doc.text_paths), 4)
+	for i in 0 ..< 3 {
+		testing.expect_value(t, doc.geometry.pts[doc.geometry.contours[doc.text_paths[i].contours.start].start].y, 50)
+	}
+	testing.expect_value(t, doc.geometry.pts[doc.geometry.contours[doc.text_paths[3].contours.start].start].y, 10)
+}
