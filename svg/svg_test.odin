@@ -2176,3 +2176,143 @@ test_svg_fe_image_element_and_cycles :: proc(t: ^testing.T) {
 		testing.expect_value(t, px(&s, 100, 20), [4]u8{0, 170, 68, 255})
 	}
 }
+
+@(test)
+test_svg_parse_filter_list :: proc(t: ^testing.T) {
+	items := make([dynamic]Css_Filter_Item, context.temp_allocator)
+
+	valid := [?]string {
+		`blur(4)`,
+		`blur(1mm)`,
+		`blur()`,
+		`blur(0)`,
+		`brightness()`,
+		`brightness(0%)`,
+		`contrast(200%)`,
+		`grayscale(0.5)`,
+		`invert(1)`,
+		`opacity(50%)`,
+		`saturate(2)`,
+		`sepia(0.75)`,
+		`hue-rotate()`,
+		`hue-rotate(0)`,
+		`hue-rotate(45deg)`,
+		`hue-rotate(45grad)`,
+		`hue-rotate(1.5rad)`,
+		`hue-rotate(0.25turn)`,
+		`hue-rotate(-90deg)`,
+		`drop-shadow(blue 4 5 6)`,
+		`drop-shadow(4 5 6 blue)`,
+		`drop-shadow(4 5)`,
+		`drop-shadow(currentColor 10 20)`,
+		`drop-shadow(rgb(10, 20, 30) -2mm 0.5em 1px)`,
+		`url(#f1) grayscale() opacity(0.5) url("#f2")`,
+		`BLUR(2px) Hue-Rotate(90deg)`,
+	}
+	for s in valid {
+		testing.expectf(t, parse_filter_list(s, &items), "expected valid filter list: %q", s)
+	}
+
+	invalid := [?]string {
+		``,
+		`   `,
+		`none`,
+		`blur(-5)`,
+		`blur(50%)`,
+		`blur(4 2)`,
+		`blur(4px, 2px)`,
+		`brightness(-1)`,
+		`contrast(10px)`,
+		`grayscale(0.5) hue-rotate(random) opacity(0.5)`,
+		`hue-rotate(45)`,
+		`hue-rotate(10px)`,
+		`drop-shadow()`,
+		`drop-shadow(4)`,
+		`drop-shadow(4 5 6 -1)`,
+		`drop-shadow(red, 10, 15)`,
+		`drop-shadow(blue 4 5 6 7)`,
+		`drop-shadow(4 blue 5)`,
+		`blur(4), opacity(0.5)`,
+		`url()`,
+		`unknown(1)`,
+	}
+	for s in invalid {
+		testing.expectf(t, !parse_filter_list(s, &items), "expected invalid filter list: %q", s)
+	}
+}
+
+@(test)
+test_svg_css_filter_functions_and_chains :: proc(t: ^testing.T) {
+	// 1. Color-adjust functions in order, hue-rotate angle units, and blur(1mm).
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+			<rect x="0" y="0" width="30" height="40" fill="seagreen" filter="grayscale() opacity(0.5)"/>
+			<rect x="30" y="0" width="30" height="40" fill="seagreen" filter="hue-rotate(0.25turn)"/>
+			<rect x="60" y="0" width="30" height="40" fill="seagreen" filter="brightness(2)"/>
+			<rect x="90" y="0" width="30" height="40" fill="seagreen" filter="contrast(200%) sepia(0.5)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		p0 := px(&s, 15, 20)
+		testing.expectf(t, p0 == {185, 185, 185, 255}, "grayscale+opacity over white=%v", p0)
+		p1 := px(&s, 45, 20)
+		testing.expectf(t, abs(int(p1.r) - 87) <= 2 && abs(int(p1.g) - 116) <= 2 && abs(int(p1.b) - 184) <= 2, "0.25turn=%v", p1)
+		p2 := px(&s, 75, 20)
+		testing.expectf(t, p2 == {92, 255, 174, 255}, "brightness(2)=%v", p2)
+	}
+
+	// 2. Drop-shadow with currentColor, em/mm lengths, and negative-unit filter region check (unbounded).
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">
+			<circle cx="30" cy="30" r="15" fill="seagreen" color="blue" font-size="20" filter="drop-shadow(currentColor 0.5em 1em)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		// Shadow is shifted by (10, 20) -> centered at (40, 50) in pure blue, extending past r=15.
+		testing.expect_value(t, px(&s, 40, 50), [4]u8{0, 0, 255, 255})
+		testing.expect_value(t, px(&s, 30, 30), [4]u8{46, 139, 87, 255})
+	}
+
+	// 3. Chained url(#f) + CSS functions, and two url() filters with differing regions on rotated element.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80">
+			<defs>
+				<filter id="small" filterUnits="userSpaceOnUse" x="10" y="10" width="40" height="40"><feOffset/></filter>
+				<filter id="large" filterUnits="userSpaceOnUse" x="0" y="0" width="60" height="60"><feOffset/></filter>
+			</defs>
+			<g filter="url(#small) url(#large)">
+				<rect x="0" y="0" width="60" height="60" fill="red"/>
+				<rect x="20" y="20" width="20" height="20" fill="blue"/>
+			</g>
+			<rect x="-10" y="-10" width="20" height="20" fill="seagreen" transform="translate(90 40) rotate(90)" filter="url(#large) grayscale(100%)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		testing.expect_value(t, px(&s, 30, 30), [4]u8{0, 0, 255, 255})
+		testing.expect_value(t, px(&s, 15, 30), [4]u8{255, 0, 0, 255})
+		testing.expect_value(t, px(&s, 5, 30), [4]u8{255, 255, 255, 255})
+		rot := px(&s, 85, 45)
+		testing.expectf(t, rot == {115, 115, 115, 255}, "rotated url+grayscale=%v", rot)
+		testing.expect_value(t, px(&s, 95, 35), [4]u8{255, 255, 255, 255})
+	}
+
+	// 4. Missing url() or invalid function in list ignores the entire filter chain per Filter Effects 1 §5.
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+			<rect x="5" y="5" width="30" height="30" fill="seagreen" filter="grayscale(0.5) url(#missing) opacity(0.5)"/>
+			<rect x="45" y="5" width="30" height="30" fill="red" filter="url(#also_missing)"/>
+		</svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		testing.expect_value(t, px(&s, 20, 20), [4]u8{46, 139, 87, 255})
+		testing.expect_value(t, px(&s, 60, 20), [4]u8{255, 0, 0, 255})
+	}
+}

@@ -1086,3 +1086,58 @@ test_scene_filter_draw :: proc(t: ^testing.T) {
 	s.filter_draws[len(s.filter_draws) - 1] = {mk_draws.start + mk_draws.count, 0}
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Dependency_Order, .Draws, int(mask_start)})
 }
+
+// Multi-filter chain in direct `Scene` (`Layer_Push.filter_count`) matches
+// `Canvas` `Layer_Params.filters` under both identity and rotation, and
+// `scene_check` rejects an out-of-range `filter_count`.
+@(test)
+test_scene_filter_chain_match_canvas :: proc(t: ^testing.T) {
+	W, H :: 64, 64
+	scene_t, canvas_t: Effects_Target
+	effects_open(&scene_t, W, H)
+	defer effects_close(&scene_t)
+	effects_open(&canvas_t, W, H)
+	defer effects_close(&canvas_t)
+
+	p0 := [?]Filter_Primitive{{op = .Color_Matrix, color_matrix = color_matrix_brightness(0.5).m}}
+	p1 := [?]Filter_Primitive{{op = .Color_Matrix, color_matrix = color_matrix_invert(1).m}}
+	fls := [2]Filter {
+		{primitives = p0[:], srgb = true, region = {units = .User_Space_On_Use, x = 8, y = 8, w = 48, h = 48}},
+		{primitives = p1[:], srgb = true, region = {units = .User_Space_On_Use, x = 0, y = 0, w = 64, h = 64}},
+	}
+	xf := transform_multiply(transform_rotation(0.4), transform_translation(32, 32))
+	box := [4]Vec2{{-16, -16}, {16, -16}, {16, 16}, {-16, 16}}
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id := scene_add_transform(&s, xf)
+	poly := effects_polygon(&s, box[:])
+	look := scene_look(scene_add_paint(&s, Scene_Solid{{0.2, 0.6, 0.4, 1}}))
+	f0 := scene_add_filter(&s, fls[0])
+	_ = scene_add_filter(&s, fls[1])
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, filter = f0, filter_count = 2, transform = id})
+	scene_draw(&s, Scene_Fill{path = poly, transform = id, look = look})
+	scene_draw(&s, Layer_Pop{})
+	p := effects_record(&scene_t, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+
+	c := &canvas_t.canvas
+	q: Path
+	path_init(&q)
+	defer path_destroy(&q)
+	effects_path(&q, box[:])
+	save(c)
+	set_transform(c, xf)
+	layer_push(c, {filters = fls[:]})
+	fill_path(c, &q, paint_color({0.2, 0.6, 0.4, 1}))
+	layer_pop(c)
+	restore(c)
+	renderer_flush(&canvas_t.renderer, c)
+	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "multi-filter Scene differs from Canvas")
+
+	// filter_count exceeding len(s.filters) is rejected by scene_check.
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, filter = f0, filter_count = 3, transform = id})
+	scene_draw(&s, Layer_Pop{})
+	testing.expect_value(t, scene_check(&s), Scene_Problem{.Handle_Out_Of_Range, .Draws, 3})
+}

@@ -1071,9 +1071,20 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			}
 			if v.filter != 0 {
 				xform := scene_xf(r, s, v.transform)
-				f := s.filters[v.filter - 1]
-				fl_chk := Filter{primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count]}
-				if !filter_xform_axis_aligned(xform) && (!filter_xform_similarity(xform) || !filter_device_ok(&fl_chk)) {
+				all_device_ok := filter_xform_axis_aligned(xform)
+				if !all_device_ok && filter_xform_similarity(xform) {
+					all_device_ok = true
+					start, count := scene_layer_filter_range(v)
+					for fk in start ..< start + count {
+						f := s.filters[fk]
+						fl_chk := Filter{primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count]}
+						if !filter_device_ok(&fl_chk) {
+							all_device_ok = false
+							break
+						}
+					}
+				}
+				if !all_device_ok {
 					pop_at := scene_matching_pop(s, k)
 					inner := Range{k + 1, pop_at - k - 1}
 					if v.blend.op != .Source_Over {
@@ -1101,30 +1112,34 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			}
 			params := Layer_Params{opacity = v.opacity, blend = scene_mode(r, v.blend.mode)}
 			scene_mask_params(s, v.mask, &params)
-			fl: Filter
 			if v.filter != 0 || v.blur != 0 {
 				// Lengths and the filter's user space are the layer's
 				// transform's, as layer_push takes the current one.
 				set_transform(c, scene_xf(r, s, v.transform))
 				params.blur = v.blur
 			}
-			fdraws: []Range
-			if v.filter != 0 {
-				f := s.filters[v.filter - 1]
-				images := make([]Image_Id, f.images.count, context.temp_allocator)
-				for img, i in s.filter_images[f.images.start:][:f.images.count] {
-					images[i] = r.images[img - 1]
+			start, count := scene_layer_filter_range(v)
+			fdraws: [][]Range
+			if count > 0 {
+				fls := make([]Filter, count, context.temp_allocator)
+				fdraws = make([][]Range, count, context.temp_allocator)
+				for k in 0 ..< count {
+					f := s.filters[start + k]
+					images := make([]Image_Id, f.images.count, context.temp_allocator)
+					for img, i in s.filter_images[f.images.start:][:f.images.count] {
+						images[i] = r.images[img - 1]
+					}
+					fls[k] = {
+						primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
+						merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
+						srgb       = f.srgb,
+						region     = f.region,
+						values     = s.filter_values[f.values.start:][:f.values.count],
+						images     = images,
+					}
+					fdraws[k] = s.filter_draws[f.draws.start:][:f.draws.count]
 				}
-				fl = {
-					primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
-					merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
-					srgb       = f.srgb,
-					region     = f.region,
-					values     = s.filter_values[f.values.start:][:f.values.count],
-					images     = images,
-				}
-				params.filter = &fl
-				fdraws = s.filter_draws[f.draws.start:][:f.draws.count]
+				params.filters = fls
 			}
 			img, made := scene_mask_ready(r, c, ls, s, v.mask)
 			rec_layer_push(ls, c, params, fdraws)
@@ -2498,26 +2513,29 @@ scene_range_user_bounds :: proc(r: ^Scene_Renderer, s: ^Scene, rg: Range, to_use
 			if v.filter != 0 || v.blur != 0 {
 				nt := transform_multiply(s.transforms[v.transform - 1], to_user) if v.transform != 0 else to_user
 				if v.filter != 0 {
-					f := s.filters[v.filter - 1]
-					nf := Filter {
-						primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
-						merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
-						srgb       = f.srgb,
-						region     = f.region,
-						values     = s.filter_values[f.values.start:][:f.values.count],
-					}
-					nr, n_bounded := filter_reach(&nf, TRANSFORM_IDENTITY)
-					if !n_bounded {
-						if rr, has_rr := filter_region_rect(nf.region); has_rr {
-							ib = scene_bounds_xform({rr.x, rr.y, rr.x + rr.w, rr.y + rr.h}, nt)
-						} else {
-							return EMPTY_BOUNDS, false
+					start, count := scene_layer_filter_range(v)
+					for k in 0 ..< count {
+						f := s.filters[start + k]
+						nf := Filter {
+							primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
+							merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
+							srgb       = f.srgb,
+							region     = f.region,
+							values     = s.filter_values[f.values.start:][:f.values.count],
 						}
-					} else {
-						pad := Vec2{nr.x * abs(nt[0]) + nr.y * abs(nt[2]), nr.x * abs(nt[1]) + nr.y * abs(nt[3])}
-						ib = bounds_grow(ib, pad)
-						if rr, has_rr := filter_region_rect(nf.region); has_rr {
-							ib = bounds_intersect(ib, scene_bounds_xform({rr.x, rr.y, rr.x + rr.w, rr.y + rr.h}, nt))
+						nr, n_bounded := filter_reach(&nf, TRANSFORM_IDENTITY)
+						if !n_bounded {
+							if rr, has_rr := filter_region_rect(nf.region); has_rr {
+								ib = scene_bounds_xform({rr.x, rr.y, rr.x + rr.w, rr.y + rr.h}, nt)
+							} else {
+								return EMPTY_BOUNDS, false
+							}
+						} else {
+							pad := Vec2{nr.x * abs(nt[0]) + nr.y * abs(nt[2]), nr.x * abs(nt[1]) + nr.y * abs(nt[3])}
+							ib = bounds_grow(ib, pad)
+							if rr, has_rr := filter_region_rect(nf.region); has_rr {
+								ib = bounds_intersect(ib, scene_bounds_xform({rr.x, rr.y, rr.x + rr.w, rr.y + rr.h}, nt))
+							}
 						}
 					}
 				}
@@ -2545,18 +2563,27 @@ scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s
 	if transform_singular(xform) {
 		return
 	}
-	f := s.filters[v.filter - 1]
-	images := make([]Image_Id, f.images.count, context.temp_allocator)
-	for img, i in s.filter_images[f.images.start:][:f.images.count] {
-		images[i] = r.images[img - 1]
+	start, count := scene_layer_filter_range(v)
+	if count == 0 {
+		return
 	}
-	fl := Filter {
-		primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
-		merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
-		srgb       = f.srgb,
-		region     = f.region,
-		values     = s.filter_values[f.values.start:][:f.values.count],
-		images     = images,
+	fls := make([]Filter, count, context.temp_allocator)
+	fdraws := make([][]Range, count, context.temp_allocator)
+	for k in 0 ..< count {
+		f := s.filters[start + k]
+		images := make([]Image_Id, f.images.count, context.temp_allocator)
+		for img, i in s.filter_images[f.images.start:][:f.images.count] {
+			images[i] = r.images[img - 1]
+		}
+		fls[k] = {
+			primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
+			merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
+			srgb       = f.srgb,
+			region     = f.region,
+			values     = s.filter_values[f.values.start:][:f.values.count],
+			images     = images,
+		}
+		fdraws[k] = s.filter_draws[f.draws.start:][:f.draws.count]
 	}
 	buf_scale := filter_buffer_scale(xform)
 	vis_outer := Bounds{0, 0, f32(ls.width), f32(ls.height)}
@@ -2575,42 +2602,93 @@ scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s
 		vis_outer = bounds_grow(vis_outer, blur_reach({bp, bp}, LAYER_MAX_EXACT_SIGMA))
 	}
 	vis_user := scene_bounds_xform(vis_outer, transform_inverse(xform))
-	reg_rect, has_region := filter_region_rect(fl.region)
-	if has_region && (reg_rect.w <= 0 || reg_rect.h <= 0) {
-		return
-	}
-	reg_bounds := Bounds{reg_rect.x, reg_rect.y, reg_rect.x + reg_rect.w, reg_rect.y + reg_rect.h}
-	reach_px, bounded := filter_reach(&fl, transform_scaling(buf_scale, buf_scale))
-	user_reach := reach_px / buf_scale
 	pad := Vec2{1 / buf_scale, 1 / buf_scale}
-	has_tile := filter_has_tile(&fl)
 	to_user := transform_inverse(s.transforms[v.transform - 1])
-	vis_need := bounds_grow(vis_user, user_reach + pad)
 	area: Bounds
-	if bounded {
-		drawn_user, drawn_bounded := scene_range_user_bounds(r, s, inner, to_user)
-		if drawn_bounded {
-			if drawn_user.minx > drawn_user.maxx || drawn_user.miny > drawn_user.maxy {
-				return
+	if count == 1 {
+		fl := &fls[0]
+		reg_rect, has_region := filter_region_rect(fl.region)
+		if has_region && (reg_rect.w <= 0 || reg_rect.h <= 0) {
+			return
+		}
+		reg_bounds := Bounds{reg_rect.x, reg_rect.y, reg_rect.x + reg_rect.w, reg_rect.y + reg_rect.h}
+		reach_px, bounded := filter_reach(fl, transform_scaling(buf_scale, buf_scale))
+		user_reach := reach_px / buf_scale
+		has_tile := filter_has_tile(fl)
+		vis_need := bounds_grow(vis_user, user_reach + pad)
+		if bounded {
+			drawn_user, drawn_bounded := scene_range_user_bounds(r, s, inner, to_user)
+			if drawn_bounded {
+				if drawn_user.minx > drawn_user.maxx || drawn_user.miny > drawn_user.maxy {
+					return
+				}
+				area = bounds_grow(drawn_user, user_reach + pad)
+			} else {
+				area = vis_need
 			}
-			area = bounds_grow(drawn_user, user_reach + pad)
-		} else {
-			area = vis_need
-		}
-		if has_region {
-			area = bounds_intersect(area, bounds_grow(reg_bounds, pad))
-		}
-		if !has_tile {
-			area = bounds_intersect(area, vis_need)
-		}
-	} else {
-		if has_region {
-			area = bounds_grow(reg_bounds, pad)
+			if has_region {
+				area = bounds_intersect(area, bounds_grow(reg_bounds, pad))
+			}
 			if !has_tile {
 				area = bounds_intersect(area, vis_need)
 			}
 		} else {
-			area = vis_need
+			if has_region {
+				area = bounds_grow(reg_bounds, pad)
+				if !has_tile {
+					area = bounds_intersect(area, vis_need)
+				}
+			} else {
+				area = vis_need
+			}
+		}
+	} else {
+		total_reach := Vec2{}
+		any_tile := false
+		for &fl in fls {
+			r_px, _ := filter_reach(&fl, transform_scaling(buf_scale, buf_scale))
+			total_reach += r_px / buf_scale
+			any_tile ||= filter_has_tile(&fl)
+		}
+		vis_need := bounds_grow(vis_user, total_reach + pad)
+		cur, cur_bounded := scene_range_user_bounds(r, s, inner, to_user)
+		if cur_bounded && cur.minx <= cur.maxx && cur.miny <= cur.maxy {
+			cur = bounds_grow(cur, pad)
+		} else if !cur_bounded {
+			cur = vis_need
+		} else {
+			cur = EMPTY_BOUNDS
+		}
+		buf := EMPTY_BOUNDS
+		for &fl in fls {
+			r_px, b_k := filter_reach(&fl, transform_scaling(buf_scale, buf_scale))
+			ur_k := r_px / buf_scale
+			if b_k && cur_bounded {
+				if cur.minx <= cur.maxx && cur.miny <= cur.maxy {
+					cur = bounds_grow(cur, ur_k)
+				}
+			} else {
+				cur = vis_need
+				cur_bounded = false
+			}
+			if rr, has_rr := filter_region_rect(fl.region); has_rr {
+				rb := bounds_grow(Bounds{rr.x, rr.y, rr.x + rr.w, rr.y + rr.h}, pad)
+				cur = bounds_intersect(cur, rb) if cur_bounded else rb
+				cur_bounded = true
+			}
+			if cur.minx < cur.maxx && cur.miny < cur.maxy {
+				buf = bounds_union(buf, cur)
+			} else {
+				cur = EMPTY_BOUNDS
+				cur_bounded = true
+			}
+		}
+		if cur.minx >= cur.maxx || cur.miny >= cur.maxy || buf.minx >= buf.maxx || buf.miny >= buf.maxy {
+			return
+		}
+		area = buf
+		if !any_tile {
+			area = bounds_intersect(area, vis_need)
 		}
 	}
 	if area.minx >= area.maxx || area.miny >= area.maxy {
@@ -2649,9 +2727,11 @@ scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s
 	set_global_alpha(c, 1)
 	set_composite_operation(c, .Source_Over)
 	reset_scissor(c)
-	filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
-	content = apply_filter(ls, c, &fl, content, buf_xform, user_space = true, draws = s.filter_draws[f.draws.start:][:f.draws.count])
-	filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
+	for &fl, k in fls {
+		filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
+		content = apply_filter(ls, c, &fl, content, buf_xform, user_space = true, draws = fdraws[k])
+		filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
+	}
 	restore(c)
 	ls.width, ls.height, ls.window = outer_w, outer_h, outer_win
 

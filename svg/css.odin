@@ -1,6 +1,7 @@
 package svg
 
 import "core:encoding/xml"
+import "core:math"
 import "core:mem"
 import "core:slice"
 import "core:strings"
@@ -700,4 +701,333 @@ css_match_from :: proc(sel: ^Css_Selector, x: ^xml.Document, k: int, el: u32, bu
 			return false
 		}
 	}
+}
+
+// ---- CSS filter value list -------------------------------------------------------
+
+@(private)
+Css_Filter_Kind :: enum u8 {
+	Url,
+	Blur,
+	Brightness,
+	Contrast,
+	Drop_Shadow,
+	Grayscale,
+	Hue_Rotate,
+	Invert,
+	Opacity,
+	Saturate,
+	Sepia,
+}
+
+@(private)
+Css_Filter_Item :: struct {
+	kind:      Css_Filter_Kind,
+	url:       string,
+	value:     f32,
+	blur:      Length,
+	dx, dy:    Length,
+	color:     vg.Color,
+	has_color: bool,
+}
+
+@(private = "file")
+is_css_ws :: #force_inline proc "contextless" (c: u8) -> bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+}
+
+@(private = "file")
+parse_css_length_no_percent :: proc(s: string) -> (Length, bool) {
+	t := strings.trim_space(s)
+	sc := vg.Css_Scanner{s = t}
+	l, lok := scan_length(&sc)
+	if !lok {
+		return {}, false
+	}
+	if l.unit == .None && sc.pos + 1 < len(t) {
+		u := t[sc.pos:sc.pos + 2]
+		units := [?]struct {
+			name: string,
+			unit: Unit,
+		}{{"px", .Px}, {"em", .Em}, {"ex", .Ex}, {"in", .In}, {"cm", .Cm}, {"mm", .Mm}, {"pt", .Pt}, {"pc", .Pc}}
+		for un in units {
+			if strings.equal_fold(u, un.name) {
+				l.unit = un.unit
+				sc.pos += 2
+				break
+			}
+		}
+	}
+	if l.unit == .Percent {
+		return {}, false
+	}
+	vg.css_skip_ws(&sc)
+	return l, sc.pos == len(t)
+}
+
+@(private = "file")
+parse_number_or_percent :: proc(s: string) -> (f32, bool) {
+	t := strings.trim_space(s)
+	if t == "" {
+		return 0, false
+	}
+	sc := vg.Css_Scanner{s = t}
+	v, ok := vg.css_scan_number(&sc)
+	if !ok {
+		return 0, false
+	}
+	pct := false
+	if sc.pos < len(t) && t[sc.pos] == '%' {
+		pct = true
+		sc.pos += 1
+	}
+	vg.css_skip_ws(&sc)
+	if sc.pos != len(t) || v < 0 {
+		return 0, false
+	}
+	return v / 100 if pct else v, true
+}
+
+@(private = "file")
+parse_css_angle :: proc(s: string) -> (f32, bool) {
+	t := strings.trim_space(s)
+	if t == "" {
+		return 0, false
+	}
+	sc := vg.Css_Scanner{s = t}
+	v, ok := vg.css_scan_number(&sc)
+	if !ok {
+		return 0, false
+	}
+	rest := strings.trim_space(t[sc.pos:])
+	switch {
+	case rest == "":
+		return 0, v == 0
+	case strings.equal_fold(rest, "deg"):
+		return v, true
+	case strings.equal_fold(rest, "grad"):
+		return v * 0.9, true
+	case strings.equal_fold(rest, "rad"):
+		return v * 180 / math.PI, true
+	case strings.equal_fold(rest, "turn"):
+		return v * 360, true
+	}
+	return 0, false
+}
+
+// Parses a CSS Filter Effects 1 `filter` value list into `out`; returns false
+// if empty or any item is syntactically invalid (so the caller ignores the
+// entire filter list per Filter Effects 1 §5).
+@(private)
+parse_filter_list :: proc(v: string, out: ^[dynamic]Css_Filter_Item) -> bool {
+	clear(out)
+	s := v
+	i := 0
+	for {
+		for i < len(s) && is_css_ws(s[i]) {
+			i += 1
+		}
+		if i >= len(s) {
+			break
+		}
+		name_start := i
+		for i < len(s) && s[i] != '(' && !is_css_ws(s[i]) && s[i] != ',' {
+			i += 1
+		}
+		if i == name_start || i >= len(s) || s[i] != '(' {
+			return false
+		}
+		name := s[name_start:i]
+		i += 1 // skip '('
+		arg_start := i
+		depth := 1
+		quote: u8 = 0
+		scan_args: for i < len(s) {
+			ch := s[i]
+			if quote != 0 {
+				if ch == '\\' && i + 1 < len(s) {
+					i += 2
+					continue
+				}
+				if ch == quote {
+					quote = 0
+				}
+			} else {
+				switch ch {
+				case '"', '\'':
+					quote = ch
+				case '(':
+					depth += 1
+				case ')':
+					depth -= 1
+					if depth == 0 {
+						break scan_args
+					}
+				}
+			}
+			i += 1
+		}
+		if depth != 0 {
+			return false
+		}
+		inner := s[arg_start:i]
+		i += 1 // skip ')'
+
+		item: Css_Filter_Item
+		switch {
+		case strings.equal_fold(name, "url"):
+			u := strings.trim_space(inner)
+			if len(u) >= 2 && ((u[0] == '"' && u[len(u) - 1] == '"') || (u[0] == '\'' && u[len(u) - 1] == '\'')) {
+				u = strings.trim_space(u[1:len(u) - 1])
+			} else {
+				for k in 0 ..< len(u) {
+					if is_css_ws(u[k]) || u[k] == '"' || u[k] == '\'' || u[k] == '(' {
+						return false
+					}
+				}
+			}
+			if u == "" {
+				return false
+			}
+			item = {kind = .Url, url = u}
+		case strings.equal_fold(name, "blur"):
+			t := strings.trim_space(inner)
+			if t == "" {
+				item = {kind = .Blur, blur = {0, .Px}}
+			} else {
+				l, lok := parse_css_length_no_percent(t)
+				if !lok || l.v < 0 {
+					return false
+				}
+				item = {kind = .Blur, blur = l}
+			}
+		case strings.equal_fold(name, "brightness"),
+			strings.equal_fold(name, "contrast"),
+			strings.equal_fold(name, "grayscale"),
+			strings.equal_fold(name, "invert"),
+			strings.equal_fold(name, "opacity"),
+			strings.equal_fold(name, "saturate"),
+			strings.equal_fold(name, "sepia"):
+			t := strings.trim_space(inner)
+			amt := f32(1)
+			if t != "" {
+				var_ok: bool
+				amt, var_ok = parse_number_or_percent(t)
+				if !var_ok {
+					return false
+				}
+			}
+			switch {
+			case strings.equal_fold(name, "brightness"):
+				item.kind = .Brightness
+			case strings.equal_fold(name, "contrast"):
+				item.kind = .Contrast
+			case strings.equal_fold(name, "grayscale"):
+				item.kind = .Grayscale
+			case strings.equal_fold(name, "invert"):
+				item.kind = .Invert
+			case strings.equal_fold(name, "opacity"):
+				item.kind = .Opacity
+			case strings.equal_fold(name, "saturate"):
+				item.kind = .Saturate
+			case strings.equal_fold(name, "sepia"):
+				item.kind = .Sepia
+			}
+			item.value = amt
+		case strings.equal_fold(name, "hue-rotate"):
+			t := strings.trim_space(inner)
+			deg := f32(0)
+			if t != "" {
+				dok: bool
+				deg, dok = parse_css_angle(t)
+				if !dok {
+					return false
+				}
+			}
+			item = {kind = .Hue_Rotate, value = deg}
+		case strings.equal_fold(name, "drop-shadow"):
+			toks: [4]string
+			ntoks := 0
+			ti := 0
+			pdepth := 0
+			for ti < len(inner) {
+				for ti < len(inner) && is_css_ws(inner[ti]) {
+					ti += 1
+				}
+				if ti >= len(inner) {
+					break
+				}
+				tstart := ti
+				for ti < len(inner) {
+					ch := inner[ti]
+					if pdepth == 0 {
+						if is_css_ws(ch) {
+							break
+						}
+						if ch == ',' {
+							return false
+						}
+					}
+					if ch == '(' {
+						pdepth += 1
+					} else if ch == ')' {
+						pdepth -= 1
+						if pdepth < 0 {
+							return false
+						}
+					}
+					ti += 1
+				}
+				if ntoks >= len(toks) {
+					return false
+				}
+				toks[ntoks] = inner[tstart:ti]
+				ntoks += 1
+			}
+			if pdepth != 0 || ntoks < 2 {
+				return false
+			}
+			try_color :: proc(tok: string) -> (col: vg.Color, has_col: bool, is_col: bool) {
+				if strings.equal_fold(tok, "currentColor") {
+					return {}, false, true
+				}
+				if c, ok := vg.css_color_parse(tok); ok {
+					return c, true, true
+				}
+				return {}, false, false
+			}
+			lens := toks[:ntoks]
+			if col, has_col, is_col := try_color(toks[0]); is_col {
+				item.color, item.has_color = col, has_col
+				lens = toks[1:ntoks]
+			} else if ntoks >= 3 {
+				if col_end, has_col_end, is_col_end := try_color(toks[ntoks - 1]); is_col_end {
+					item.color, item.has_color = col_end, has_col_end
+					lens = toks[:ntoks - 1]
+				}
+			}
+			if len(lens) != 2 && len(lens) != 3 {
+				return false
+			}
+			dx, dx_ok := parse_css_length_no_percent(lens[0])
+			dy, dy_ok := parse_css_length_no_percent(lens[1])
+			if !dx_ok || !dy_ok {
+				return false
+			}
+			blur := Length{0, .Px}
+			if len(lens) == 3 {
+				bok: bool
+				blur, bok = parse_css_length_no_percent(lens[2])
+				if !bok || blur.v < 0 {
+					return false
+				}
+			}
+			item.kind = .Drop_Shadow
+			item.dx, item.dy, item.blur = dx, dy, blur
+		case:
+			return false
+		}
+		append(out, item)
+	}
+	return len(out) > 0
 }

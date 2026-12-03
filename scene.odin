@@ -282,18 +282,19 @@ Clip_Push :: struct {
 Clip_Pop :: struct {}
 
 // The draws to the matching pop composited as one. `blur` (a standard
-// deviation) and `filter` (none: 0) are in the user space of `transform`,
-// required with either; a blurred or filtered layer is isolated and
-// composites source-over.
+// deviation) and `filter`..`filter + filter_count` (`filter_count` 0 meaning 1
+// when `filter != 0`) are in the user space of `transform`, required with
+// either; a blurred or filtered layer is isolated and composites source-over.
 Layer_Push :: struct {
-	opacity:   f32,
-	blend:     Scene_Blend,
-	isolated:  bool,
-	knockout:  bool,
-	mask:      Mask_Id,
-	blur:      f32,
-	filter:    Filter_Id,
-	transform: Transform_Id,
+	opacity:      f32,
+	blend:        Scene_Blend,
+	isolated:     bool,
+	knockout:     bool,
+	mask:         Mask_Id,
+	blur:         f32,
+	filter:       Filter_Id,
+	filter_count: u16,
+	transform:    Transform_Id,
 }
 
 Layer_Pop :: struct {}
@@ -629,6 +630,15 @@ scene_add_filter :: proc(s: ^Scene, f: Filter, images: []Scene_Image_Id = nil, d
 	append(&s.filter_draws, ..draws)
 	append(&s.filters, row)
 	return Filter_Id(len(s.filters))
+}
+
+// Slice bounds into `Scene.filters` for `v` (0, 0 when `v.filter == 0`).
+@(private)
+scene_layer_filter_range :: proc "contextless" (v: Layer_Push) -> (start, count: int) {
+	if v.filter == 0 {
+		return 0, 0
+	}
+	return int(v.filter) - 1, max(int(v.filter_count), 1)
 }
 
 // An image filter (Scene_Image_Filter's) copied into the scene.
@@ -1050,15 +1060,21 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 				e = handle(u32(d.filter), len(s.filters), false)
 			}
 			if e == .None && d.filter != 0 {
-				f := s.filters[d.filter - 1]
-				for img in s.filter_images[f.images.start:][:f.images.count] {
-					if e == .None {
-						e = reads(s, img, state)
-					}
-				}
-				for dr in s.filter_draws[f.draws.start:][:f.draws.count] {
-					if e == .None && !before(dr, r, is_main) {
-						e = .Dependency_Order
+				start, count := scene_layer_filter_range(d)
+				if start + count > len(s.filters) {
+					e = .Handle_Out_Of_Range
+				} else {
+					for f in s.filters[start:][:count] {
+						for img in s.filter_images[f.images.start:][:f.images.count] {
+							if e == .None {
+								e = reads(s, img, state)
+							}
+						}
+						for dr in s.filter_draws[f.draws.start:][:f.draws.count] {
+							if e == .None && !before(dr, r, is_main) {
+								e = .Dependency_Order
+							}
+						}
 					}
 				}
 			}

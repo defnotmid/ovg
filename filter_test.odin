@@ -791,3 +791,73 @@ test_filter_draw :: proc(t: ^testing.T) {
 		testing.expect_value(t, px_at(&sw, 80, 15, 15).a, 0)
 	}
 }
+
+// CSS filter matrix helpers (`brightness`, `contrast`, `grayscale`, `invert`,
+// `opacity`, `sepia`) and sequential multi-filter chains on `Layer_Params.filters`
+// (mixed sRGB/linearRGB, differing regions, and rotated transform).
+@(test)
+test_filter_css_matrices_and_chains :: proc(t: ^testing.T) {
+	{
+		s: Fx
+		fx_open(&s)
+		defer fx_close(&s)
+		in_px := [4]u8{46, 139, 87, 255}
+		testing.expectf(t, near(run_filter(&s, color_matrix_brightness(0.5), in_px), {23, 70, 44, 255}), "brightness 0.5")
+		testing.expectf(t, near(run_filter(&s, color_matrix_brightness(2), in_px), {92, 255, 174, 255}), "brightness 2")
+		testing.expectf(t, near(run_filter(&s, color_matrix_contrast(0), in_px), {128, 128, 128, 255}), "contrast 0")
+		testing.expectf(t, near(run_filter(&s, color_matrix_contrast(0.5), in_px), {87, 133, 107, 255}), "contrast 0.5")
+		testing.expectf(t, near(run_filter(&s, color_matrix_contrast(2), in_px), {0, 150, 46, 255}), "contrast 2")
+		testing.expectf(t, near(run_filter(&s, color_matrix_grayscale(0.5), in_px), {81, 127, 101, 255}), "grayscale 0.5")
+		testing.expectf(t, near(run_filter(&s, color_matrix_grayscale(2), in_px), {115, 115, 115, 255}), "grayscale 2 clamped")
+		testing.expectf(t, near(run_filter(&s, color_matrix_invert(0.5), in_px), {128, 128, 128, 255}), "invert 0.5")
+		testing.expectf(t, near(run_filter(&s, color_matrix_invert(1), in_px), {209, 116, 168, 255}), "invert 1")
+		testing.expectf(t, near(run_filter(&s, color_matrix_opacity(0.5), in_px), {23, 70, 44, 128}), "opacity 0.5 premul")
+		testing.expectf(t, near(run_filter(&s, color_matrix_sepia(0.5), in_px), {94, 133, 93, 255}), "sepia 0.5")
+		testing.expectf(t, near(run_filter(&s, color_matrix_sepia(1), in_px), {141, 126, 98, 255}), "sepia 1")
+	}
+
+	px_at :: proc(sw: ^Software_Backend, w, x, y: u32) -> [4]u8 {
+		i := (y * w + x) * 4
+		return {sw.pixels[i], sw.pixels[i + 1], sw.pixels[i + 2], sw.pixels[i + 3]}
+	}
+
+	// Sequential chain with mixed color spaces, differing regions, and rotation:
+	// f0 cuts [0,0,80,80] to center [20,20,40,40]; f1 (linearRGB) expands blur onto [0,0,80,80];
+	// f2 (sRGB) applies invert(1) over [20,20,40,40].
+	for rotated in ([2]bool{false, true}) {
+		sw: Software_Backend
+		software_backend_init(&sw)
+		defer software_backend_destroy(&sw)
+		r: Renderer
+		renderer_init(&r, software_backend(&sw))
+		defer renderer_destroy(&r)
+		c: Canvas
+		canvas_init(&c, renderer_target(&r))
+		defer canvas_destroy(&c)
+		set_size(&c, 80, 80)
+		clear_rect(&c, 0, 0, 80, 80, TRANSPARENT)
+
+		p0 := [?]Filter_Primitive{{op = .Color_Matrix, color_matrix = COLOR_MATRIX_IDENTITY.m}}
+		p1 := [?]Filter_Primitive{{op = .Color_Matrix, color_matrix = color_matrix_saturate(0).m}}
+		p2 := [?]Filter_Primitive{{op = .Color_Matrix, color_matrix = color_matrix_invert(1).m}}
+		fls := [3]Filter {
+			{primitives = p0[:], srgb = true, region = {units = .User_Space_On_Use, x = 20, y = 20, w = 40, h = 40}},
+			{primitives = p1[:], srgb = false, region = {units = .User_Space_On_Use, x = 0, y = 0, w = 80, h = 80}},
+			{primitives = p2[:], srgb = true, region = {units = .None}},
+		}
+		xf := transform_multiply(transform_rotation(math.PI / 2), transform_translation(80, 0)) if rotated else TRANSFORM_IDENTITY
+		set_transform(&c, xf)
+		layer_push(&c, {filters = fls[:]})
+		q: Path
+		path_init(&q)
+		defer path_destroy(&q)
+		path_rect(&q, 10, 10, 60, 60)
+		// Pure white saturated -> white -> inverted -> opaque black; corners outside [20..60] clipped by f0.
+		fill_path(&c, &q, paint_color(WHITE))
+		layer_pop(&c)
+		renderer_flush(&r, &c)
+
+		testing.expectf(t, px_at(&sw, 80, 40, 40) == {0, 0, 0, 255}, "rot=%v center=%v", rotated, px_at(&sw, 80, 40, 40))
+		testing.expectf(t, px_at(&sw, 80, 15, 40).a == 0, "rot=%v clipped=%v", rotated, px_at(&sw, 80, 15, 40))
+	}
+}

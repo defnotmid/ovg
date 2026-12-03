@@ -119,6 +119,7 @@ Builder_Open :: struct {
 	mask_luminance: Mask_Luminance,
 	mask:           Mask_Id,
 	filter:         Filter_Id,
+	filter_count:   u16,
 	filter_draw:    int,
 	cull_reach:     Vec2,
 	cull_unbounded: bool,
@@ -999,13 +1000,19 @@ layer_push :: proc(c: ^Canvas, params: Layer_Params) {
 		isolated = true,
 		blur     = params.blur,
 	}
+	single: [1]Filter
+	fls := params.filters
+	if len(fls) == 0 && params.filter != nil {
+		single[0] = params.filter^
+		fls = single[:]
+	}
 	t := state(c).transform
-	if params.blur != 0 || params.filter != nil {
+	if params.blur != 0 || len(fls) > 0 {
 		d.transform = b_transform(c, t)
 	}
 	cull_reach: Vec2
 	cull_unbounded := false
-	if f := params.filter; f != nil {
+	for &f, k in fls {
 		images := make([]Scene_Image_Id, len(f.images), context.temp_allocator)
 		for id, i in f.images {
 			images[i] = b_image(c, id)
@@ -1020,13 +1027,17 @@ layer_push :: proc(c: ^Canvas, params: Layer_Params) {
 			}
 		}
 		draws := make([]Range, draw_slots, context.temp_allocator)
-		d.filter = scene_add_filter(&b.scene, f^, images, draws)
-		fr, bounded := filter_reach(f, t)
+		fid := scene_add_filter(&b.scene, f, images, draws)
+		if k == 0 {
+			d.filter = fid
+		}
+		fr, bounded := filter_reach(&f, t)
 		cull_reach += fr
 		if !bounded {
 			cull_unbounded = true
 		}
 	}
+	d.filter_count = u16(len(fls))
 	if params.blur > 0 {
 		bp := params.blur * transform_average_scale(t)
 		cull_reach += blur_reach({bp, bp}, LAYER_MAX_EXACT_SIGMA)
@@ -1040,6 +1051,7 @@ layer_push :: proc(c: ^Canvas, params: Layer_Params) {
 		mask_invert    = params.mask_invert,
 		mask_luminance = params.mask_luminance,
 		filter         = d.filter,
+		filter_count   = d.filter_count,
 		cull_reach     = cull_reach,
 		cull_unbounded = cull_unbounded,
 	})
@@ -1076,19 +1088,20 @@ layer_mask_end :: proc(c: ^Canvas) {
 	b.cur = o.back
 }
 
-// Begins recording draws for `Filter_Op.Draw` slot `slot` of the open filtered
-// layer's filter, in that filter's plain user space, until `layer_filter_draw_end`.
-layer_filter_draw_begin :: proc(c: ^Canvas, slot: u16) {
+// Begins recording draws for `Filter_Op.Draw` slot `slot` of filter `filter_index`
+// on the open filtered layer, in that filter's plain user space, until
+// `layer_filter_draw_end`.
+layer_filter_draw_begin :: proc(c: ^Canvas, slot: u16, filter_index: u16 = 0) {
 	b := &c.build
 	n := len(b.opens)
 	if n == 0 || b.opens[n - 1].kind != .Layer {
 		return
 	}
 	layer := &b.opens[n - 1]
-	if layer.filter == 0 {
+	if layer.filter == 0 || u32(filter_index) >= u32(max(layer.filter_count, 1)) {
 		return
 	}
-	sf := b.scene.filters[layer.filter - 1]
+	sf := b.scene.filters[int(layer.filter) - 1 + int(filter_index)]
 	if u32(slot) >= sf.draws.count {
 		return
 	}

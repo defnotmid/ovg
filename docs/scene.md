@@ -417,19 +417,20 @@ glyphs a caller put on one grid share an entry.
 
 ### Filters
 
-A layer carries a blur (a standard deviation) and a filter graph
-(`Filter_Id`, none: 0), both in the user space of its transform
-(`Layer_Push.transform`), as `Layer_Params` takes them under the current
-transform. A graph is a `Scene_Filter` row: ranges of `filter_primitives`,
+A layer carries a blur (a standard deviation) and a filter graph or chain of
+graphs (`Filter_Id` plus `filter_count`, where 0 counts as 1 when `filter != 0`),
+both in the user space of its transform (`Layer_Push.transform`), as
+`Layer_Params.filter` or `Layer_Params.filters` takes them under the current
+transform. Each graph is a `Scene_Filter` row: ranges of `filter_primitives`,
 `filter_refs`, `filter_values`, `filter_images` and `filter_draws`, its region
 and whether it works in sRGB. A primitive's merge inputs, kernel or transfer
 values and feImage index into its own graph's ranges (`filter_images` for
 `Filter_Op.Image`, `filter_draws` for `Filter_Op.Draw` recorded via
 `layer_filter_draw_begin`/`layer_filter_draw_end`), so a graph is rows and
-ranges, with no pointer, and two layers may share one. The filter code is today's:
-the layer's image runs through it. A filtered or blurred layer is isolated
-and composites source-over (an SVG filter makes a group), with any blend
-mode and mask.
+ranges, with no pointer, and two layers may share one. Sequential graphs in a
+chain run in order on the layer's image in one pass. A filtered or blurred layer
+is isolated and composites source-over (an SVG filter makes a group), with any
+blend mode and mask.
 
 ### Motion blur
 

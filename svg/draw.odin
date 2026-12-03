@@ -447,24 +447,28 @@ draw_node :: proc(d: ^Draw, i: i32, inh: Inherit, clip_mode: bool) {
 	if opacity <= 0 {
 		return
 	}
-	fl: vg.Filter
-	has_filter := false
-	if n.filter >= 0 && !clip_mode {
-		ok: bool
-		fl, ok = make_filter(doc, n)
-		if bms := doc.filter_bitmaps[doc.filters[n.filter].bitmaps.start:][:doc.filters[n.filter].bitmaps.count]; ok && len(bms) > 0 {
-			// feImage bitmaps as canvas images (the filter lives until
-			// the node's layer pops, within this call).
-			ids := make([]vg.Image_Id, len(bms), context.temp_allocator)
-			for bm, i in bms {
-				ids[i] = bitmap_image(d.r, bm, false)
+	fls: []vg.Filter
+	if n.filters.count > 0 && !clip_mode {
+		fls = make([]vg.Filter, n.filters.count, context.temp_allocator)
+		for fid, fi in doc.node_filters[n.filters.start:][:n.filters.count] {
+			if fid < 0 {
+				return
 			}
-			fl.images = ids
+			fl, ok := make_filter(doc, fid, n.bbox)
+			if bms := doc.filter_bitmaps[doc.filters[fid].bitmaps.start:][:doc.filters[fid].bitmaps.count]; ok && len(bms) > 0 {
+				// feImage bitmaps as canvas images (the filter lives until
+				// the node's layer pops, within this call).
+				ids := make([]vg.Image_Id, len(bms), context.temp_allocator)
+				for bm, i in bms {
+					ids[i] = bitmap_image(d.r, bm, false)
+				}
+				fl.images = ids
+			}
+			if !ok {
+				return
+			}
+			fls[fi] = fl
 		}
-		if !ok {
-			return
-		}
-		has_filter = true
 	}
 
 	vg.save(c)
@@ -488,7 +492,7 @@ draw_node :: proc(d: ^Draw, i: i32, inh: Inherit, clip_mode: bool) {
 		vg.intersect_scissor(c, cr.x, cr.y, cr.w, cr.h)
 	}
 
-	layers := push_effects(d, n, opacity, &fl if has_filter else nil, clip_mode, fill_ov, stroke_ov)
+	layers := push_effects(d, n, opacity, fls, clip_mode, fill_ov, stroke_ov)
 	ctx: Paint_Context
 	prev_ctx := d.ctx
 	if n.use_paint >= 0 && !clip_mode {
@@ -538,17 +542,17 @@ draw_children_no_ctx :: proc(d: ^Draw, content: i32, clip_mode: bool) {
 	d.ctx = prev_ctx
 }
 
-// The node's filter with its region's bounding box; false when the element
-// is filtered away (no primitives, an empty region).
+// Filter `fid` with `bbox` for its region; false when the element is filtered
+// away (no primitives, an empty objectBoundingBox).
 @(private)
-make_filter :: proc(doc: ^Document, n: ^Node) -> (vg.Filter, bool) {
-	f := &doc.filters[n.filter]
+make_filter :: proc(doc: ^Document, fid: i32, bbox: vg.Rect) -> (vg.Filter, bool) {
+	f := &doc.filters[fid]
 	if f.primitives.count == 0 {
 		return {}, false
 	}
 	region := f.region
-	region.bbox = n.bbox
-	if region.units == .Object_Bounding_Box && (n.bbox.w <= 0 || n.bbox.h <= 0) {
+	region.bbox = bbox
+	if region.units == .Object_Bounding_Box && (bbox.w <= 0 || bbox.h <= 0) {
 		return {}, false
 	}
 	return vg.Filter {
@@ -562,10 +566,10 @@ make_filter :: proc(doc: ^Document, n: ^Node) -> (vg.Filter, bool) {
 }
 
 // Pushes the layers the node's effects need (opacity, clip, mask, filter,
-// blend, isolation) and returns how many. `fl` must stay valid until the
+// blend, isolation) and returns how many. `fls` must stay valid until the
 // layers are popped.
 @(private)
-push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode: bool, fill_ov, stroke_ov: Maybe(vg.Color)) -> int {
+push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fls: []vg.Filter, clip_mode: bool, fill_ov, stroke_ov: Maybe(vg.Color)) -> int {
 	doc, c := d.doc, d.c
 	if clip_mode {
 		if n.clip < 0 {
@@ -573,11 +577,11 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 		}
 		return push_clip(d, n.clip, n.bbox)
 	}
-	needs := opacity < 1 || n.clip >= 0 || n.mask >= 0 || fl != nil || n.blend != .Normal || .Isolate in n.flags
+	needs := opacity < 1 || n.clip >= 0 || n.mask >= 0 || len(fls) > 0 || n.blend != .Normal || .Isolate in n.flags
 	if !needs {
 		return 0
 	}
-	if n.mask < 0 && fl == nil && n.blend == .Normal && .Isolate not_in n.flags && (n.clip < 0 || doc.clips[n.clip].simple >= 0) && one_paint(d, n, fill_ov, stroke_ov) {
+	if n.mask < 0 && len(fls) == 0 && n.blend == .Normal && .Isolate not_in n.flags && (n.clip < 0 || doc.clips[n.clip].simple >= 0) && one_paint(d, n, fill_ov, stroke_ov) {
 		// One paint over its own pixels: its opacity as alpha and its clip
 		// taken per draw are exact, with no layer (the node's save holds
 		// both).
@@ -603,12 +607,12 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 		}
 	}
 	if !complex {
-		params.filter = fl
+		params.filters = fls
 		if n.mask >= 0 {
 			params.mask_alpha = doc.masks[n.mask].alpha
 		}
 		vg.layer_push(c, params)
-		draw_filter_draws(d, n, fl)
+		draw_filter_draws(d, n, fls)
 		if n.mask >= 0 {
 			vg.layer_mask_begin(c)
 			draw_mask(d, n.mask, n.bbox)
@@ -628,10 +632,10 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 		params = {}
 		count = 1
 	}
-	params.filter = fl
+	params.filters = fls
 	params.mask_alpha = true
 	vg.layer_push(c, params)
-	draw_filter_draws(d, n, fl)
+	draw_filter_draws(d, n, fls)
 	vg.layer_mask_begin(c)
 	draw_clip_content(d, n.clip, n.bbox)
 	vg.layer_mask_end(c)
@@ -641,44 +645,51 @@ push_effects :: proc(d: ^Draw, n: ^Node, opacity: f32, fl: ^vg.Filter, clip_mode
 // Records the vector draws for `<feImage>` primitives that reference an
 // internal element or external SVG image on the just-pushed filtered layer.
 @(private)
-draw_filter_draws :: proc(d: ^Draw, n: ^Node, fl: ^vg.Filter) {
-	if fl == nil || n.filter < 0 {
+draw_filter_draws :: proc(d: ^Draw, n: ^Node, fls: []vg.Filter) {
+	if len(fls) == 0 || n.filters.count == 0 {
 		return
 	}
 	doc, c := d.doc, d.c
-	dr := doc.filters[n.filter].draws
-	if dr.count == 0 {
-		return
-	}
-	draws := doc.filter_draws[dr.start:][:dr.count]
-	rr, has_rr := vg.filter_region_rect(fl.region)
-	for &prim in fl.primitives {
-		if prim.op != .Draw || int(prim.image) >= len(draws) {
+	node_fids := doc.node_filters[n.filters.start:][:n.filters.count]
+	for &fl, k in fls {
+		fid := node_fids[k]
+		if fid < 0 {
 			continue
 		}
-		box, has_box := rr, has_rr
-		if prim.has_subregion {
-			box, has_box = prim.subregion, true
-		}
-		if !has_box || box.w <= 0 || box.h <= 0 {
+		dr := doc.filters[fid].draws
+		if dr.count == 0 {
 			continue
 		}
-		target := draws[prim.image]
-		vg.layer_filter_draw_begin(c, prim.image)
-		if target.is_svg_image {
-			vt := view_box_transform(target.vb, target.aspect, box.w, box.h)
-			if target.root_t != vg.TRANSFORM_IDENTITY {
-				vt = vg.transform_multiply(vt, target.root_t)
+		draws := doc.filter_draws[dr.start:][:dr.count]
+		rr, has_rr := vg.filter_region_rect(fl.region)
+		for &prim in fl.primitives {
+			if prim.op != .Draw || int(prim.image) >= len(draws) {
+				continue
 			}
-			vg.apply_transform(c, vg.transform_multiply(vt, vg.transform_translation(box.x, box.y)))
-		} else {
-			vg.translate(c, box.x, box.y)
+			box, has_box := rr, has_rr
+			if prim.has_subregion {
+				box, has_box = prim.subregion, true
+			}
+			if !has_box || box.w <= 0 || box.h <= 0 {
+				continue
+			}
+			target := draws[prim.image]
+			vg.layer_filter_draw_begin(c, prim.image, u16(k))
+			if target.is_svg_image {
+				vt := view_box_transform(target.vb, target.aspect, box.w, box.h)
+				if target.root_t != vg.TRANSFORM_IDENTITY {
+					vt = vg.transform_multiply(vt, target.root_t)
+				}
+				vg.apply_transform(c, vg.transform_multiply(vt, vg.transform_translation(box.x, box.y)))
+			} else {
+				vg.translate(c, box.x, box.y)
+			}
+			prev_ctx := d.ctx
+			d.ctx = nil
+			draw_node(d, target.node, {}, false)
+			d.ctx = prev_ctx
+			vg.layer_filter_draw_end(c)
 		}
-		prev_ctx := d.ctx
-		d.ctx = nil
-		draw_node(d, target.node, {}, false)
-		d.ctx = prev_ctx
-		vg.layer_filter_draw_end(c)
 	}
 }
 
@@ -695,7 +706,7 @@ one_paint :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color)) -> bo
 			return false
 		}
 		k = &doc.nodes[next]
-		if k.filter >= 0 || k.mask >= 0 || k.clip >= 0 && doc.clips[k.clip].simple < 0 || k.blend != .Normal || .Isolate in k.flags {
+		if k.filters.count > 0 || k.mask >= 0 || k.clip >= 0 && doc.clips[k.clip].simple < 0 || k.blend != .Normal || .Isolate in k.flags {
 			return false
 		}
 		if k.id >= 0 && len(d.overrides) > 0 && d.r.override_of[k.id] >= 0 {

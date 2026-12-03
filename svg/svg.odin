@@ -31,7 +31,7 @@ import cv "deps:ocurves"
 // text-anchor, dominant-baseline, letter-spacing), image (data: URIs,
 // other hrefs through `Parse_Options.load_file`; raster or SVG), linearGradient,
 // radialGradient (fx, fy, fr), pattern, clipPath, mask, filter (every SVG
-// 1.1 primitive, including feImage bitmaps, SVG images, and element references),
+// 1.1 primitive, feImage bitmaps/SVGs/elements, and CSS filter functions/chains),
 // opacity, fill / stroke properties with dashes, context-fill, context-stroke,
 // paint-order, visibility, display,
 // mix-blend-mode, isolation, shape-rendering. Anything else is skipped with
@@ -88,10 +88,10 @@ Node :: struct {
 	// Index into shapes / texts / images by kind; for a Use, the node it
 	// draws.
 	data:        i32,
-	// Into clips / masks / filters, or -1.
+	// Into clips / masks / node_filters, or -1 (filters is a Range into `node_filters`).
 	clip:        i32,
 	mask:        i32,
-	filter:      i32,
+	filters:     vg.Range,
 	// Into `Document.use_paints` when this `<use>` supplies context paint, or -1.
 	use_paint:   i32,
 	opacity:     f32,
@@ -401,6 +401,8 @@ Document :: struct {
 	// feImage bitmaps (into `bitmaps`) and recorded targets (`filter_draws`).
 	filter_bitmaps: [dynamic]i32,
 	filter_draws:   [dynamic]Filter_Draw,
+	// Filter chains per node (into `filters`).
+	node_filters:   [dynamic]i32,
 	// Every shape's and textPath's contours.
 	geometry:      vg.Path,
 	dashes:        [dynamic]f32,
@@ -489,6 +491,7 @@ destroy :: proc(doc: ^Document) {
 	delete(doc.filter_values)
 	delete(doc.filter_bitmaps)
 	delete(doc.filter_draws)
+	delete(doc.node_filters)
 	vg.path_destroy(&doc.geometry)
 	delete(doc.dashes)
 	delete(doc.ids)
@@ -1839,7 +1842,6 @@ new_node :: proc(p: ^Parser, kind: Node_Kind, parent: i32) -> i32 {
 			data = -1,
 			clip = -1,
 			mask = -1,
-			filter = -1,
 			use_paint = -1,
 			opacity = 1,
 			transform = vg.TRANSFORM_IDENTITY,
@@ -1979,18 +1981,96 @@ node_effects :: proc(p: ^Parser, n: i32, el: u32, st: ^Computed, clip_ok := true
 		}
 	}
 	if st.filter != "" {
-		if ref, ok := ref(p, st.filter); ok && local_name(p.x.elements[ref].ident) == "filter" {
-			f := filter_def(p, ref)
-			if f < 0 {
-				return false
+		css_items := make([dynamic]Css_Filter_Item, p.tmp)
+		if parse_filter_list(st.filter, &css_items) {
+			// Filter Effects 1 §5: if any url() does not reference a <filter>
+			// element, the entire filter chain is ignored.
+			urls_ok := true
+			for item in css_items {
+				if item.kind == .Url {
+					if r, ok := ref(p, item.url); !ok || local_name(p.x.elements[r].ident) != "filter" {
+						urls_ok = false
+						break
+					}
+				}
 			}
-			doc.nodes[n].filter = f
-		} else {
-			if strings.has_prefix(st.filter, "url(") {
-				// A reference to nothing: the element is not rendered.
-				return false
+			if urls_ok {
+				local_fids := make([dynamic]i32, p.tmp)
+				prim_start := len(doc.filter_prims)
+				flush_css_prims :: proc(doc: ^Document, local_fids: ^[dynamic]i32, prim_start: ^int) {
+					count := len(doc.filter_prims) - prim_start^
+					if count <= 0 {
+						return
+					}
+					append(local_fids, i32(len(doc.filters)))
+					append(&doc.filters, Filter {
+						primitives = {u32(prim_start^), u32(count)},
+						srgb       = true,
+						region     = {units = .None},
+					})
+					prim_start^ = len(doc.filter_prims)
+				}
+				fs := st.font_size
+				broken := false
+				for item in css_items {
+					if item.kind == .Url {
+						flush_css_prims(doc, &local_fids, &prim_start)
+						target, _ := ref(p, item.url)
+						f := filter_def(p, target)
+						prim_start = len(doc.filter_prims)
+						if f < 0 {
+							broken = true
+							break
+						}
+						append(&local_fids, f)
+						continue
+					}
+					if vg.budget_over(p.budget, .Filter_Primitives, len(doc.filter_prims) - prim_start + 1) {
+						break
+					}
+					prim: vg.Filter_Primitive
+					switch item.kind {
+					case .Url:
+					case .Blur:
+						sd := length_px(item.blur, 0, fs)
+						prim = {op = .Gaussian_Blur, std = {sd, sd}}
+					case .Brightness:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_brightness(item.value).m}
+					case .Contrast:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_contrast(item.value).m}
+					case .Grayscale:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_grayscale(item.value).m}
+					case .Hue_Rotate:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_hue_rotate(item.value).m}
+					case .Invert:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_invert(item.value).m}
+					case .Opacity:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_opacity(item.value).m}
+					case .Saturate:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_saturate(item.value).m}
+					case .Sepia:
+						prim = {op = .Color_Matrix, color_matrix = vg.color_matrix_sepia(item.value).m}
+					case .Drop_Shadow:
+						sd := length_px(item.blur, 0, fs)
+						prim = {
+							op    = .Drop_Shadow,
+							dx    = length_px(item.dx, 0, fs),
+							dy    = length_px(item.dy, 0, fs),
+							std   = {sd, sd},
+							color = item.color if item.has_color else st.color,
+						}
+					}
+					append(&doc.filter_prims, prim)
+					append(&doc.filter_subs, Subregion{})
+				}
+				flush_css_prims(doc, &local_fids, &prim_start)
+				if broken {
+					return false
+				}
+				nf_start := len(doc.node_filters)
+				append(&doc.node_filters, ..local_fids[:])
+				doc.nodes[n].filters = {u32(nf_start), u32(len(local_fids))}
 			}
-			warn(p, "CSS filter functions are not supported (filter=%q)", st.filter)
 		}
 	}
 	return true
@@ -4828,63 +4908,68 @@ finish :: proc(p: ^Parser) {
 		finish_box(doc, done, &stack, i32(i))
 	}
 	for &n in doc.nodes {
-		if n.filter < 0 || !(doc.filters[n.filter].prim_bbox || doc.filters[n.filter].subregions) {
+		if n.filters.count == 0 {
 			continue
 		}
-		// Lengths in bounding-box fractions (primitiveUnits =
-		// "objectBoundingBox") and subregions depend on the element: it
-		// gets its own resolved copy.
-		f := doc.filters[n.filter]
-		// Each element's copy of the filter counts as that many elements.
-		if !vg.budget_take(p.budget, .Svg_Elements, int(f.primitives.count)) {
-			n.filter = -1
-			continue
-		}
-		start := len(doc.filter_prims)
 		bw, bh := max(n.bbox.w, 0), max(n.bbox.h, 0)
-		region := f.region
-		region.bbox = n.bbox
-		rr, _ := vg.filter_region_rect(region)
-		for i in f.primitives.start ..< f.primitives.start + f.primitives.count {
-			prim := doc.filter_prims[i]
-			sub := doc.filter_subs[i]
-			if f.prim_bbox {
-				prim.std = {prim.std.x * bw, prim.std.y * bh}
-				prim.dx *= bw
-				prim.dy *= bh
-				prim.radius *= {bw, bh}
-				prim.scale *= (bw + bh) / 2
-				if prim.op == .Diffuse_Lighting || prim.op == .Specular_Lighting {
-					if prim.light.kind == .Point || prim.light.kind == .Spot {
-						kz := math.sqrt((bw * bw + bh * bh) / 2)
-						prim.light.position = {n.bbox.x + prim.light.position.x * bw, n.bbox.y + prim.light.position.y * bh, prim.light.position.z * kz}
-						prim.light.points_at = {n.bbox.x + prim.light.points_at.x * bw, n.bbox.y + prim.light.points_at.y * bh, prim.light.points_at.z * kz}
+		for &fid in doc.node_filters[n.filters.start:][:n.filters.count] {
+			if fid < 0 || !(doc.filters[fid].prim_bbox || doc.filters[fid].subregions) {
+				continue
+			}
+			// Lengths in bounding-box fractions (primitiveUnits =
+			// "objectBoundingBox") and subregions depend on the element: it
+			// gets its own resolved copy.
+			f := doc.filters[fid]
+			// Each element's copy of the filter counts as that many elements.
+			if !vg.budget_take(p.budget, .Svg_Elements, int(f.primitives.count)) {
+				fid = -1
+				continue
+			}
+			start := len(doc.filter_prims)
+			region := f.region
+			region.bbox = n.bbox
+			rr, _ := vg.filter_region_rect(region)
+			for i in f.primitives.start ..< f.primitives.start + f.primitives.count {
+				prim := doc.filter_prims[i]
+				sub := doc.filter_subs[i]
+				if f.prim_bbox {
+					prim.std = {prim.std.x * bw, prim.std.y * bh}
+					prim.dx *= bw
+					prim.dy *= bh
+					prim.radius *= {bw, bh}
+					prim.scale *= (bw + bh) / 2
+					if prim.op == .Diffuse_Lighting || prim.op == .Specular_Lighting {
+						if prim.light.kind == .Point || prim.light.kind == .Spot {
+							kz := math.sqrt((bw * bw + bh * bh) / 2)
+							prim.light.position = {n.bbox.x + prim.light.position.x * bw, n.bbox.y + prim.light.position.y * bh, prim.light.position.z * kz}
+							prim.light.points_at = {n.bbox.x + prim.light.points_at.x * bw, n.bbox.y + prim.light.points_at.y * bh, prim.light.points_at.z * kz}
+						}
+					}
+					for k in 0 ..< 4 {
+						if sub.set & (1 << u8(k)) != 0 {
+							origin := n.bbox.x if k == 0 else n.bbox.y
+							sub.v[k] = (origin if k < 2 else 0) + sub.v[k] * (bw if k % 2 == 0 else bh)
+						}
 					}
 				}
-				for k in 0 ..< 4 {
-					if sub.set & (1 << u8(k)) != 0 {
-						origin := n.bbox.x if k == 0 else n.bbox.y
-						sub.v[k] = (origin if k < 2 else 0) + sub.v[k] * (bw if k % 2 == 0 else bh)
-					}
+				if sub.set != 0 {
+					r := rr
+					if sub.set & 1 != 0 {r.x = sub.v[0]}
+					if sub.set & 2 != 0 {r.y = sub.v[1]}
+					if sub.set & 4 != 0 {r.w = sub.v[2]}
+					if sub.set & 8 != 0 {r.h = sub.v[3]}
+					prim.subregion = r
+					prim.has_subregion = true
 				}
+				append(&doc.filter_prims, prim)
+				append(&doc.filter_subs, Subregion{})
 			}
-			if sub.set != 0 {
-				r := rr
-				if sub.set & 1 != 0 {r.x = sub.v[0]}
-				if sub.set & 2 != 0 {r.y = sub.v[1]}
-				if sub.set & 4 != 0 {r.w = sub.v[2]}
-				if sub.set & 8 != 0 {r.h = sub.v[3]}
-				prim.subregion = r
-				prim.has_subregion = true
-			}
-			append(&doc.filter_prims, prim)
-			append(&doc.filter_subs, Subregion{})
+			f.primitives = {u32(start), f.primitives.count}
+			f.prim_bbox = false
+			f.subregions = false
+			fid = i32(len(doc.filters))
+			append(&doc.filters, f)
 		}
-		f.primitives = {u32(start), f.primitives.count}
-		f.prim_bbox = false
-		f.subregions = false
-		n.filter = i32(len(doc.filters))
-		append(&doc.filters, f)
 	}
 	shrink(&doc.nodes)
 }

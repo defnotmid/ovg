@@ -54,8 +54,10 @@ Layer_Params :: struct {
 	// SVG filter effects, applied before the clip and mask (SVG order:
 	// filter, clipping, masking, opacity). Copied at the push. A layer is
 	// clipped by pushing it under `clip_path`: its composite is what the
-	// clip cuts.
+	// clip cuts. `filters`, when non-empty, applies a chain of filters in
+	// order on this same layer (taking precedence over `filter`).
 	filter:    ^Filter,
+	filters:   []Filter,
 	// The mask (`layer_mask_begin`) counts by its alpha instead of its
 	// luminance times alpha (SVG mask-type="alpha"; luminance is SVG's
 	// default).
@@ -125,10 +127,10 @@ Layer_Frame :: struct {
 	blur_px:    f32,
 	masked:     bool,
 	// A child blends with the layer, which then covers the whole canvas.
-	full:       bool,
-	has_filter:  bool,
-	filter_slot: int,
-	xform:       Transform2D,
+	full:         bool,
+	filter_count: int,
+	filter_slot:  int,
+	xform:        Transform2D,
 	blend:      Blend_Mode,
 	mask_alpha: bool,
 	mask_invert: bool,
@@ -734,7 +736,7 @@ layer_offscreen_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 
 // Redirects drawing into a new layer until the matching `layer_pop`.
 @(private)
-rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params, filter_draws: []Range = nil) {
+rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params, filter_draws: [][]Range = nil) {
 	depth := len(ls.frames)
 	f: Layer_Frame
 	f.mark = rec_mark(c)
@@ -753,25 +755,35 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params, filte
 		// Blending reads the layer under it as an image of the canvas size.
 		ls.frames[depth - 1].full = true
 	}
-	if params.filter != nil {
+	single: [1]Filter
+	fls := params.filters
+	if len(fls) == 0 && params.filter != nil {
+		single[0] = params.filter^
+		fls = single[:]
+	}
+	if len(fls) > 0 {
 		slot := ls.filter_top
-		ls.filter_top += 1
-		for len(ls.filters) <= slot {
+		ls.filter_top += len(fls)
+		for len(ls.filters) < ls.filter_top {
 			append(&ls.filters, Layer_Filter{})
 		}
-		lf, src := &ls.filters[slot], params.filter
-		lf.srgb, lf.region = src.srgb, src.region
-		clear(&lf.primitives)
-		append(&lf.primitives, ..src.primitives)
-		clear(&lf.merge_refs)
-		append(&lf.merge_refs, ..src.merge_refs)
-		clear(&lf.values)
-		append(&lf.values, ..src.values)
-		clear(&lf.images)
-		append(&lf.images, ..src.images)
-		clear(&lf.draws)
-		append(&lf.draws, ..filter_draws)
-		f.has_filter = true
+		for &src, k in fls {
+			lf := &ls.filters[slot + k]
+			lf.srgb, lf.region = src.srgb, src.region
+			clear(&lf.primitives)
+			append(&lf.primitives, ..src.primitives)
+			clear(&lf.merge_refs)
+			append(&lf.merge_refs, ..src.merge_refs)
+			clear(&lf.values)
+			append(&lf.values, ..src.values)
+			clear(&lf.images)
+			append(&lf.images, ..src.images)
+			clear(&lf.draws)
+			if k < len(filter_draws) {
+				append(&lf.draws, ..filter_draws[k])
+			}
+		}
+		f.filter_count = len(fls)
 		f.filter_slot = slot
 	}
 	for len(ls.stand_ins) <= depth {
@@ -811,8 +823,8 @@ rec_layer_mask_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	depth := len(ls.frames) - 1
 	f := pop(&ls.frames)
-	defer if f.has_filter {
-		ls.filter_top -= 1
+	defer if f.filter_count > 0 {
+		ls.filter_top -= f.filter_count
 	}
 	drawn := len(c.commands)
 	layer_target_end(ls, c)
@@ -843,8 +855,8 @@ rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	// The content's twin holds its motion, which composites cut to the
 	// layer's coverage, whatever image that ends in.
 	drew := content
-	if f.has_filter {
-		fl, fdraws := layer_filter(ls, f.filter_slot)
+	for k in 0 ..< f.filter_count {
+		fl, fdraws := layer_filter(ls, f.filter_slot + k)
 		// The region cuts what the filter sees and what it makes.
 		filter_region_clip(ls, c, &fl, f.xform, content)
 		content = apply_filter(ls, c, &fl, content, f.xform, draws = fdraws)
@@ -948,7 +960,7 @@ layer_composite_velocity :: proc(c: ^Canvas, source, alpha: Image_Id, x, y: f32,
 @(private = "file")
 layer_group :: proc(c: ^Canvas, f: ^Layer_Frame, drawn: []Command, bounds: Bounds) -> bool {
 	// Under a clip its draw, recorded unclipped, can't go onto the target.
-	if f.has_filter || f.blur_px > 0 || f.masked || f.full || f.blend != .Normal || len(drawn) != 1 || state(c).clip != 0 {
+	if f.filter_count > 0 || f.blur_px > 0 || f.masked || f.full || f.blend != .Normal || len(drawn) != 1 || state(c).clip != 0 {
 		return false
 	}
 	if r, ok := f.scissor.?; ok && (bounds.minx < r.x || bounds.miny < r.y || bounds.maxx > r.x + r.w || bounds.maxy > r.y + r.h) {
@@ -1002,21 +1014,59 @@ layer_window :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Layer_Frame, si: Layer_St
 	// How far the effects move or spread a pixel; a pixel of the result
 	// depends only on what was drawn that close to it.
 	reach: Vec2
-	bounded := true
-	region := Bounds{0, 0, f32(cw), f32(ch)}
-	if f.has_filter {
-		fl, _ := layer_filter(ls, f.filter_slot)
-		reach, bounded = filter_reach(&fl, f.xform)
-		if rb, ok := filter_region_device(&fl, f.xform); ok {
-			region = rb
+	area := Bounds{0, 0, f32(cw), f32(ch)}
+	if f.filter_count <= 1 {
+		bounded := true
+		if f.filter_count == 1 {
+			fl, _ := layer_filter(ls, f.filter_slot)
+			reach, bounded = filter_reach(&fl, f.xform)
+			if rb, ok := filter_region_device(&fl, f.xform); ok {
+				area = rb
+			}
 		}
-	}
-	if f.blur_px > 0 {
-		reach += blur_reach({f.blur_px, f.blur_px}, LAYER_MAX_EXACT_SIGMA)
-	}
-	area := region
-	if bounded {
-		area = bounds_intersect(area, bounds_grow(drawn, reach))
+		if f.blur_px > 0 {
+			reach += blur_reach({f.blur_px, f.blur_px}, LAYER_MAX_EXACT_SIGMA)
+		}
+		if bounded {
+			area = bounds_intersect(area, bounds_grow(drawn, reach))
+		}
+	} else {
+		canvas_b := Bounds{0, 0, f32(cw), f32(ch)}
+		cur := drawn
+		cur_bounded := true
+		buf := EMPTY_BOUNDS
+		for k in 0 ..< f.filter_count {
+			fl, _ := layer_filter(ls, f.filter_slot + k)
+			r_k, b_k := filter_reach(&fl, f.xform)
+			reach += r_k
+			if b_k && cur_bounded {
+				if cur.minx <= cur.maxx && cur.miny <= cur.maxy {
+					cur = bounds_grow(cur, r_k)
+				}
+			} else {
+				cur = canvas_b
+				cur_bounded = false
+			}
+			if rb, ok := filter_region_device(&fl, f.xform); ok {
+				cur = bounds_intersect(cur, rb) if cur_bounded else rb
+				cur_bounded = true
+			}
+			if cur.minx < cur.maxx && cur.miny < cur.maxy {
+				buf = bounds_union(buf, cur)
+			} else {
+				cur = EMPTY_BOUNDS
+				cur_bounded = true
+			}
+		}
+		if cur.minx >= cur.maxx || cur.miny >= cur.maxy || buf.minx >= buf.maxx || buf.miny >= buf.maxy {
+			return {}, drawn, false
+		}
+		area = buf
+		if f.blur_px > 0 {
+			blur_r := blur_reach({f.blur_px, f.blur_px}, LAYER_MAX_EXACT_SIGMA)
+			reach += blur_r
+			area = bounds_grow(area, blur_r)
+		}
 	}
 	if k := state(c).clip; k != 0 {
 		// What it is pushed under cuts the composite: its cell (antialiased

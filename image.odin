@@ -227,6 +227,84 @@ color_matrix_luminance_to_alpha :: proc "contextless" () -> Color_Matrix {
 	return {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2125, 0.7154, 0.0721, 0, 0}}
 }
 
+// CSS filter `brightness(amount)` (Filter Effects 1 §13.1: linear scale on RGB).
+color_matrix_brightness :: proc "contextless" (amount: f32) -> Color_Matrix {
+	return {
+		{
+			amount, 0, 0, 0, 0,
+			0, amount, 0, 0, 0,
+			0, 0, amount, 0, 0,
+			0, 0, 0, 1, 0,
+		},
+	}
+}
+
+// CSS filter `contrast(amount)` (Filter Effects 1 §13.1: linear scale around 0.5).
+color_matrix_contrast :: proc "contextless" (amount: f32) -> Color_Matrix {
+	o := 0.5 * (1 - amount)
+	return {
+		{
+			amount, 0, 0, 0, o,
+			0, amount, 0, 0, o,
+			0, 0, amount, 0, o,
+			0, 0, 0, 1, 0,
+		},
+	}
+}
+
+// CSS filter `grayscale(amount)` (Filter Effects 1 §13.1 Rec. 709).
+color_matrix_grayscale :: proc "contextless" (amount: f32) -> Color_Matrix {
+	s := 1 - clamp(amount, 0, 1)
+	return {
+		{
+			0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s, 0, 0,
+			0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s, 0, 0,
+			0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s, 0, 0,
+			0, 0, 0, 1, 0,
+		},
+	}
+}
+
+// CSS filter `invert(amount)` (Filter Effects 1 §13.1).
+color_matrix_invert :: proc "contextless" (amount: f32) -> Color_Matrix {
+	a := clamp(amount, 0, 1)
+	k := 1 - 2 * a
+	return {
+		{
+			k, 0, 0, 0, a,
+			0, k, 0, 0, a,
+			0, 0, k, 0, a,
+			0, 0, 0, 1, 0,
+		},
+	}
+}
+
+// CSS filter `opacity(amount)` (Filter Effects 1 §13.1).
+color_matrix_opacity :: proc "contextless" (amount: f32) -> Color_Matrix {
+	a := clamp(amount, 0, 1)
+	return {
+		{
+			1, 0, 0, 0, 0,
+			0, 1, 0, 0, 0,
+			0, 0, 1, 0, 0,
+			0, 0, 0, a, 0,
+		},
+	}
+}
+
+// CSS filter `sepia(amount)` (Filter Effects 1 §13.1).
+color_matrix_sepia :: proc "contextless" (amount: f32) -> Color_Matrix {
+	s := 1 - clamp(amount, 0, 1)
+	return {
+		{
+			0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s, 0, 0,
+			0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s, 0, 0,
+			0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s, 0, 0,
+			0, 0, 0, 1, 0,
+		},
+	}
+}
+
 // Converts straight color between sRGB and linearRGB (SVG
 // color-interpolation-filters), keeping alpha.
 Color_Space_Convert :: struct {
