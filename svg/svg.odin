@@ -598,7 +598,7 @@ parse :: proc(data: []u8, opts: Parse_Options = {}, allocator := context.allocat
 	root := &p.x.elements[0]
 	root_style := initial_style()
 	st := compute_style(&p, 0, &root_style)
-	w, h, vb, has_vb := root_size(&p, &st, opts.viewport)
+	w, h, vb, has_vb, vb_disabled := root_size(&p, &st, opts.viewport)
 	doc.width, doc.height = w, h
 	append(&p.viewports, vg.Vec2{vb.w, vb.h} if has_vb else vg.Vec2{w, h})
 	root_xform := vg.TRANSFORM_IDENTITY
@@ -610,7 +610,9 @@ parse :: proc(data: []u8, opts: Parse_Options = {}, allocator := context.allocat
 	doc.nodes[n].transform = root_xform
 	node_effects(&p, n, 0, &st, true)
 	st.fill_decl, st.stroke_decl, st.visible_decl = false, false, false
-	convert_children(&p, 0, &st, n)
+	if !vb_disabled {
+		convert_children(&p, 0, &st, n)
+	}
 
 	finish(&p)
 	vg.budget_warn(&budget, &doc.warnings, p.sa)
@@ -804,12 +806,9 @@ parser_open :: proc(p: ^Parser, doc: ^Document, data: []u8, opts: Parse_Options,
 // `auto`, or percentage sizes resolve against the containing viewport per
 // SVG 2 CR Snapshot, 06 October 2026, §7.8, §8.3, and §8.9) and viewBox.
 @(private)
-root_size :: proc(p: ^Parser, st: ^Computed, vp: vg.Vec2 = {}) -> (w, h: f32, vb: vg.Rect, has_vb: bool) {
+root_size :: proc(p: ^Parser, st: ^Computed, vp: vg.Vec2 = {}) -> (w, h: f32, vb: vg.Rect, has_vb, vb_disabled: bool) {
 	root := &p.x.elements[0]
-	vb, has_vb = view_box(root)
-	if has_vb && (vb.w <= 0 || vb.h <= 0) {
-		has_vb = false
-	}
+	vb, has_vb, vb_disabled = view_box(root)
 	if vp.x > 0 && vp.y > 0 {
 		parse_side :: proc(e: ^xml.Element, name: string, vp_side, font_size: f32) -> f32 {
 			s, ok := attr(e, name)
@@ -1138,15 +1137,24 @@ percent_base :: proc(p: ^Parser, axis: int) -> f32 {
 	return math.sqrt((vp.x * vp.x + vp.y * vp.y) / 2)
 }
 
+// Parses `viewBox`. Per SVG 2 (CR Snapshot, 06 October 2026) §8.6, a negative
+// width or height is invalid (treated as omitted: ok=false, disabled=false),
+// while a zero width or height disables rendering (ok=false, disabled=true).
 @(private)
-view_box :: proc(e: ^xml.Element) -> (r: vg.Rect, ok: bool) {
+view_box :: proc(e: ^xml.Element) -> (r: vg.Rect, ok, disabled: bool) {
 	s := attr(e, "viewBox") or_return
 	sc := vg.Css_Scanner{s = s}
 	v: [4]f32
 	for i in 0 ..< 4 {
 		v[i] = vg.css_scan_number(&sc) or_return
 	}
-	return {v[0], v[1], v[2], v[3]}, true
+	if v[2] < 0 || v[3] < 0 {
+		return {}, false, false
+	}
+	if v[2] == 0 || v[3] == 0 {
+		return {v[0], v[1], v[2], v[3]}, false, true
+	}
+	return {v[0], v[1], v[2], v[3]}, true, false
 }
 
 @(private)
@@ -2342,8 +2350,8 @@ convert_viewport :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32, use_w,
 	if w <= 0 || h <= 0 {
 		return
 	}
-	vb, has_vb := view_box(e)
-	if has_vb && (vb.w <= 0 || vb.h <= 0) {
+	vb, has_vb, vb_disabled := view_box(e)
+	if vb_disabled {
 		return
 	}
 	t := vg.transform_translation(x, y)
@@ -2444,13 +2452,16 @@ convert_use :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32) {
 		if h < 0 {
 			h = attr_length(p, re, "height", 1, percent_base(p, 1), st.font_size)
 		}
-		vb, has_vb := view_box(re)
+		vb, has_vb, vb_disabled := view_box(re)
+		if vb_disabled {
+			return
+		}
 		sn := new_node(p, .Group, n)
 		if !node_effects(p, sn, ref, &sst) {
 			drop_node(p, sn)
 			return
 		}
-		if has_vb && vb.w > 0 && vb.h > 0 && w > 0 && h > 0 {
+		if has_vb && w > 0 && h > 0 {
 			vt := view_box_transform(vb, aspect(re), w, h)
 			p.doc.nodes[sn].transform = vt
 			if !sst.overflow_visible {
@@ -2901,7 +2912,10 @@ convert_svg_image :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32, data:
 	sub.budget, sub.depth = p.budget, p.depth
 	root_style := initial_style()
 	sst := compute_style(&sub, 0, &root_style)
-	sw, sh, vb, has_vb := root_size(&sub, &sst)
+	sw, sh, vb, has_vb, vb_disabled := root_size(&sub, &sst)
+	if vb_disabled {
+		return
+	}
 	w, h := img.w, img.h
 	switch {
 	case w <= 0 && h <= 0:
@@ -3827,12 +3841,16 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 		if s.rect.w <= 0 || s.rect.h <= 0 {
 			return -1
 		}
+		vb_disabled := false
 		for g in chain {
 			ge := &p.x.elements[g]
 			if local_name(ge.ident) != "pattern" {
 				continue
 			}
-			if vb, ok := view_box(ge); ok && vb.w > 0 && vb.h > 0 {
+			if vb, ok, dis := view_box(ge); dis {
+				vb_disabled = true
+				break
+			} else if ok {
 				s.view_box = vb
 				s.has_view_box = true
 				s.aspect = aspect(ge)
@@ -3867,7 +3885,9 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 		cst := pst if content_el == el else style_chain(p, content_el)
 		cst.fill_decl, cst.stroke_decl, cst.visible_decl = false, false, false
 		s.content = new_node(p, .Group, -1)
-		convert_children(p, content_el, &cst, s.content)
+		if !vb_disabled {
+			convert_children(p, content_el, &cst, s.content)
+		}
 		p.depth -= 1
 		p.in_clip = saved_clip
 	case:
@@ -4105,8 +4125,8 @@ marker_def :: proc(p: ^Parser, el: u32) -> i32 {
 	if w <= 0 || h <= 0 {
 		return -1
 	}
-	vb, has_vb := view_box(e)
-	if has_vb && (vb.w <= 0 || vb.h <= 0) {
+	vb, has_vb, vb_disabled := view_box(e)
+	if vb_disabled {
 		return -1
 	}
 	units := Marker_Units.Stroke_Width
@@ -4902,7 +4922,10 @@ fe_svg_image :: proc(p: ^Parser, ce: ^xml.Element, data: []u8) -> (Filter_Draw, 
 	sub.budget, sub.depth = p.budget, p.depth
 	root_style := initial_style()
 	sst := compute_style(&sub, 0, &root_style)
-	sw, sh, vb, has_vb := root_size(&sub, &sst)
+	sw, sh, vb, has_vb, vb_disabled := root_size(&sub, &sst)
+	if vb_disabled {
+		return {}, false
+	}
 	if !has_vb {
 		vb = {0, 0, sw, sh}
 	}

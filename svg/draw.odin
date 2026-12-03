@@ -1048,6 +1048,9 @@ paint :: proc(d: ^Draw, out: ^vg.Paint, sp: Paint, opacity: f32, ov: Maybe(vg.Co
 // returns an image paint covering or repeating it.
 @(private)
 pattern_paint :: proc(d: ^Draw, s: ^Server, bbox: vg.Rect, pt: vg.Transform2D) -> (vg.Paint, bool) {
+	if s.content < 0 || d.doc.nodes[s.content].first_child < 0 {
+		return {}, false
+	}
 	draw_bbox := d.pattern_bbox if d.has_pattern_bbox else bbox
 	d.has_pattern_bbox = false
 	if !vg.budget_take(&d.budget, .Svg_Effect_Passes) {

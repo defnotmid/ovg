@@ -2397,3 +2397,34 @@ test_svg_viewport_option :: proc(t: ^testing.T) {
 		testing.expect_value(t, px(&s, 37, 37), [4]u8{255, 255, 255, 255})
 	}
 }
+
+@(test)
+test_svg_zero_viewbox_disables_rendering :: proc(t: ^testing.T) {
+	cases := [?]string{
+		`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 0 80"><rect width="80" height="80" fill="red"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 0"><rect width="80" height="80" fill="red"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 0 0"><rect width="80" height="80" fill="red"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><svg width="80" height="80" viewBox="0 0 0 80"><rect width="80" height="80" fill="red"/></svg></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><symbol id="s" viewBox="0 0 0 80"><rect width="80" height="80" fill="red"/></symbol><use href="#s" width="80" height="80"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><defs><pattern id="p" viewBox="0 0 0 80" width="80" height="80" patternUnits="userSpaceOnUse"><rect width="80" height="80" fill="red"/></pattern></defs><rect width="80" height="80" fill="url(#p) red"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><defs><marker id="m" viewBox="0 0 0 10" markerWidth="20" markerHeight="20" markerUnits="userSpaceOnUse"><rect width="20" height="20" fill="red"/></marker></defs><path d="M 10,40 L 70,40" stroke="none" marker-start="url(#m)"/></svg>`,
+	}
+	for markup in cases {
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, markup)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		testing.expect_value(t, px(&s, 40, 40), [4]u8{255, 255, 255, 255})
+	}
+
+	// Negative viewBox is invalid (treated as not specified, content still draws).
+	{
+		s: Fx
+		defer fx_close(&s)
+		err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 -10 80"><rect width="80" height="80" fill="lime"/></svg>`)
+		testing.expect_value(t, err, Error.None)
+		fx_draw(&s)
+		testing.expect_value(t, px(&s, 40, 40), [4]u8{0, 255, 0, 255})
+	}
+}
