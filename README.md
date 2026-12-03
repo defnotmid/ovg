@@ -76,7 +76,7 @@ dev-2026-12, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image` ([oicut](https://github.com/defnotmid/oicut) v0.1.16), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.25), `deps:oplat/work` ([oplat](https://github.com/defnotmid/oplat) v0.1.15) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image` ([oicut](https://github.com/defnotmid/oicut) v0.1.18), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.25), `deps:oplat/work` ([oplat](https://github.com/defnotmid/oplat) v0.1.15) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.15); Vulkan 1.3 or Metal 3 at runtime |
 
@@ -86,7 +86,7 @@ dev-2026-12, as CI does, and needs nothing else:
 git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.6 https://github.com/defnotmid/oglyph
 git clone -b v0.1.5 https://github.com/defnotmid/ocurves
-git clone -b v0.1.16 https://github.com/defnotmid/oicut
+git clone -b v0.1.18 https://github.com/defnotmid/oicut
 git clone -b v0.1.25 https://github.com/defnotmid/oksl
 git clone -b v0.1.15 https://github.com/defnotmid/oplat   # for ovg/gpu and Software_Backend.pool
 ```
