@@ -1152,7 +1152,7 @@ test_svg_markers_spec :: proc(t: ^testing.T) {
 		<path d="M 10,50 L 40,50" stroke-width="3" marker-start="url(#sw)" marker-end="url(#sw)"/>
 		<!-- 0 instances when markerUnits=strokeWidth and stroke-width=0 -->
 		<path d="M 10,60 L 40,60" stroke-width="0" marker-start="url(#sw)" marker-end="url(#sw)"/>
-		<!-- 20..22: 180-deg reversal: (0 + pi)/2 = +pi/2 (ovg tie-break where spec is silent) -->
+		<!-- 20..22: 180-deg reversal: in - pi/2 (rotationally invariant) -->
 		<path d="M 0,0 L 10,0 L 0,0" class="cssm"/>
 		<!-- 23..26: angle units + overflow="inherit" under root <svg> (visible) -->
 		<path d="M 0,0 L 10,0" marker-start="url(#ang_turn)" marker-end="url(#ang_grad)"/>
@@ -1202,9 +1202,9 @@ test_svg_markers_spec :: proc(t: ^testing.T) {
 	expect_marker(t, inst[18], {10, 10}, {10, 50}, math.PI, 1.2, false)
 	expect_marker(t, inst[19], {10, 10}, {40, 50}, 0, 1.2, false)
 
-	// 180-deg reversal (ovg's choice: (0 + pi)/2 = pi/2)
+	// 180-deg reversal (in - pi/2 = out + pi/2)
 	expect_marker(t, inst[20], {}, {0, 0}, 0, 1)
-	expect_marker(t, inst[21], {}, {10, 0}, math.PI / 2, 1)
+	expect_marker(t, inst[21], {}, {10, 0}, -math.PI / 2, 1)
 	expect_marker(t, inst[22], {}, {0, 0}, math.PI, 1)
 
 	// Angle units (orient overrides auto; markerUnits=strokeWidth with default stroke-width=1; viewBox-less 3x3)
@@ -2514,4 +2514,26 @@ test_svg_radial_gradient_negative_fr :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, len(doc.servers), 1)
 	testing.expect_value(t, doc.servers[0].v[5], 0)
+}
+
+@(test)
+test_svg_marker_180_reversal_quadrants :: proc(t: ^testing.T) {
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<marker id="m" markerWidth="100" markerHeight="50" markerUnits="userSpaceOnUse" orient="auto" refX="50" refY="50">
+			<path d="M50,-5L105,50h-110z" fill="lime"/>
+		</marker>
+		<g marker-start="url(#m)">
+			<path d="M50,0v50z"/>
+			<path d="M100,50h-50z"/>
+			<path d="M50,100v-50z"/>
+			<path d="M0,50h50z"/>
+		</g>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	for pt in ([4][2]int{{50, 20}, {80, 50}, {50, 80}, {20, 50}}) {
+		testing.expect_value(t, px(&s, pt[0], pt[1]), [4]u8{0, 255, 0, 255})
+	}
 }

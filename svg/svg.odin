@@ -4204,18 +4204,12 @@ tangent_bisector :: proc(in_v, out_v: vg.Vec2, has_in, has_out: bool) -> f32 {
 	if linalg.length(sum) > 1e-5 {
 		return math.atan2(sum.y, sum.x)
 	}
-	// SVG 2 (paths.html 9.4) leaves 180-deg reversals unspecified ("a direction
-	// between the incoming and outgoing direction should be used"); average
-	// angles in [0, 2*pi) (matching resvg) as ovg's choice.
-	a_in := math.atan2(u.y, u.x)
-	a_out := math.atan2(v.y, v.x)
-	if a_in < 0 {
-		a_in += math.TAU
-	}
-	if a_out < 0 {
-		a_out += math.TAU
-	}
-	return (a_in + a_out) * 0.5
+	// 180-deg reversal (u == -v): SVG 2 §13.7.4 / §9.4 leave the side open
+	// ("a direction between the incoming and outgoing direction around the
+	// discontinuity should be used"); take the incoming normal in - pi/2
+	// (= out + pi/2), matching WPT markers-orient-002, Chromium 158 (Blink),
+	// and Zen (Gecko).
+	return math.atan2(-u.x, u.y)
 }
 
 @(private)
