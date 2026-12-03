@@ -1139,16 +1139,47 @@ draw_text :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip_
 			draw_outlines(c, font, glyphs, run.em, has_fill, has_stroke, &fill, &stroke, s.paint_order, &r.path)
 			continue
 		}
+		if font.colr != nil {
+			for g, k in glyphs {
+				gt, drawn := glyph_transform(text, run, pc, k)
+				if !drawn {
+					continue
+				}
+				vg.save(c)
+				vg.apply_transform(c, gt)
+				one := [1]vg.Positioned_Glyph{{g.glyph, 0, 0}}
+				draw_outlines(c, font, one[:], run.em, has_fill, has_stroke, &fill, &stroke, s.paint_order, &r.path)
+				vg.restore(c)
+			}
+			continue
+		}
+		// Keep glyph outlines in <text> user space so paint servers (gradients,
+		// patterns, context-paint) stay in <text> user space rather than rotating
+		// with each glyph (SVG 2 §11.9, §14.2.2.1, §13.2).
+		vg.path_reset(&r.path)
 		for g, k in glyphs {
 			gt, drawn := glyph_transform(text, run, pc, k)
 			if !drawn {
 				continue
 			}
-			vg.save(c)
-			vg.apply_transform(c, gt)
-			one := [1]vg.Positioned_Glyph{{g.glyph, 0, 0}}
-			draw_outlines(c, font, one[:], run.em, has_fill, has_stroke, &fill, &stroke, s.paint_order, &r.path)
-			vg.restore(c)
+			pt0 := len(r.path.pts)
+			vg.font_glyph_path(font, g.glyph, 0, 0, run.em, &r.path)
+			path_transform(&r.path, pt0, gt)
+		}
+		for layer in s.paint_order {
+			switch layer {
+			case .Fill:
+				if has_fill {
+					nz := fill
+					nz.fill_rule = .Non_Zero
+					vg.fill_path(c, &r.path, nz)
+				}
+			case .Stroke:
+				if has_stroke {
+					vg.stroke_path(c, &r.path, stroke)
+				}
+			case .Markers:
+			}
 		}
 	}
 }

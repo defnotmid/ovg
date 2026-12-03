@@ -2562,3 +2562,38 @@ test_svg_current_color_fallback_and_context :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 35, 10), [4]u8{0, 255, 0, 255})
 	testing.expect_value(t, px(&s, 55, 10), [4]u8{0, 255, 0, 255})
 }
+
+@(test)
+test_svg_rotated_text_gradient_userspace :: proc(t: ^testing.T) {
+	// Rotated glyphs must sample userSpaceOnUse paint in <text> user space:
+	// with rotate="90" at x=60, the glyph spans x > 50 (lime), whereas glyph-local
+	// x stays in [0, 10] (< 50, blue) if paint is wrongly rotated per glyph.
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<defs>
+			<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="100" y2="0">
+				<stop offset="0" stop-color="blue"/>
+				<stop offset="0.5" stop-color="blue"/>
+				<stop offset="0.5" stop-color="lime"/>
+				<stop offset="1" stop-color="lime"/>
+			</linearGradient>
+		</defs>
+		<text x="60" y="60" font-family="DejaVu Sans" font-size="28" rotate="90" fill="url(#g)">I</text>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	saw_lime := false
+	for y in 0 ..< 100 {
+		for x in 0 ..< 100 {
+			p := px(&s, x, y)
+			// White background has p[0] == p[2]; lime-over-white keeps p[2] == p[0];
+			// only the blue stop (x >= 50) yields p[2] > p[0].
+			testing.expect(t, int(p[2]) <= int(p[0]) + 4)
+			if p[1] > 200 && p[0] < 32 && p[2] < 32 {
+				saw_lime = true
+			}
+		}
+	}
+	testing.expect(t, saw_lime)
+}
