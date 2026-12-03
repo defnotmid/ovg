@@ -1,5 +1,6 @@
 package ovg
 
+import "core:math"
 import "core:slice"
 import "core:testing"
 
@@ -523,5 +524,166 @@ test_blend_pixel_matches_filter :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expectf(t, bad == 0, "%v: %d of %d pixels differ", mode, bad, N * N)
+	}
+}
+
+@(test)
+test_filter_user_space_transforms :: proc(t: ^testing.T) {
+	px_at :: proc(sw: ^Software_Backend, w, x, y: int) -> [4]u8 {
+		i := (y * w + x) * 4
+		return {sw.pixels[i], sw.pixels[i + 1], sw.pixels[i + 2], sw.pixels[i + 3]}
+	}
+	render :: proc(w, h: u32, xf: Transform2D, f: ^Filter, rect: Rect, color: Color, sw: ^Software_Backend) {
+		r: Renderer
+		renderer_init(&r, software_backend(sw))
+		defer renderer_destroy(&r)
+		c: Canvas
+		canvas_init(&c, renderer_target(&r))
+		defer canvas_destroy(&c)
+		set_size(&c, w, h)
+		clear_rect(&c, 0, 0, w, h, TRANSPARENT)
+		set_transform(&c, xf)
+		layer_push(&c, {filter = f})
+		p: Path
+		defer path_destroy(&p)
+		path_rect(&p, rect.x, rect.y, rect.w, rect.h)
+		fill_path(&c, &p, paint_color(color))
+		layer_pop(&c)
+		renderer_flush(&r, &c)
+	}
+
+	// Quarter turn (90 deg): horizontal blur std=(6, 0) blurs along device Y, not device X;
+	// offset dx=10 moves along +Y.
+	{
+		sw: Software_Backend
+		software_backend_init(&sw)
+		defer software_backend_destroy(&sw)
+		prims := [?]Filter_Primitive {
+			{op = .Offset, dx = 10, dy = 0},
+			{op = .Gaussian_Blur, std = {6, 0}},
+		}
+		f := Filter{primitives = prims[:], srgb = true}
+		xf := transform_multiply(transform_rotation(math.PI / 2), transform_translation(64, 32))
+		render(128, 128, xf, &f, {-10, -10, 20, 20}, {1, 0, 0, 1}, &sw)
+		// Source square at [-10,10]^2 shifted by dx=10 sits at x=[0,20], y=[-10,10] in user space ->
+		// after 90 deg rotation + translate(64,32): x=[54,74], y=[32,52]; X blur std maps to Y blur.
+		testing.expect(t, px_at(&sw, 128, 64, 28).a > 0, "quarter turn blurs along rotated X (+Y in device)")
+		testing.expect(t, px_at(&sw, 128, 64, 56).a > 0, "quarter turn blurs symmetric along +Y")
+		testing.expect_value(t, px_at(&sw, 128, 48, 42).a, 0)
+		testing.expect_value(t, px_at(&sw, 128, 80, 42).a, 0)
+	}
+
+	// Reflection scale(-1, 1): offset dx=12 moves in -X in device space.
+	{
+		sw: Software_Backend
+		software_backend_init(&sw)
+		defer software_backend_destroy(&sw)
+		prims := [?]Filter_Primitive{{op = .Offset, dx = 12, dy = 0}}
+		f := Filter{primitives = prims[:], srgb = true}
+		xf := transform_multiply(transform_scaling(-1, 1), transform_translation(64, 32))
+		render(128, 128, xf, &f, {0, 0, 10, 10}, {0, 1, 0, 1}, &sw)
+		// User [12,22] x [0,10] maps to device [42,52] x [32,42].
+		testing.expect_value(t, px_at(&sw, 128, 47, 37), [4]u8{0, 255, 0, 255})
+		testing.expect_value(t, px_at(&sw, 128, 59, 37).a, 0)
+	}
+
+	// Skew + region + intermediate offset (matches Filter Effects 1 user-space region clip).
+	{
+		sw: Software_Backend
+		software_backend_init(&sw)
+		defer software_backend_destroy(&sw)
+		prims := [?]Filter_Primitive {
+			{op = .Flood, color = {0, 0.5, 0, 1}, subregion = {60, 50, 30, 30}, has_subregion = true},
+			{op = .Flood, color = {1, 0, 0, 1}, subregion = {40, 90, 10, 10}, has_subregion = true},
+			{op = .Offset, dx = -40, dy = 0},
+			{op = .Offset, dx = 40, dy = 0},
+			{op = .Merge, merge_first = 0, merge_count = 2},
+		}
+		refs := [?]Filter_Ref{{kind = .Result, index = 0}, {kind = .Previous}}
+		f := Filter {
+			primitives = prims[:],
+			merge_refs = refs[:],
+			srgb       = true,
+			region     = {units = .User_Space_On_Use, x = 40, y = 40, w = 60, h = 60},
+		}
+		xf := transform_skew_x(math.PI / 4)
+		render(200, 200, xf, &f, {40, 40, 60, 60}, TRANSPARENT, &sw)
+		// Red at x=[40,50], shifted -40 to [0,10] gets clipped out by filter region [40,100],
+		// then shifted +40 back remains transparent. No red pixel should exist.
+		has_red := false
+		has_green := false
+		for i := 0; i < len(sw.pixels); i += 4 {
+			if sw.pixels[i] > sw.pixels[i + 1] {
+				has_red = true
+			}
+			if sw.pixels[i + 1] > 100 && sw.pixels[i] < 10 {
+				has_green = true
+			}
+		}
+		testing.expect(t, has_green, "green subregion flood visible")
+		testing.expect(t, !has_red, "red intermediate offset clipped by user-space region")
+	}
+
+	// Distant light under rotation: azimuth=0 in user space points along rotated +X.
+	{
+		sw: Software_Backend
+		software_backend_init(&sw)
+		defer software_backend_destroy(&sw)
+		prims := [?]Filter_Primitive {
+			{
+				op                = .Diffuse_Lighting,
+				color             = WHITE,
+				surface_scale     = 10,
+				light_constant    = 1,
+				specular_exponent = 1,
+				light             = {kind = .Distant, azimuth = 0, elevation = 30},
+			},
+		}
+		f := Filter{primitives = prims[:], srgb = true}
+		r: Renderer
+		renderer_init(&r, software_backend(&sw))
+		defer renderer_destroy(&r)
+		c: Canvas
+		canvas_init(&c, renderer_target(&r))
+		defer canvas_destroy(&c)
+		set_size(&c, 128, 128)
+		clear_rect(&c, 0, 0, 128, 128, TRANSPARENT)
+		xf := transform_multiply(transform_rotation(math.PI / 2), transform_translation(64, 64))
+		set_transform(&c, xf)
+		layer_push(&c, {filter = &f})
+		grad := paint_radial_gradient(0, 0, 0, 30, WHITE, {0, 0, 0, 0})
+		p: Path
+		defer path_destroy(&p)
+		path_circle(&p, 0, 0, 30)
+		fill_path(&c, &p, grad)
+		layer_pop(&c)
+		renderer_flush(&r, &c)
+		// User +X maps to device +Y, so the gradient slope facing azimuth=0 (+X in user space)
+		// makes device (64, 64+15) brighter than (64, 64-15), while symmetric along X.
+		top := px_at(&sw, 128, 64, 49)
+		bot := px_at(&sw, 128, 64, 79)
+		testing.expectf(t, bot.r > top.r + 30, "rotated distant light illuminates rotated +X (+Y device): bot=%v top=%v", bot, top)
+
+		// Scaling a rotated layer by 2x preserves user-space surfaceScale brightness.
+		sw2: Software_Backend
+		software_backend_init(&sw2)
+		defer software_backend_destroy(&sw2)
+		r2: Renderer
+		renderer_init(&r2, software_backend(&sw2))
+		defer renderer_destroy(&r2)
+		c2: Canvas
+		canvas_init(&c2, renderer_target(&r2))
+		defer canvas_destroy(&c2)
+		set_size(&c2, 256, 256)
+		clear_rect(&c2, 0, 0, 256, 256, TRANSPARENT)
+		xf2 := transform_multiply(transform_multiply(transform_rotation(math.PI / 2), transform_scaling(2, 2)), transform_translation(128, 128))
+		set_transform(&c2, xf2)
+		layer_push(&c2, {filter = &f})
+		fill_path(&c2, &p, grad)
+		layer_pop(&c2)
+		renderer_flush(&r2, &c2)
+		top2 := px_at(&sw2, 256, 128, 98)
+		bot2 := px_at(&sw2, 256, 128, 158)
+		testing.expectf(t, abs(int(bot2.r) - int(bot.r)) <= 4 && abs(int(top2.r) - int(top.r)) <= 4, "2x rotated lighting matches 1x brightness: 1x=(%d,%d) 2x=(%d,%d)", top.r, bot.r, top2.r, bot2.r)
 	}
 }

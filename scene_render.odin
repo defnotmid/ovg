@@ -962,10 +962,29 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			save(c)
 			reset_transform(c)
 			reset_scissor(c)
-			x0, y0 := max(v.rect[0], 0), max(v.rect[1], 0)
-			x1, y1 := v.rect[2], v.rect[3]
-			if x1 > x0 && y1 > y0 {
-				rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), scene_color(v.color))
+			if r.base == TRANSFORM_IDENTITY {
+				x0, y0 := max(v.rect[0], 0), max(v.rect[1], 0)
+				x1, y1 := v.rect[2], v.rect[3]
+				if x1 > x0 && y1 > y0 {
+					rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), scene_color(v.color))
+				}
+			} else {
+				x0, y0, x1, y1 := f32(v.rect[0]), f32(v.rect[1]), f32(v.rect[2]), f32(v.rect[3])
+				if x1 > x0 && y1 > y0 {
+					path_reset(&r.path)
+					for q, idx in ([4]Vec2{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}) {
+						p := transform_point(r.base, q.x, q.y)
+						if idx == 0 {
+							path_move_to(&r.path, p.x, p.y)
+						} else {
+							path_line_to(&r.path, p.x, p.y)
+						}
+					}
+					path_close(&r.path)
+					set_global_alpha(c, 1)
+					set_composite_operation(c, .Copy)
+					fill_path_row(c, &r.path, false, color_row(c, scene_color(v.color)))
+				}
 			}
 			restore(c)
 		case Clip_Push:
@@ -973,7 +992,26 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 			case Clip_Rect:
 				save(c)
 				reset_transform(c)
-				intersect_scissor(c, f32(cl[0]), f32(cl[1]), f32(cl[2] - cl[0]), f32(cl[3] - cl[1]))
+				if r.base == TRANSFORM_IDENTITY {
+					intersect_scissor(c, f32(cl[0]), f32(cl[1]), f32(cl[2] - cl[0]), f32(cl[3] - cl[1]))
+				} else if filter_xform_axis_aligned(r.base) {
+					p0 := transform_point(r.base, f32(cl[0]), f32(cl[1]))
+					p1 := transform_point(r.base, f32(cl[2]), f32(cl[3]))
+					intersect_scissor(c, p0.x, p0.y, p1.x - p0.x, p1.y - p0.y)
+				} else {
+					path_reset(&r.clip)
+					x0, y0, x1, y1 := f32(cl[0]), f32(cl[1]), f32(cl[2]), f32(cl[3])
+					for q, idx in ([4]Vec2{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}) {
+						p := transform_point(r.base, q.x, q.y)
+						if idx == 0 {
+							path_move_to(&r.clip, p.x, p.y)
+						} else {
+							path_line_to(&r.clip, p.x, p.y)
+						}
+					}
+					path_close(&r.clip)
+					rec_clip_path(c, &r.clip, .Non_Zero)
+				}
 				append(&r.pushed_layer, false)
 			case Clip_Path:
 				// A clip is coverage each draw takes (clip_path), no layer.
@@ -1018,6 +1056,24 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 				scene_group(r, c, ls, s, v, {k + 1, pop_at - k - 1})
 				k = pop_at
 				continue
+			}
+			if v.filter != 0 {
+				xform := scene_xf(r, s, v.transform)
+				f := s.filters[v.filter - 1]
+				fl_chk := Filter{primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count]}
+				if !filter_xform_axis_aligned(xform) && (!filter_xform_similarity(xform) || !filter_device_ok(&fl_chk)) {
+					pop_at := scene_matching_pop(s, k)
+					inner := Range{k + 1, pop_at - k - 1}
+					if v.blend.op != .Source_Over {
+						scene_bounded_begin(r, c, ls)
+					}
+					scene_filtered_layer(r, c, ls, s, v, inner, xform)
+					if v.blend.op != .Source_Over {
+						scene_bounded_end(r, c, ls, v.blend.op)
+					}
+					k = pop_at
+					continue
+				}
 			}
 			if v.blend.op != .Source_Over {
 				scene_bounded_begin(r, c, ls)
@@ -2307,6 +2363,328 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s:
 	if made {
 		layer_image_release(ls, img)
 	}
+}
+
+@(private = "file")
+FILTER_MAX_DIM :: u32(8192)
+
+@(private = "file")
+scene_bounds_xform :: proc "contextless" (b: Bounds, t: Transform2D) -> Bounds {
+	if b.minx > b.maxx || b.miny > b.maxy {
+		return EMPTY_BOUNDS
+	}
+	out := EMPTY_BOUNDS
+	for q in ([4]Vec2{{b.minx, b.miny}, {b.maxx, b.miny}, {b.minx, b.maxy}, {b.maxx, b.maxy}}) {
+		p := transform_point(t, q.x, q.y)
+		out = {min(out.minx, p.x), min(out.miny, p.y), max(out.maxx, p.x), max(out.maxy, p.y)}
+	}
+	return out
+}
+
+// Conservative user-space bounds (under `to_user`) of what `rg` draws; false if
+// any nested filtered layer is unbounded without a filter region.
+@(private = "file")
+scene_range_user_bounds :: proc(r: ^Scene_Renderer, s: ^Scene, rg: Range, to_user: Transform2D) -> (b: Bounds, bounded: bool) {
+	path_box :: proc "contextless" (s: ^Scene, id: Path_Id, t: Transform2D) -> (Bounds, Transform2D) {
+		sp := s.paths[id - 1]
+		if sp.shape != nil {
+			return sp.shape.bounds, transform_multiply(shape_local(sp.shape), t)
+		}
+		return sp.bounds, t
+	}
+	b = EMPTY_BOUNDS
+	for k := rg.start; k < rg.start + rg.count; k += 1 {
+		switch v in s.draws[k] {
+		case Scene_Fill:
+			if v.look.opacity <= 0 {
+				continue
+			}
+			t := transform_multiply(s.transforms[v.transform - 1], to_user)
+			pb, pt := path_box(s, v.path, t)
+			fb := scene_bounds_xform(pb, pt)
+			if v.edge.kind == .Smooth {
+				min_scale := max(min(math.hypot(t[0], t[1]), math.hypot(t[2], t[3])), f32(1e-3))
+				pad := (v.edge.feather * 3 + 1) / min_scale
+				fb = bounds_grow_f(fb, pad)
+			}
+			b = bounds_union(b, fb)
+		case Scene_Stroke:
+			if v.look.opacity <= 0 {
+				continue
+			}
+			t := transform_multiply(s.transforms[v.transform - 1], to_user)
+			st := s.strokes[v.style - 1]
+			pb, pt := path_box(s, v.path, t)
+			if pb.minx > pb.maxx || pb.miny > pb.maxy {
+				continue
+			}
+			if st.hairline {
+				fb := scene_bounds_xform(pb, pt)
+				min_scale := max(min(math.hypot(t[0], t[1]), math.hypot(t[2], t[3])), f32(1e-3))
+				b = bounds_union(b, bounds_grow_f(fb, (st.width * 0.5 + 1) / min_scale))
+			} else {
+				reach := st.width * 0.5 * max(st.miter_limit, 1)
+				b = bounds_union(b, scene_bounds_xform(bounds_grow_f(pb, reach), pt))
+			}
+		case Scene_Glyphs:
+			if v.opacity <= 0 {
+				continue
+			}
+			run := s.runs[v.run - 1]
+			rt := transform_multiply(s.transforms[run.transform - 1], to_user)
+			stroke_reach: f32
+			if v.stroke != 0 {
+				st := s.strokes[v.stroke - 1]
+				stroke_reach = st.width * 0.5 * max(st.miter_limit, 1)
+			}
+			for gl in s.glyphs[run.glyphs.start:][:run.glyphs.count] {
+				gt := s.transforms[gl.transform - 1]
+				if v.stroke != 0 {
+					pb, pt := path_box(s, gl.path, gt)
+					b = bounds_union(b, scene_bounds_xform(bounds_grow_f(scene_bounds_xform(pb, pt), stroke_reach), rt))
+				} else {
+					pb, pt := path_box(s, gl.path, transform_multiply(gt, rt))
+					b = bounds_union(b, scene_bounds_xform(pb, pt))
+				}
+			}
+		case Scene_Markers:
+			if v.look.opacity <= 0 {
+				continue
+			}
+			t := transform_multiply(s.transforms[v.transform - 1], to_user)
+			reach := v.radius + v.outline
+			pad := Vec2{reach * (abs(t[0]) + abs(t[2])), reach * (abs(t[1]) + abs(t[3]))}
+			for q in s.points[v.points.start:][:v.points.count] {
+				p := transform_point(t, q.x, q.y)
+				b = bounds_union(b, {p.x - pad.x, p.y - pad.y, p.x + pad.x, p.y + pad.y})
+			}
+		case Scene_Clear:
+			if v.color[3] > 0 {
+				b = bounds_union(b, scene_bounds_xform({f32(v.rect[0]), f32(v.rect[1]), f32(v.rect[2]), f32(v.rect[3])}, to_user))
+			}
+		case Layer_Push:
+			pop_at := scene_matching_pop(s, k)
+			if v.opacity <= 0 {
+				k = pop_at
+				continue
+			}
+			ib, ib_ok := scene_range_user_bounds(r, s, {k + 1, pop_at - k - 1}, to_user)
+			if !ib_ok {
+				return EMPTY_BOUNDS, false
+			}
+			if v.filter != 0 || v.blur != 0 {
+				nt := transform_multiply(s.transforms[v.transform - 1], to_user) if v.transform != 0 else to_user
+				if v.filter != 0 {
+					f := s.filters[v.filter - 1]
+					nf := Filter {
+						primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
+						merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
+						srgb       = f.srgb,
+						region     = f.region,
+						values     = s.filter_values[f.values.start:][:f.values.count],
+					}
+					nr, n_bounded := filter_reach(&nf, TRANSFORM_IDENTITY)
+					if !n_bounded {
+						if rr, has_rr := filter_region_rect(nf.region); has_rr {
+							ib = scene_bounds_xform({rr.x, rr.y, rr.x + rr.w, rr.y + rr.h}, nt)
+						} else {
+							return EMPTY_BOUNDS, false
+						}
+					} else {
+						pad := Vec2{nr.x * abs(nt[0]) + nr.y * abs(nt[2]), nr.x * abs(nt[1]) + nr.y * abs(nt[3])}
+						ib = bounds_grow(ib, pad)
+						if rr, has_rr := filter_region_rect(nf.region); has_rr {
+							ib = bounds_intersect(ib, scene_bounds_xform({rr.x, rr.y, rr.x + rr.w, rr.y + rr.h}, nt))
+						}
+					}
+				}
+				if v.blur != 0 {
+					br := blur_reach({v.blur, v.blur}, LAYER_MAX_EXACT_SIGMA)
+					pad := Vec2{br.x * abs(nt[0]) + br.y * abs(nt[2]), br.x * abs(nt[1]) + br.y * abs(nt[3])}
+					ib = bounds_grow(ib, pad)
+				}
+			}
+			b = bounds_union(b, ib)
+			k = pop_at
+		case Clip_Push, Clip_Pop, Layer_Pop, Scene_Program, Scene_External, Scene_Image_Filter, Target_Push, Target_Pop, Scene_Backdrop_Blur:
+		}
+	}
+	return b, true
+}
+
+// Evaluates a filtered layer whose transform `xform` rotates, skews, or flips
+// in an axis-aligned buffer in the layer's own user space: draws record straight
+// into that buffer with `r.base`, filter primitives and region/subregion clips
+// run there in plain user units, and the result composites back through `xform`
+// once with area sampling (`supersample = true`).
+@(private = "file")
+scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, v: Layer_Push, inner: Range, xform: Transform2D) {
+	if transform_singular(xform) {
+		return
+	}
+	f := s.filters[v.filter - 1]
+	images := make([]Image_Id, f.images.count, context.temp_allocator)
+	for img, i in s.filter_images[f.images.start:][:f.images.count] {
+		images[i] = r.images[img - 1]
+	}
+	fl := Filter {
+		primitives = s.filter_primitives[f.primitives.start:][:f.primitives.count],
+		merge_refs = s.filter_refs[f.refs.start:][:f.refs.count],
+		srgb       = f.srgb,
+		region     = f.region,
+		values     = s.filter_values[f.values.start:][:f.values.count],
+		images     = images,
+	}
+	buf_scale := filter_buffer_scale(xform)
+	vis_outer := Bounds{0, 0, f32(ls.width), f32(ls.height)}
+	if k := state(c).clip; k != 0 {
+		cr := c.clips[k - 1].cell
+		vis_outer = bounds_intersect(vis_outer, {f32(cr[0]), f32(cr[1]), f32(cr[2]), f32(cr[3])})
+	}
+	if sr, has_sc := scissor_pixels(state(c).scissor).?; has_sc {
+		vis_outer = bounds_intersect(vis_outer, {sr.x, sr.y, sr.x + sr.w, sr.y + sr.h})
+	}
+	if vis_outer.minx >= vis_outer.maxx || vis_outer.miny >= vis_outer.maxy {
+		return
+	}
+	if v.blur > 0 {
+		bp := v.blur * transform_average_scale(xform)
+		vis_outer = bounds_grow(vis_outer, blur_reach({bp, bp}, LAYER_MAX_EXACT_SIGMA))
+	}
+	vis_user := scene_bounds_xform(vis_outer, transform_inverse(xform))
+	reg_rect, has_region := filter_region_rect(fl.region)
+	if has_region && (reg_rect.w <= 0 || reg_rect.h <= 0) {
+		return
+	}
+	reg_bounds := Bounds{reg_rect.x, reg_rect.y, reg_rect.x + reg_rect.w, reg_rect.y + reg_rect.h}
+	reach_px, bounded := filter_reach(&fl, transform_scaling(buf_scale, buf_scale))
+	user_reach := reach_px / buf_scale
+	pad := Vec2{1 / buf_scale, 1 / buf_scale}
+	has_tile := filter_has_tile(&fl)
+	to_user := transform_inverse(s.transforms[v.transform - 1])
+	vis_need := bounds_grow(vis_user, user_reach + pad)
+	area: Bounds
+	if bounded {
+		drawn_user, drawn_bounded := scene_range_user_bounds(r, s, inner, to_user)
+		if drawn_bounded {
+			if drawn_user.minx > drawn_user.maxx || drawn_user.miny > drawn_user.maxy {
+				return
+			}
+			area = bounds_grow(drawn_user, user_reach + pad)
+		} else {
+			area = vis_need
+		}
+		if has_region {
+			area = bounds_intersect(area, bounds_grow(reg_bounds, pad))
+		}
+		if !has_tile {
+			area = bounds_intersect(area, vis_need)
+		}
+	} else {
+		if has_region {
+			area = bounds_grow(reg_bounds, pad)
+			if !has_tile {
+				area = bounds_intersect(area, vis_need)
+			}
+		} else {
+			area = vis_need
+		}
+	}
+	if area.minx >= area.maxx || area.miny >= area.maxy {
+		return
+	}
+	if max_span := max((area.maxx - area.minx) * buf_scale, (area.maxy - area.miny) * buf_scale); max_span > f32(FILTER_MAX_DIM) {
+		buf_scale *= f32(FILTER_MAX_DIM) / max_span
+	}
+	raw_bw := u32(max(math.ceil((area.maxx - area.minx) * buf_scale), 1))
+	raw_bh := u32(max(math.ceil((area.maxy - area.miny) * buf_scale), 1))
+	bw, bh := layer_bucket(raw_bw, FILTER_MAX_DIM), layer_bucket(raw_bh, FILTER_MAX_DIM)
+	buf_xform := Transform2D{buf_scale, 0, 0, buf_scale, -area.minx * buf_scale, -area.miny * buf_scale}
+
+	content := layer_acquire(ls, c, bw, bh)
+	layer_offscreen_into(ls, c, content, bw, bh, ls.format, keep = false)
+	save(c)
+	reset_transform(c)
+	reset_scissor(c)
+	set_global_alpha(c, 1)
+	set_composite_operation(c, .Source_Over)
+	old_base, old_cells := r.base, r.cells
+	r.base = transform_multiply(to_user, buf_xform)
+	r.cells += 1
+	mode := scene_mode_begin(r)
+	scene_record_range(r, c, ls, s, inner)
+	scene_mode_end(r, mode)
+	r.cells = old_cells
+	r.base = old_base
+	restore(c)
+	layer_offscreen_end(ls, c)
+
+	outer_w, outer_h, outer_win := ls.width, ls.height, ls.window
+	ls.width, ls.height = bw, bh
+	ls.window = {0, 0, bw, bh}
+	save(c)
+	set_global_alpha(c, 1)
+	set_composite_operation(c, .Source_Over)
+	reset_scissor(c)
+	filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
+	content = apply_filter(ls, c, &fl, content, buf_xform, user_space = true)
+	filter_region_clip(ls, c, &fl, buf_xform, content, user_space = true)
+	restore(c)
+	ls.width, ls.height, ls.window = outer_w, outer_h, outer_win
+
+	inv_s := 1 / buf_scale
+	buf_to_user := Transform2D{inv_s, 0, 0, inv_s, area.minx, area.miny}
+	buf_to_outer := transform_multiply(buf_to_user, xform)
+	quad := Rect{area.minx, area.miny, f32(raw_bw) * inv_s, f32(raw_bh) * inv_s}
+	if quad.w <= 0 || quad.h <= 0 {
+		layer_release(ls, content)
+		return
+	}
+	blend_mode := scene_mode(r, v.blend.mode)
+	needs_layer := v.blur != 0 || v.mask != 0 || blend_mode != .Normal
+	if !needs_layer {
+		p := params_image(&c.images, content, {}, {f32(bw), f32(bh)}, 0, {1, 1, 1, v.opacity}, buf_to_outer, supersample = true)
+		params_image_read(c, &p)
+		row := Paint_Row{add_paint(c, p), content, true}
+		save(c)
+		state(c).motion = {}
+		set_global_alpha(c, 1)
+		set_composite_operation(c, .Source_Over)
+		set_transform(c, xform)
+		path_reset(&ls.scratch)
+		path_rect(&ls.scratch, quad.x, quad.y, quad.w, quad.h)
+		fill_path_row(c, &ls.scratch, true, row)
+		restore(c)
+	} else {
+		save(c)
+		if v.blur != 0 {
+			set_transform(c, xform)
+		}
+		params := Layer_Params{opacity = v.opacity, blur = v.blur, blend = blend_mode}
+		scene_mask_params(s, v.mask, &params)
+		img, made := scene_mask_ready(r, c, ls, s, v.mask)
+		rec_layer_push(ls, c, params)
+		p := params_image(&c.images, content, {}, {f32(bw), f32(bh)}, 0, {1, 1, 1, 1}, buf_to_outer, supersample = true)
+		params_image_read(c, &p)
+		row := Paint_Row{add_paint(c, p), content, true}
+		save(c)
+		set_global_alpha(c, 1)
+		set_composite_operation(c, .Source_Over)
+		set_transform(c, xform)
+		path_reset(&ls.scratch)
+		path_rect(&ls.scratch, quad.x, quad.y, quad.w, quad.h)
+		fill_path_row(c, &ls.scratch, true, row)
+		restore(c)
+		if v.mask != 0 {
+			scene_record_mask(r, c, ls, s, v.mask, img)
+		}
+		rec_layer_pop(ls, c)
+		restore(c)
+		if made {
+			layer_image_release(ls, img)
+		}
+	}
+	layer_release(ls, content)
 }
 
 @(private = "file")

@@ -168,8 +168,8 @@ Filter_Units :: enum u8 {
 
 // The SVG filter region: a rectangle in the layer's user space (the
 // transform at `layer_push`) outside which the filter sees and makes
-// nothing. On the device it covers the whole pixels of its bounding box:
-// the left/top edge floored, the width/height rounded up (as resvg).
+// nothing. On an unrotated target it covers the whole pixels of its
+// bounding rectangle: the left/top edge floored, the width/height rounded up.
 Filter_Region :: struct {
 	units:      Filter_Units,
 	x, y, w, h: f32,
@@ -208,25 +208,91 @@ filter_region_rect :: proc "contextless" (r: Filter_Region) -> (rect: Rect, ok: 
 	return rect, true
 }
 
-// The region's device-space bounds under `xform`, snapped to pixels.
+// Whether `t` is axis-aligned with positive scaling (no rotation, skew,
+// quarter turns, or flips), so the filter runs directly on the target grid.
 @(private)
-filter_region_device :: proc "contextless" (f: ^Filter, xform: Transform2D) -> (b: Bounds, ok: bool) {
-	r := filter_region_rect(f.region) or_return
-	return filter_rect_device(r, xform), true
+filter_xform_axis_aligned :: proc "contextless" (t: Transform2D) -> bool {
+	return t[0] > 0 && t[3] > 0 && abs(t[1]) <= 1e-4 * t[0] && abs(t[2]) <= 1e-4 * t[3]
+}
+
+// Whether `t` is a similarity transform (rotation, uniform scale, and/or flip):
+// orthogonal columns of equal non-zero length.
+@(private)
+filter_xform_similarity :: proc "contextless" (t: Transform2D) -> bool {
+	su := math.hypot(t[0], t[1])
+	sv := math.hypot(t[2], t[3])
+	return su > 1e-6 && sv > 1e-6 && abs(su - sv) <= 1e-4 * max(su, sv) && abs(t[0] * t[2] + t[1] * t[3]) <= 1e-4 * su * sv
+}
+
+// Whether every primitive in `f` produces the same result directly on the
+// device pixel grid under any similarity transform as in user space (all
+// directional/anisotropic ops go through `scene_filtered_layer`).
+@(private)
+filter_device_ok :: proc "contextless" (f: ^Filter) -> bool {
+	for &p in f.primitives {
+		switch p.op {
+		case .Gaussian_Blur, .Drop_Shadow, .Bloom:
+			if abs(p.std.x - p.std.y) > 1e-4 * max(abs(p.std.x), abs(p.std.y), 1) {
+				return false
+			}
+		case .Offset, .Flood, .Merge, .Composite, .Blend, .Color_Matrix, .Component_Transfer, .Image:
+		case .Morphology, .Turbulence, .Diffuse_Lighting, .Specular_Lighting, .Tile, .Displacement_Map, .Convolve_Matrix:
+			return false
+		}
+	}
+	return true
+}
+
+// Largest singular value of `t`'s linear part: pixels per user unit for an
+// isotropic user-space filter buffer so a buffer pixel maps to at most one
+// target pixel in every direction.
+@(private)
+filter_buffer_scale :: proc "contextless" (t: Transform2D) -> f32 {
+	s1 := t[0] * t[0] + t[1] * t[1]
+	s2 := t[2] * t[2] + t[3] * t[3]
+	dot := t[0] * t[2] + t[1] * t[3]
+	return math.sqrt(0.5 * (s1 + s2 + math.hypot(s1 - s2, 2 * dot)))
 }
 
 @(private)
-filter_rect_device :: proc "contextless" (r: Rect, xform: Transform2D) -> (b: Bounds) {
+filter_has_tile :: proc "contextless" (f: ^Filter) -> bool {
+	for &p in f.primitives {
+		if p.op == .Tile {
+			return true
+		}
+	}
+	return false
+}
+
+// The region's device-space bounding box under `xform`, snapped outward to pixels.
+@(private)
+filter_region_device :: proc "contextless" (f: ^Filter, xform: Transform2D, user_space := false) -> (b: Bounds, ok: bool) {
+	r := filter_region_rect(f.region) or_return
+	return filter_rect_device(r, xform, user_space), true
+}
+
+@(private)
+filter_rect_device :: proc "contextless" (r: Rect, xform: Transform2D, user_space := false) -> (b: Bounds) {
 	if r.w <= 0 || r.h <= 0 {
 		return {}
 	}
-	b = {1e30, 1e30, -1e30, -1e30}
-	for corner in ([4]Vec2{{r.x, r.y}, {r.x + r.w, r.y}, {r.x, r.y + r.h}, {r.x + r.w, r.y + r.h}}) {
-		p := transform_point(xform, corner.x, corner.y)
-		b = {min(b.minx, p.x), min(b.miny, p.y), max(b.maxx, p.x), max(b.maxy, p.y)}
+	if filter_xform_axis_aligned(xform) {
+		minx := r.x * xform[0] + xform[4]
+		miny := r.y * xform[3] + xform[5]
+		maxx := (r.x + r.w) * xform[0] + xform[4]
+		maxy := (r.y + r.h) * xform[3] + xform[5]
+		x0, y0 := math.floor(minx), math.floor(miny)
+		if user_space {
+			return {x0, y0, math.ceil(maxx), math.ceil(maxy)}
+		}
+		return {x0, y0, x0 + math.ceil(maxx - minx), y0 + math.ceil(maxy - miny)}
 	}
-	x0, y0 := math.floor(b.minx), math.floor(b.miny)
-	return {x0, y0, x0 + math.ceil(b.maxx - b.minx), y0 + math.ceil(b.maxy - b.miny)}
+	b = EMPTY_BOUNDS
+	for q in ([4]Vec2{{r.x, r.y}, {r.x + r.w, r.y}, {r.x + r.w, r.y + r.h}, {r.x, r.y + r.h}}) {
+		pt := transform_point(xform, q.x, q.y)
+		b = {min(b.minx, pt.x), min(b.miny, pt.y), max(b.maxx, pt.x), max(b.maxy, pt.y)}
+	}
+	return {math.floor(b.minx), math.floor(b.miny), math.ceil(b.maxx), math.ceil(b.maxy)}
 }
 
 @(private = "file")
@@ -239,9 +305,11 @@ merge_refs_of :: proc "contextless" (f: ^Filter, p: Filter_Primitive) -> []Filte
 }
 
 // Applies `f` to `source` (released) and returns the filtered layer.
-// `xform` is the canvas transform the lengths are measured in.
+// `xform` is the transform the lengths are measured in; `user_space` selects
+// isotropic user-space buffer semantics (covering `ceil(max)` bounds and
+// user-space `surface_scale` in lighting).
 @(private)
-apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id, xform: Transform2D) -> Image_Id {
+apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id, xform: Transform2D, user_space := false) -> Image_Id {
 	n_prims := len(f.primitives)
 	if n_prims == 0 {
 		return source
@@ -255,13 +323,13 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 	}
 	w, h := ls.window.w, ls.window.h
 	win := ls.window
-	// Per-axis scale (resvg's Transform::get_scale).
-	axis_scale := Vec2{math.hypot(xform[0], xform[2]), math.hypot(xform[1], xform[3])}
+	// Per-axis scale for `xform` (positive axis-aligned or uniform similarity scale).
+	axis_scale := Vec2{xform[0], xform[3]} if filter_xform_axis_aligned(xform) else Vec2{math.hypot(xform[0], xform[1]), math.hypot(xform[2], xform[3])}
 	// The filter region on the canvas (device pixels) and in the window:
 	// the edge the neighbourhood filters see.
 	canvas_b := Bounds{0, 0, f32(ls.width), f32(ls.height)}
 	region_b := canvas_b
-	if rb, ok := filter_region_device(f, xform); ok {
+	if rb, ok := filter_region_device(f, xform, user_space); ok {
 		region_b = bounds_intersect(rb, canvas_b)
 	}
 	wx, wy := f32(win.x), f32(win.y)
@@ -421,7 +489,7 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 		case .Turbulence:
 			filter_turbulence(ls, c, &p, out, xform, axis_scale, region_b)
 		case .Diffuse_Lighting, .Specular_Lighting:
-			rec_filter_image(c, out, filter_lighting(&p, xform, win, valid), in1)
+			rec_filter_image(c, out, filter_lighting(&p, xform, win, valid, user_space), in1)
 		case .Tile:
 			t := ref_rect(p.in1, i, rects, region_b)
 			rec_filter_image(c, out, Tile{{t.minx - wx, t.miny - wy, t.maxx - t.minx, t.maxy - t.miny}}, in1)
@@ -445,14 +513,14 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 			// feOffset takes its input's subregion (as resvg).
 			rects[i] = ref_rect(p.in1, i, rects, region_b)
 		} else if p.has_subregion {
-			rects[i] = bounds_intersect(filter_rect_device(p.subregion, xform), canvas_b)
+			rects[i] = bounds_intersect(filter_rect_device(p.subregion, xform, user_space), canvas_b)
 		}
 		// Each result is cut to its subregion, by default the region (so
 		// a blur after an offset fades at the region's edge).
 		if p.has_subregion {
-			filter_rect_clip(ls, c, p.subregion, xform, out)
+			filter_rect_clip(ls, c, p.subregion, xform, out, user_space)
 		} else {
-			filter_region_clip(ls, c, f, xform, out)
+			filter_region_clip(ls, c, f, xform, out, user_space)
 		}
 		results[i] = out
 		for r in 0 ..= i {
@@ -549,15 +617,17 @@ filter_draw_image :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, p: ^Filter_P
 }
 
 // The lighting filter of a lighting primitive: light positions in window
-// pixels (z scaled as resvg's transform_light_source).
+// pixels; in the isotropic user-space buffer (`user_space = true`,
+// `xform[0] == xform[3] == s`), both light `z` and `surface_scale` scale by `s`
+// so 3D surface normals and light vectors stay in Filter Effects 1 user units.
 @(private = "file")
-filter_lighting :: proc(p: ^Filter_Primitive, xform: Transform2D, win: Layer_Window, valid: [4]f32) -> Lighting {
+filter_lighting :: proc(p: ^Filter_Primitive, xform: Transform2D, win: Layer_Window, valid: [4]f32, user_space := false) -> Lighting {
 	lt := p.light
 	l := Lighting {
 		specular          = p.op == .Specular_Lighting,
 		light             = lt.kind,
 		color             = {p.color.r, p.color.g, p.color.b},
-		surface_scale     = p.surface_scale,
+		surface_scale     = p.surface_scale * xform[0] if user_space else p.surface_scale,
 		constant          = p.light_constant,
 		specular_exponent = p.specular_exponent,
 		spot_exponent     = lt.spot_exponent,
@@ -565,7 +635,7 @@ filter_lighting :: proc(p: ^Filter_Primitive, xform: Transform2D, win: Layer_Win
 		valid             = valid,
 	}
 	to_px :: proc(xform: Transform2D, win: Layer_Window, v: [3]f32) -> [3]f32 {
-		pt := transform_point(xform, v.x, v.y)
+		pt := Vec2{v.x * xform[0] + xform[4], v.y * xform[3] + xform[5]}
 		sz := math.sqrt(xform[0] * xform[0] + xform[3] * xform[3]) / math.SQRT_TWO
 		return {pt.x - f32(win.x), pt.y - f32(win.y), v.z * sz}
 	}
@@ -633,7 +703,7 @@ filter_convolve :: proc(p: ^Filter_Primitive, values: []f32, valid: [4]f32) -> (
 	return m, true
 }
 
-// A length vector in the layer's pixels.
+// Offset vector `(dx, dy)` mapped into device pixels through `xform`.
 @(private = "file")
 offset_px :: proc "contextless" (xform: Transform2D, dx, dy: f32) -> Vec2 {
 	return {xform[0] * dx + xform[2] * dy, xform[1] * dx + xform[3] * dy}
@@ -645,7 +715,11 @@ offset_px :: proc "contextless" (xform: Transform2D, dx, dy: f32) -> Vec2 {
 // arithmetic with k4 > 0). Primitives past the 64th count as unbounded.
 @(private)
 filter_reach :: proc "contextless" (f: ^Filter, xform: Transform2D) -> (reach: Vec2, bounded: bool) {
-	axis := Vec2{math.hypot(xform[0], xform[2]), math.hypot(xform[1], xform[3])}
+	axis := Vec2{xform[0], xform[3]}
+	if !filter_xform_axis_aligned(xform) {
+		s := filter_buffer_scale(xform)
+		axis = {s, s}
+	}
 	ok: u64 // bit i: primitive i's result is bounded
 	is_bounded :: proc "contextless" (ref: Filter_Ref, i: int, ok: u64) -> bool {
 		k := i - 1
@@ -758,42 +832,156 @@ draw_scaled_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id, w, h:
 }
 
 // Cuts `img` (a layer image of the window being popped) to the filter
-// region: clears the window outside the region's device bounds (whole
-// pixels; a rotated region cuts to its bounding box, as resvg).
+// region: clears the window outside the region's bounds (whole pixels
+// under positive axis-aligned `xform`, or exact texels in user space).
 @(private)
-filter_region_clip :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, xform: Transform2D, img: Image_Id) {
+filter_region_clip :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, xform: Transform2D, img: Image_Id, user_space := false) {
 	if r, ok := filter_region_rect(f.region); ok {
-		filter_rect_clip(ls, c, r, xform, img)
+		filter_rect_clip(ls, c, r, xform, img, user_space)
 	}
 }
 
 // Cuts `img` to rectangle `r` (user units under `xform`), like
-// `filter_region_clip`.
+// `filter_region_clip`. Keeps fast whole-pixel `rec_clear_rect` strips for
+// positive axis-aligned device transforms and whole-texel buffer edges; rotated
+// or fractional edges cut cleanly with antialiased `.Destination_Out` coverage.
 @(private)
-filter_rect_clip :: proc(ls: ^Layer_Stack, c: ^Canvas, r: Rect, xform: Transform2D, img: Image_Id) {
-	rb := filter_rect_device(r, xform)
+filter_rect_clip :: proc(ls: ^Layer_Stack, c: ^Canvas, r: Rect, xform: Transform2D, img: Image_Id, user_space := false) {
 	win := ls.window
-	wx0, wy0 := f32(win.x), f32(win.y)
-	wx1, wy1 := wx0 + f32(win.w), wy0 + f32(win.h)
-	if rb.minx <= wx0 && rb.miny <= wy0 && rb.maxx >= wx1 && rb.maxy >= wy1 {
+	if win.w == 0 || win.h == 0 {
 		return
 	}
-	x0 := clamp(rb.minx, wx0, wx1)
-	y0 := clamp(rb.miny, wy0, wy1)
-	x1 := clamp(rb.maxx, x0, wx1)
-	y1 := clamp(rb.maxy, y0, wy1)
+	if r.w <= 0 || r.h <= 0 {
+		filter_clear(ls, c, img)
+		return
+	}
+	wx0, wy0 := f32(win.x), f32(win.y)
+	wx1, wy1 := wx0 + f32(win.w), wy0 + f32(win.h)
+	aligned := filter_xform_axis_aligned(xform)
+	if aligned {
+		minx := r.x * xform[0] + xform[4]
+		miny := r.y * xform[3] + xform[5]
+		maxx := (r.x + r.w) * xform[0] + xform[4]
+		maxy := (r.y + r.h) * xform[3] + xform[5]
+		if !user_space {
+			x0, y0 := math.floor(minx), math.floor(miny)
+			rb := Bounds{x0, y0, x0 + math.ceil(maxx - minx), y0 + math.ceil(maxy - miny)}
+			if rb.minx <= wx0 && rb.miny <= wy0 && rb.maxx >= wx1 && rb.maxy >= wy1 {
+				return
+			}
+			cx0 := clamp(rb.minx, wx0, wx1)
+			cy0 := clamp(rb.miny, wy0, wy1)
+			cx1 := clamp(rb.maxx, cx0, wx1)
+			cy1 := clamp(rb.maxy, cy0, wy1)
+			layer_target_begin(ls, c, img, keep = true, origin = {i32(win.x), i32(win.y)})
+			save(c)
+			reset_scissor(c)
+			strip :: proc(c: ^Canvas, x0, y0, x1, y1: f32) {
+				if x1 > x0 && y1 > y0 {
+					rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), TRANSPARENT)
+				}
+			}
+			strip(c, wx0, wy0, wx1, cy0)
+			strip(c, wx0, cy1, wx1, wy1)
+			strip(c, wx0, cy0, cx0, cy1)
+			strip(c, cx1, cy0, wx1, cy1)
+			restore(c)
+			layer_target_end(ls, c)
+			return
+		}
+		if minx <= wx0 && miny <= wy0 && maxx >= wx1 && maxy >= wy1 {
+			return
+		}
+		if maxx <= wx0 || minx >= wx1 || maxy <= wy0 || miny >= wy1 {
+			filter_clear(ls, c, img)
+			return
+		}
+		near_int :: #force_inline proc "contextless" (v: f32) -> bool {
+			return abs(v - math.round(v)) <= 1e-4
+		}
+		if near_int(minx) && near_int(miny) && near_int(maxx) && near_int(maxy) {
+			cx0 := clamp(math.round(minx), wx0, wx1)
+			cy0 := clamp(math.round(miny), wy0, wy1)
+			cx1 := clamp(math.round(maxx), cx0, wx1)
+			cy1 := clamp(math.round(maxy), cy0, wy1)
+			layer_target_begin(ls, c, img, keep = true, origin = {i32(win.x), i32(win.y)})
+			save(c)
+			reset_scissor(c)
+			strip_u :: proc(c: ^Canvas, x0, y0, x1, y1: f32) {
+				if x1 > x0 && y1 > y0 {
+					rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), TRANSPARENT)
+				}
+			}
+			strip_u(c, wx0, wy0, wx1, cy0)
+			strip_u(c, wx0, cy1, wx1, wy1)
+			strip_u(c, wx0, cy0, cx0, cy1)
+			strip_u(c, cx1, cy0, wx1, cy1)
+			restore(c)
+			layer_target_end(ls, c)
+			return
+		}
+	}
+	if transform_singular(xform) {
+		filter_clear(ls, c, img)
+		return
+	}
+	// Quick accept: if all four window corners map inside `r`, nothing lies outside `r`.
+	inv := transform_inverse(xform)
+	all_inside := true
+	rx1, ry1 := r.x + r.w, r.y + r.h
+	for q in ([4]Vec2{{wx0, wy0}, {wx1, wy0}, {wx1, wy1}, {wx0, wy1}}) {
+		u := transform_point(inv, q.x, q.y)
+		if u.x < r.x - 1e-4 || u.x > rx1 + 1e-4 || u.y < r.y - 1e-4 || u.y > ry1 + 1e-4 {
+			all_inside = false
+			break
+		}
+	}
+	if all_inside {
+		return
+	}
+	q := [4]Vec2 {
+		transform_point(xform, r.x, r.y),
+		transform_point(xform, rx1, r.y),
+		transform_point(xform, rx1, ry1),
+		transform_point(xform, r.x, ry1),
+	}
+	rb := EMPTY_BOUNDS
+	for pt in q {
+		rb = {min(rb.minx, pt.x), min(rb.miny, pt.y), max(rb.maxx, pt.x), max(rb.maxy, pt.y)}
+	}
+	if rb.maxx <= wx0 || rb.minx >= wx1 || rb.maxy <= wy0 || rb.miny >= wy1 {
+		filter_clear(ls, c, img)
+		return
+	}
+	outer := bounds_grow(bounds_union({wx0, wy0, wx1, wy1}, rb), {2, 2})
+	path_reset(&ls.scratch)
+	// Outer rectangle CW (+ area) and inner quad wound oppositely (- area) so
+	// Non_Zero leaves the interior uncovered and erases outside via Destination_Out.
+	path_move_to(&ls.scratch, outer.minx, outer.miny)
+	path_line_to(&ls.scratch, outer.maxx, outer.miny)
+	path_line_to(&ls.scratch, outer.maxx, outer.maxy)
+	path_line_to(&ls.scratch, outer.minx, outer.maxy)
+	path_close(&ls.scratch)
+	det := xform[0] * xform[3] - xform[1] * xform[2]
+	if det >= 0 {
+		path_move_to(&ls.scratch, q[0].x, q[0].y)
+		path_line_to(&ls.scratch, q[3].x, q[3].y)
+		path_line_to(&ls.scratch, q[2].x, q[2].y)
+		path_line_to(&ls.scratch, q[1].x, q[1].y)
+	} else {
+		path_move_to(&ls.scratch, q[0].x, q[0].y)
+		path_line_to(&ls.scratch, q[1].x, q[1].y)
+		path_line_to(&ls.scratch, q[2].x, q[2].y)
+		path_line_to(&ls.scratch, q[3].x, q[3].y)
+	}
+	path_close(&ls.scratch)
 	layer_target_begin(ls, c, img, keep = true, origin = {i32(win.x), i32(win.y)})
 	save(c)
 	reset_scissor(c)
-	strip :: proc(c: ^Canvas, x0, y0, x1, y1: f32) {
-		if x1 > x0 && y1 > y0 {
-			rec_clear_rect(c, u32(x0), u32(y0), u32(x1 - x0), u32(y1 - y0), TRANSPARENT)
-		}
-	}
-	strip(c, wx0, wy0, wx1, y0) // above
-	strip(c, wx0, y1, wx1, wy1) // below
-	strip(c, wx0, y0, x0, y1) // left
-	strip(c, x1, y0, wx1, y1) // right
+	reset_transform(c)
+	set_global_alpha(c, 1)
+	set_composite_operation(c, .Destination_Out)
+	fill_path_row(c, &ls.scratch, true, color_row(c, WHITE))
 	restore(c)
 	layer_target_end(ls, c)
 }

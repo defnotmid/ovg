@@ -211,7 +211,7 @@ LAYER_KEEP_FRAMES :: 2
 LATTICE_KEEP_FRAMES :: 30
 
 // The widest blur `layer_blur` runs at full size (wider ones downscale).
-@(private = "file")
+@(private)
 LAYER_MAX_EXACT_SIGMA :: 6
 
 // The most words of curves a layer's shape instances may read, summed over
@@ -1068,7 +1068,7 @@ command_bounds :: proc(c: ^Canvas, cmd: ^Command) -> (b: Bounds, ok: bool) {
 
 
 
-@(private = "file")
+@(private)
 bounds_union :: proc "contextless" (a, b: Bounds) -> Bounds {
 	return {min(a.minx, b.minx), min(a.miny, b.miny), max(a.maxx, b.maxx), max(a.maxy, b.maxy)}
 }
@@ -1078,7 +1078,7 @@ bounds_intersect :: proc "contextless" (a, b: Bounds) -> Bounds {
 	return {max(a.minx, b.minx), max(a.miny, b.miny), min(a.maxx, b.maxx), min(a.maxy, b.maxy)}
 }
 
-@(private = "file")
+@(private)
 bounds_grow :: proc "contextless" (b: Bounds, d: Vec2) -> Bounds {
 	return {b.minx - d.x, b.miny - d.y, b.maxx + d.x, b.maxy + d.y}
 }
@@ -1394,7 +1394,7 @@ blur_reach :: proc "contextless" (sigma: Vec2, max_exact: f32) -> Vec2 {
 // The image size for `n` pixels: steps of an eighth of the next power of
 // two (16 at least), at most `limit`, so a layer whose size changes from
 // frame to frame mostly finds its image in the pool.
-@(private = "file")
+@(private)
 layer_bucket :: proc "contextless" (n, limit: u32) -> u32 {
 	step := max(u32(math.next_power_of_two(int(n))) / 8, 16)
 	return min((n + step - 1) / step * step, limit)

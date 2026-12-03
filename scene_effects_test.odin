@@ -816,3 +816,217 @@ test_draw_scene_in_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, at(px, 8), [4]u8{0, 255, 0, 255})
 	testing.expect_value(t, at(px, 14), [4]u8{255, 0, 0, 255})
 }
+
+// Rotated and skewed filtered layers (including with opacity, blend mode, and
+// mask) produce identical output from direct Scene and Canvas recording.
+@(test)
+test_scene_filters_rotated_match_canvas :: proc(t: ^testing.T) {
+	W, H :: 96, 80
+	scene_t, canvas_t: Effects_Target
+	effects_open(&scene_t, W, H)
+	defer effects_close(&scene_t)
+	effects_open(&canvas_t, W, H)
+	defer effects_close(&canvas_t)
+	_, fb := effects_filters()
+	prims_rot := [?]Filter_Primitive {
+		{op = .Gaussian_Blur, std = {4, 0}},
+		{op = .Drop_Shadow, dx = 4, dy = 2, std = {2, 2}, color = {0, 0, 0, 0.7}},
+	}
+	fa := Filter {
+		primitives = prims_rot[:],
+		srgb       = true,
+		region     = {units = .User_Space_On_Use, x = -4, y = -4, w = 28, h = 24},
+	}
+	xf_rot := transform_multiply(transform_rotation(0.6), transform_translation(36, 20))
+	xf_skew := transform_multiply(transform_skew_x(0.45), transform_translation(44, 42))
+	tri := EFFECTS_TRI
+	bg_rect := [4]Vec2{{0, 0}, {W, 0}, {W, H}, {0, H}}
+	mask_rect := [4]Vec2{{2, 2}, {22, 2}, {22, 18}, {2, 18}}
+
+	s: Scene
+	scene_init(&s)
+	defer scene_destroy(&s)
+	id_eye := scene_add_transform(&s, TRANSFORM_IDENTITY)
+	id_rot := scene_add_transform(&s, xf_rot)
+	id_skew := scene_add_transform(&s, xf_skew)
+	tri_p := effects_polygon(&s, tri[:])
+	bg_p := effects_polygon(&s, bg_rect[:])
+	mask_p := effects_polygon(&s, mask_rect[:])
+	look := scene_look(scene_add_paint(&s, Scene_Solid{{0.9, 0.5, 0.1, 1}}))
+	bg_look := scene_look(scene_add_paint(&s, Scene_Solid{{0.85, 0.85, 0.9, 1}}))
+	white_look := scene_look(scene_add_paint(&s, Scene_Solid{{1, 1, 1, 1}}))
+	mask_at := u32(len(s.draws))
+	append(&s.draws, Scene_Fill{path = mask_p, transform = id_skew, look = white_look})
+	append(&s.masks, Scene_Mask{draws = {mask_at, 1}, read = .Alpha})
+	mask_id := Mask_Id(len(s.masks))
+	ga, gb := scene_add_filter(&s, fa), scene_add_filter(&s, fb)
+	scene_draw(&s, Scene_Fill{path = bg_p, transform = id_eye, look = bg_look})
+	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, filter = ga, transform = id_rot})
+	scene_draw(&s, Scene_Fill{path = tri_p, transform = id_rot, look = look})
+	scene_draw(&s, Layer_Pop{})
+	scene_draw(&s, Layer_Push{opacity = 0.75, isolated = true, blend = {mode = .Multiply}, mask = mask_id, filter = gb, transform = id_skew})
+	scene_draw(&s, Scene_Fill{path = tri_p, transform = id_skew, look = look})
+	scene_draw(&s, Layer_Pop{})
+	p := effects_record(&scene_t, &s)
+	testing.expectf(t, p.error == .None, "scene: %v", p)
+
+	c := &canvas_t.canvas
+	q, bgq, mq: Path
+	path_init(&q)
+	path_init(&bgq)
+	path_init(&mq)
+	defer path_destroy(&q)
+	defer path_destroy(&bgq)
+	defer path_destroy(&mq)
+	effects_path(&q, tri[:])
+	effects_path(&bgq, bg_rect[:])
+	effects_path(&mq, mask_rect[:])
+	fill_path(c, &bgq, paint_color({0.85, 0.85, 0.9, 1}))
+	save(c)
+	set_transform(c, xf_rot)
+	layer_push(c, {filter = &fa})
+	fill_path(c, &q, paint_color({0.9, 0.5, 0.1, 1}))
+	layer_pop(c)
+	set_transform(c, xf_skew)
+	layer_push(c, {opacity = 0.75, blend = .Multiply, mask_alpha = true, filter = &fb})
+	fill_path(c, &q, paint_color({0.9, 0.5, 0.1, 1}))
+	layer_mask_begin(c)
+	fill_path(c, &mq, paint_color(WHITE))
+	layer_mask_end(c)
+	layer_pop(c)
+	restore(c)
+	renderer_flush(&canvas_t.renderer, c)
+	testing.expect(t, slice.equal(scene_t.backend.pixels[:], canvas_t.backend.pixels[:]), "rotated filtered Scene differs from Canvas")
+}
+
+// Rotated similarity transforms with device-grid filters keep exact sharpness
+// (max diff 0 against unfiltered) and cut rotated filter regions cleanly.
+@(test)
+test_rotated_device_grid_and_region_cut :: proc(t: ^testing.T) {
+	W, H :: 80, 80
+	plain_t, filt_t: Effects_Target
+	effects_open(&plain_t, W, H)
+	defer effects_close(&plain_t)
+	effects_open(&filt_t, W, H)
+	defer effects_close(&filt_t)
+
+	draw_shapes :: proc(c: ^Canvas) {
+		p: Path
+		path_init(&p)
+		defer path_destroy(&p)
+		path_rect(&p, -20, -12, 40, 24)
+		fill_path(c, &p, paint_color({0.1, 0.4, 0.8, 1}))
+		path_reset(&p)
+		path_circle(&p, 0, 8, 9)
+		fill_path(c, &p, paint_color({0.8, 0.2, 0.15, 1}))
+	}
+
+	xf := transform_multiply(transform_rotation(0.5235988), transform_translation(40, 40))
+
+	// Unfiltered vs identity feOffset(0,0) with wide region: must be bit-identical.
+	{
+		c := &plain_t.canvas
+		save(c)
+		set_transform(c, xf)
+		draw_shapes(c)
+		restore(c)
+		renderer_flush(&plain_t.renderer, c)
+	}
+	{
+		prims := [?]Filter_Primitive{{op = .Offset, dx = 0, dy = 0}}
+		f := Filter{
+			primitives = prims[:],
+			srgb       = true,
+			region     = {units = .User_Space_On_Use, x = -60, y = -60, w = 120, h = 120},
+		}
+		c := &filt_t.canvas
+		save(c)
+		set_transform(c, xf)
+		layer_push(c, {filter = &f})
+		draw_shapes(c)
+		layer_pop(c)
+		restore(c)
+		renderer_flush(&filt_t.renderer, c)
+	}
+	max_diff := 0
+	for a, i in plain_t.backend.pixels {
+		max_diff = max(max_diff, abs(int(a) - int(filt_t.backend.pixels[i])))
+	}
+	testing.expect_value(t, max_diff, 0)
+
+	// Tight rotated region cuts corners cleanly on the device grid.
+	cut_t: Effects_Target
+	effects_open(&cut_t, W, H)
+	defer effects_close(&cut_t)
+	{
+		prims := [?]Filter_Primitive{{op = .Flood, color = {0, 0.8, 0.2, 1}}}
+		f := Filter{
+			primitives = prims[:],
+			srgb       = true,
+			region     = {units = .User_Space_On_Use, x = -10, y = -10, w = 20, h = 20},
+		}
+		c := &cut_t.canvas
+		clear_rect(c, 0, 0, W, H, TRANSPARENT)
+		save(c)
+		set_transform(c, xf)
+		layer_push(c, {filter = &f})
+		draw_shapes(c)
+		layer_pop(c)
+		restore(c)
+		renderer_flush(&cut_t.renderer, c)
+	}
+	center := cut_t.backend.pixels[(40 * W + 40) * 4:]
+	testing.expect(t, center[1] > 180 && center[3] == 255)
+	// Point at user (15, 0) -> outside [-10, 10]^2, inside old AABB!
+	out_pt := transform_point(xf, 15, 0)
+	ox, oy := int(out_pt.x), int(out_pt.y)
+	outside := cut_t.backend.pixels[(oy * W + ox) * 4:]
+	testing.expect_value(t, outside[3], u8(0))
+}
+
+// Blurred/filtered groups grow the off-screen cull box by their reach: shapes
+// straddling the edge or just off-screen within blur reach stay (and bleed into
+// the target in user-space buffers), while shapes beyond reach are culled.
+@(test)
+test_blurred_group_offscreen_culling :: proc(t: ^testing.T) {
+	W, H :: 64, 64
+	tgt: Effects_Target
+	effects_open(&tgt, W, H)
+	defer effects_close(&tgt)
+
+	prims := [?]Filter_Primitive{{op = .Gaussian_Blur, std = {4, 1}}}
+	f := Filter{primitives = prims[:], srgb = true}
+	c := &tgt.canvas
+	clear_rect(c, 0, 0, W, H, TRANSPARENT)
+	save(c)
+	set_transform(c, transform_skew_x(0.05))
+	layer_push(c, {filter = &f})
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	// Straddles right edge (x = 58..70) + pure off-screen within reach (x = 66..76): both kept.
+	path_rect(&p, 58, 16, 12, 32)
+	fill_path(c, &p, paint_color({0.8, 0, 0, 1}))
+	path_reset(&p)
+	path_rect(&p, 66, 16, 10, 32)
+	fill_path(c, &p, paint_color({0, 0, 1, 1}))
+	// Far outside right edge (x = 120..140, beyond blur reach ~12 px): culled from scene draws.
+	path_reset(&p)
+	path_rect(&p, 120, 16, 20, 32)
+	fill_path(c, &p, paint_color({0, 1, 0, 1}))
+	layer_pop(c)
+	restore(c)
+
+	fills := 0
+	for d in c.build.scene.draws {
+		if _, is_fill := d.(Scene_Fill); is_fill {
+			fills += 1
+		}
+	}
+	testing.expect_value(t, fills, 2)
+
+	renderer_flush(&tgt.renderer, c)
+	// Edge pixel x=63 receives red from straddling shape + blue blur bleed from x=66..76, zero green.
+	edge := tgt.backend.pixels[(32 * W + 63) * 4:]
+	testing.expect(t, edge[0] > 0 && edge[1] == 0 && edge[2] > 0 && edge[3] > 0)
+}

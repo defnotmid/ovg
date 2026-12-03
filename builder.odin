@@ -108,7 +108,9 @@ Builder_Open :: struct {
 	mask_alpha:     bool,
 	mask_invert:    bool,
 	mask_luminance: Mask_Luminance,
-	mask:   Mask_Id,
+	mask:           Mask_Id,
+	cull_reach:     Vec2,
+	cull_unbounded: bool,
 }
 
 @(private)
@@ -414,14 +416,22 @@ b_edge :: proc "contextless" (paint: Paint) -> Scene_Edge {
 @(private = "file")
 b_outside :: proc(c: ^Canvas, box: Bounds, reach: f32) -> bool {
 	w, h := f32(c.width), f32(c.height)
+	extra := Vec2{reach, reach}
 	b := &c.build
 	for i := len(b.opens) - 1; i >= 0; i -= 1 {
-		if o := b.opens[i]; o.kind == .Bracket || o.kind == .Render_Target {
+		o := b.opens[i]
+		if o.kind == .Bracket || o.kind == .Render_Target {
 			w, h = f32(o.size[0]), f32(o.size[1])
 			break
 		}
+		if o.kind == .Layer {
+			if o.cull_unbounded {
+				return false
+			}
+			extra += o.cull_reach
+		}
 	}
-	return box.maxx + reach < 0 || box.minx - reach > w || box.maxy + reach < 0 || box.miny - reach > h
+	return box.maxx + extra.x < 0 || box.minx - extra.x > w || box.maxy + extra.y < 0 || box.miny - extra.y > h
 }
 
 // ---- clips ---------------------------------------------------------------------------
@@ -974,18 +984,45 @@ layer_push :: proc(c: ^Canvas, params: Layer_Params) {
 		isolated = true,
 		blur     = params.blur,
 	}
+	t := state(c).transform
 	if params.blur != 0 || params.filter != nil {
-		d.transform = b_transform(c, state(c).transform)
+		d.transform = b_transform(c, t)
 	}
+	cull_reach: Vec2
+	cull_unbounded := false
 	if f := params.filter; f != nil {
 		images := make([]Scene_Image_Id, len(f.images), context.temp_allocator)
 		for id, i in f.images {
 			images[i] = b_image(c, id)
 		}
 		d.filter = scene_add_filter(&b.scene, f^, images)
+		fr, bounded := filter_reach(f, t)
+		cull_reach += fr
+		if !bounded {
+			cull_unbounded = true
+		}
+		for &p in f.primitives {
+			if p.op == .Tile {
+				cull_unbounded = true
+				break
+			}
+		}
+	}
+	if params.blur > 0 {
+		bp := params.blur * transform_average_scale(t)
+		cull_reach += blur_reach({bp, bp}, LAYER_MAX_EXACT_SIGMA)
 	}
 	at := b_draw(c, d)
-	append(&b.opens, Builder_Open{kind = .Layer, seg = b.cur, at = at, mask_alpha = params.mask_alpha, mask_invert = params.mask_invert, mask_luminance = params.mask_luminance})
+	append(&b.opens, Builder_Open{
+		kind           = .Layer,
+		seg            = b.cur,
+		at             = at,
+		mask_alpha     = params.mask_alpha,
+		mask_invert    = params.mask_invert,
+		mask_luminance = params.mask_luminance,
+		cull_reach     = cull_reach,
+		cull_unbounded = cull_unbounded,
+	})
 	b_context_push(c, b.cur)
 }
 
