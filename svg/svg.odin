@@ -458,6 +458,13 @@ Parse_Options :: struct {
 	// Every <g> and <a> gets a node of its own; otherwise one with no id,
 	// transform or effect folds into its parent, as drawing needs.
 	keep_groups:     bool,
+	// Containing viewport size in CSS pixels for the outermost `<svg>`'s
+	// omitted (`auto`) and percentage `width`/`height` (SVG 2 Candidate
+	// Recommendation Snapshot, 06 October 2026: §7.8 Sizing properties,
+	// `auto` on `<svg>` resolves to `100%`; §8.3 The initial viewport; §8.9
+	// Units). Zero keeps the standalone intrinsic rule (viewBox size, or
+	// 100 x 100 without one).
+	viewport:        vg.Vec2,
 }
 
 destroy :: proc(doc: ^Document) {
@@ -591,7 +598,7 @@ parse :: proc(data: []u8, opts: Parse_Options = {}, allocator := context.allocat
 	root := &p.x.elements[0]
 	root_style := initial_style()
 	st := compute_style(&p, 0, &root_style)
-	w, h, vb, has_vb := root_size(&p, &st)
+	w, h, vb, has_vb := root_size(&p, &st, opts.viewport)
 	doc.width, doc.height = w, h
 	append(&p.viewports, vg.Vec2{vb.w, vb.h} if has_vb else vg.Vec2{w, h})
 	root_xform := vg.TRANSFORM_IDENTITY
@@ -792,19 +799,41 @@ parser_open :: proc(p: ^Parser, doc: ^Document, data: []u8, opts: Parse_Options,
 	return nil
 }
 
-// The root svg's size (missing or percentage sizes come from the viewBox,
-// 100 x 100 without one) and viewBox.
+// The root svg's size (with zero `vp`, omitted or percentage sizes come
+// from the viewBox, or 100 x 100 without one; with positive `vp`, omitted,
+// `auto`, or percentage sizes resolve against the containing viewport per
+// SVG 2 CR Snapshot, 06 October 2026, §7.8, §8.3, and §8.9) and viewBox.
 @(private)
-root_size :: proc(p: ^Parser, st: ^Computed) -> (w, h: f32, vb: vg.Rect, has_vb: bool) {
+root_size :: proc(p: ^Parser, st: ^Computed, vp: vg.Vec2 = {}) -> (w, h: f32, vb: vg.Rect, has_vb: bool) {
 	root := &p.x.elements[0]
 	vb, has_vb = view_box(root)
+	if has_vb && (vb.w <= 0 || vb.h <= 0) {
+		has_vb = false
+	}
+	if vp.x > 0 && vp.y > 0 {
+		parse_side :: proc(e: ^xml.Element, name: string, vp_side, font_size: f32) -> f32 {
+			s, ok := attr(e, name)
+			if !ok {
+				return vp_side
+			}
+			l, lok := parse_length(strings.trim_space(s))
+			if !lok {
+				return vp_side
+			}
+			v := length_px(l, vp_side, font_size)
+			if v < 0 {
+				return vp_side
+			}
+			return v
+		}
+		w = parse_side(root, "width", vp.x, st.font_size)
+		h = parse_side(root, "height", vp.y, st.font_size)
+		return
+	}
 	w = attr_length(p, root, "width", 0, -1, st.font_size)
 	h = attr_length(p, root, "height", 1, -1, st.font_size)
 	ws, _ := attr(root, "width")
 	hs, _ := attr(root, "height")
-	if has_vb && (vb.w <= 0 || vb.h <= 0) {
-		has_vb = false
-	}
 	w_auto := w <= 0 || strings.has_suffix(ws, "%")
 	h_auto := h <= 0 || strings.has_suffix(hs, "%")
 	switch {
@@ -2860,8 +2889,10 @@ convert_svg_image :: proc(p: ^Parser, el: u32, st: ^Computed, parent: i32, data:
 	}
 	doc := p.doc
 	e := &p.x.elements[el]
+	sub_opts := p.opts
+	sub_opts.viewport = {}
 	sub: Parser
-	if parser_open(&sub, doc, data, p.opts, p.sa, p.tmp, p.warned) != nil {
+	if parser_open(&sub, doc, data, sub_opts, p.sa, p.tmp, p.warned) != nil {
 		warn(p, "an SVG <image> does not parse")
 		return
 	}
@@ -4859,8 +4890,10 @@ fe_svg_image :: proc(p: ^Parser, ce: ^xml.Element, data: []u8) -> (Filter_Draw, 
 		return {}, false
 	}
 	doc := p.doc
+	sub_opts := p.opts
+	sub_opts.viewport = {}
 	sub: Parser
-	if parser_open(&sub, doc, data, p.opts, p.sa, p.tmp, p.warned) != nil {
+	if parser_open(&sub, doc, data, sub_opts, p.sa, p.tmp, p.warned) != nil {
 		warn(p, "an SVG <feImage> does not parse")
 		return {}, false
 	}

@@ -2317,3 +2317,83 @@ test_svg_css_filter_functions_and_chains :: proc(t: ^testing.T) {
 		testing.expect_value(t, px(&s, 60, 20), [4]u8{255, 0, 0, 255})
 	}
 }
+
+@(test)
+test_svg_viewport_option :: proc(t: ^testing.T) {
+	check_size :: proc(t: ^testing.T, markup: string, vp: vg.Vec2, want_w, want_h: f32) -> (Document, bool) {
+		doc, err := parse(transmute([]u8)markup, {viewport = vp})
+		if !testing.expect_value(t, err, Error.None) {
+			destroy(&doc)
+			return {}, false
+		}
+		testing.expect_value(t, doc.width, want_w)
+		testing.expect_value(t, doc.height, want_h)
+		return doc, true
+	}
+
+	// Zero viewport preserves the standalone intrinsic rule.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"/>`, {}, 200, 100); ok {
+		destroy(&doc)
+	}
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg"/>`, {}, 100, 100); ok {
+		destroy(&doc)
+	}
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" width="50%" height="50%"/>`, {}, 100, 100); ok {
+		destroy(&doc)
+	}
+
+	vp := vg.Vec2{800, 600}
+	// Omitted width/height without viewBox resolve to 100% of the containing viewport.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg"><rect id="r" width="50%" height="25%"/></svg>`, vp, 800, 600); ok {
+		ri := find(&doc, "r")
+		if testing.expect(t, ri >= 0) {
+			testing.expect_value(t, doc.nodes[ri].bbox, vg.Rect{0, 0, 400, 150})
+		}
+		destroy(&doc)
+	}
+	// Omitted width/height with viewBox="0 0 100 100" fills 800x600 and preserves aspect ratio.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"/>`, vp, 800, 600); ok {
+		testing.expect_value(t, doc.nodes[0].transform, vg.Transform2D{6, 0, 0, 6, 100, 0})
+		destroy(&doc)
+	}
+	// Percentage width/height resolve against the containing viewport.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" width="50%" height="25%"/>`, vp, 400, 150); ok {
+		destroy(&doc)
+	}
+	// One explicit side keeps the other at 100% (auto) of the viewport.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" width="200"/>`, vp, 200, 600); ok {
+		destroy(&doc)
+	}
+	// Explicit width and height ignore the viewport.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="150"/>`, vp, 200, 150); ok {
+		destroy(&doc)
+	}
+	// Explicit "auto" resolves to 100% of the viewport.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" width="auto" height="auto"/>`, vp, 800, 600); ok {
+		destroy(&doc)
+	}
+	// Zero explicit length stays 0.
+	if doc, ok := check_size(t, `<svg xmlns="http://www.w3.org/2000/svg" width="0" height="100"/>`, vp, 0, 100); ok {
+		destroy(&doc)
+	}
+
+	// Embedded SVG <image> must not inherit the outer containing viewport.
+	{
+		s: Fx
+		defer fx_close(&s)
+		vg.software_backend_init(&s.backend)
+		vg.renderer_init(&s.renderer, vg.software_backend(&s.backend))
+		vg.canvas_init(&s.canvas, vg.renderer_target(&s.renderer))
+		vg.font_collection_init(&s.fonts)
+		markup := `<svg xmlns="http://www.w3.org/2000/svg"><image x="0" y="0" width="50" height="50" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg'&gt;&lt;rect width='50' height='50' fill='lime'/&gt;&lt;/svg&gt;"/></svg>`
+		err: Error
+		s.doc, err = parse(transmute([]u8)markup, {fonts = &s.fonts, viewport = vp})
+		testing.expect_value(t, err, Error.None)
+		layout(&s.doc, &s.fonts, &s.text)
+		renderer_bind(&s.r, &s.canvas, &s.doc)
+		fx_draw(&s)
+		// Embedded SVG without width/height/viewBox uses intrinsic 100x100 scaled to 50x50 -> 50x50 rect occupies (0,0)-(25,25).
+		testing.expect_value(t, px(&s, 12, 12), [4]u8{0, 255, 0, 255})
+		testing.expect_value(t, px(&s, 37, 37), [4]u8{255, 255, 255, 255})
+	}
+}
