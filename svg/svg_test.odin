@@ -2451,3 +2451,30 @@ test_svg_paint_server_non_invertible_transform :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 100, 20), [4]u8{0, 255, 0, 255})
 	testing.expect_value(t, px(&s, 20, 60), [4]u8{255, 255, 255, 255})
 }
+
+@(test)
+test_svg_paint_server_empty_transform_inheritance :: proc(t: ^testing.T) {
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+		<defs>
+			<linearGradient id="lg_base" gradientTransform="translate(1,0)"><stop offset="0" stop-color="lime"/><stop offset="1" stop-color="red"/></linearGradient>
+			<linearGradient id="lg" href="#lg_base" gradientTransform=""/>
+			<radialGradient id="rg_base" gradientTransform="translate(0,-2)"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="lime"/></radialGradient>
+			<radialGradient id="rg" href="#rg_base" gradientTransform="   "/>
+			<pattern id="pat_base" patternTransform="scale(2)"/>
+			<pattern id="pat" href="#pat_base" viewBox="0 0 40 40" patternTransform="" width="100%" height="100%">
+				<rect width="40" height="40" fill="red"/>
+				<rect width="20" height="20" fill="lime"/>
+			</pattern>
+		</defs>
+		<rect x="0" y="0" width="40" height="40" fill="url(#lg)"/>
+		<rect x="40" y="0" width="40" height="40" fill="url(#rg)"/>
+		<rect x="80" y="0" width="40" height="40" fill="url(#pat)"/>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	testing.expect(t, close_to(px(&s, 20, 20), [4]u8{0, 255, 0, 255}, 1))
+	testing.expect(t, close_to(px(&s, 60, 20), [4]u8{0, 255, 0, 255}, 1))
+	testing.expect_value(t, px(&s, 110, 30), [4]u8{0, 255, 0, 255})
+}

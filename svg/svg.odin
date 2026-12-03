@@ -3584,6 +3584,25 @@ chain_attr :: proc(p: ^Parser, chain: []u32, name: string, tag: string = "") -> 
 	return "", 0, false
 }
 
+// The first non-empty transform attribute along a paint server template chain.
+@(private)
+chain_transform :: proc(p: ^Parser, chain: []u32, name: string, tag: string = "") -> (v: string, ok: bool) {
+	for el in chain {
+		e := &p.x.elements[el]
+		t := local_name(e.ident)
+		if tag != "" && t != tag {
+			continue
+		}
+		if tag == "" && t != "linearGradient" && t != "radialGradient" && t != "pattern" {
+			continue
+		}
+		if val, has := attr(e, name); has && strings.trim_space(val) != "" {
+			return val, true
+		}
+	}
+	return "", false
+}
+
 // The computed style of element `el` from the root down (for definitions,
 // which inherit from where they are written, not where they are used).
 @(private)
@@ -3710,7 +3729,7 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 		tr := gst.css_transform
 		has_tr := tr != ""
 		if !has_tr {
-			tr, _, has_tr = chain_attr(p, chain, "gradientTransform")
+			tr, has_tr = chain_transform(p, chain, "gradientTransform")
 		}
 		if has_tr {
 			if t, tok := vg.transform_svg(tr); tok {
@@ -3811,7 +3830,7 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 		tr := pst.css_transform
 		has_tr := tr != ""
 		if !has_tr {
-			tr, _, has_tr = chain_attr(p, chain, "patternTransform", "pattern")
+			tr, has_tr = chain_transform(p, chain, "patternTransform", "pattern")
 		}
 		if has_tr {
 			if t, tok := vg.transform_svg(tr); tok {
