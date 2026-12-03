@@ -2684,3 +2684,19 @@ test_svg_required_extensions_empty :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 20, 20), [4]u8{255, 255, 255, 255})
 	testing.expect_value(t, px(&s, 60, 20), [4]u8{0, 255, 0, 255})
 }
+
+@(test)
+test_svg_ref_percent_decoded_id :: proc(t: ^testing.T) {
+	// Per SVG 2 §16.1.7.4, WHATWG HTML Living Standard §7.4.6.4, and WHATWG URL
+	// Standard §1.3 (RFC 3986 §2.1), percent-encoded octets in a same-document
+	// fragment identifier decode when matching element IDs after trying raw id.
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+		<defs><rect id="ü_rect" width="40" height="40" fill="lime"/></defs>
+		<use href="#%C3%BC_rect"/>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 255, 0, 255})
+}

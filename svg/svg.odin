@@ -1102,7 +1102,42 @@ ref :: proc(p: ^Parser, ref: string) -> (u32, bool) {
 	if !strings.has_prefix(r, "#") {
 		return 0, false
 	}
-	return p.by_id[r[1:]]
+	id := r[1:]
+	if el, ok := p.by_id[id]; ok {
+		return el, true
+	}
+	if strings.index_byte(id, '%') < 0 {
+		return 0, false
+	}
+	hex_val :: proc(c: u8) -> (u8, bool) {
+		switch c {
+		case '0' ..= '9':
+			return c - '0', true
+		case 'a' ..= 'f':
+			return c - 'a' + 10, true
+		case 'A' ..= 'F':
+			return c - 'A' + 10, true
+		}
+		return 0, false
+	}
+	buf := make([]u8, len(id), p.tmp)
+	n := 0
+	for i := 0; i < len(id); {
+		if id[i] == '%' && i + 2 < len(id) {
+			if hi, ok1 := hex_val(id[i + 1]); ok1 {
+				if lo, ok2 := hex_val(id[i + 2]); ok2 {
+					buf[n] = (hi << 4) | lo
+					n += 1
+					i += 3
+					continue
+				}
+			}
+		}
+		buf[n] = id[i]
+		n += 1
+		i += 1
+	}
+	return p.by_id[string(buf[:n])]
 }
 
 @(private)
