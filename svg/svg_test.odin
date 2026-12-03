@@ -2621,3 +2621,39 @@ test_svg_textpath_path_attr_fallback :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, doc.geometry.pts[doc.geometry.contours[doc.text_paths[3].contours.start].start].y, 10)
 }
+
+@(test)
+test_svg_pathlength_zero_and_textpath_offset :: proc(t: ^testing.T) {
+	// Per SVG 2 §9.6.1 / §11.8.2 / §13.5.6, pathLength="0" scales non-zero dashes and
+	// user-unit startOffsets by +Infinity (solid stroke; off-path text),
+	// positive pathLength scales user-unit startOffset by actual/pathLength,
+	// and percentage startOffset is unaffected by pathLength.
+	doc, err := parse(transmute([]u8)string(`<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<defs>
+			<path id="p_zero" d="M 0 20 H 100" pathLength="0"/>
+			<path id="p_pos" d="M 0 50 H 100" pathLength="50"/>
+		</defs>
+		<text font-size="16">
+			<textPath href="#p_zero" startOffset="10">A</textPath>
+			<textPath href="#p_zero" startOffset="0">B</textPath>
+			<textPath href="#p_pos" startOffset="10">C</textPath>
+			<textPath href="#p_pos" startOffset="20%">D</textPath>
+		</text>
+	</svg>`))
+	defer destroy(&doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(doc.text_paths), 4)
+	testing.expect(t, math.is_inf(doc.text_paths[0].start, 1))
+	testing.expect_value(t, doc.text_paths[1].start, 0)
+	testing.expect_value(t, doc.text_paths[2].start, 20)
+	testing.expect_value(t, doc.text_paths[3].start, 20)
+
+	s: Fx
+	defer fx_close(&s)
+	err2 := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20">
+		<line x1="0" y1="10" x2="100" y2="10" stroke="lime" stroke-width="10" stroke-dasharray="10 10" pathLength="0"/>
+	</svg>`)
+	testing.expect_value(t, err2, Error.None)
+	fx_draw(&s)
+	testing.expect_value(t, px(&s, 15, 10), [4]u8{0, 255, 0, 255})
+}

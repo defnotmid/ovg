@@ -70,7 +70,7 @@ text_path_length :: proc(tp: ^Text_Path) -> f32 {
 // ok off either end.
 text_path_at :: proc(tp: ^Text_Path, d: f32) -> (p, dir: Vec2, ok: bool) {
 	n := len(tp.along)
-	if n < 2 || d < 0 || d > tp.along[n - 1] {
+	if n < 2 || !(d >= 0 && d <= tp.along[n - 1]) {
 		return
 	}
 	// The last point at or before d starts its segment (at a move between
@@ -105,6 +105,13 @@ text_path_at :: proc(tp: ^Text_Path, d: f32) -> (p, dir: Vec2, ok: bool) {
 // follows the turns, and the layout's extent covers the turned glyphs.
 text_layout_on_path :: proc(l: ^Text_Layout, tp: ^Text_Path, opts: Text_Path_Options) {
 	resize(&l.turns, len(l.glyphs))
+	if math.is_inf(opts.start) || math.is_nan(opts.start) {
+		for &t in l.turns {
+			t = {}
+		}
+		l.min, l.max = {}, {}
+		return
+	}
 	total := text_path_length(tp)
 	closed := len(tp.flat.contours) == 1 && tp.flat.contours[0].closed
 	// The circuit's first x.

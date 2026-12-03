@@ -153,7 +153,9 @@ Shape :: struct {
 	contours:    vg.Range,
 	style:       Style,
 	// SVG pathLength (dash units), 0 for none.
-	path_length: f32,
+	path_length:      f32,
+	// Explicit pathLength="0" (scale factor +Infinity, SVG 2 §9.6.1).
+	path_length_zero: bool,
 	// Into `Document.marker_instances`.
 	markers:     vg.Range,
 	// The path and its stroke (stroke.odin) as shapes, filled by coverage
@@ -2675,8 +2677,12 @@ convert_shape :: proc(p: ^Parser, el: u32, tag: string, st: ^Computed, parent: i
 		style    = shape_style(p, st),
 	}
 	if pl, ok := attr(e, "pathLength"); ok {
-		if v, vok := parse_number(pl); vok && v > 0 {
-			shape.path_length = v
+		if v, vok := parse_number(pl); vok {
+			if v > 0 {
+				shape.path_length = v
+			} else if v == 0 {
+				shape.path_length_zero = true
+			}
 		}
 	}
 	if tag == "line" {
@@ -2691,7 +2697,7 @@ convert_shape :: proc(p: ^Parser, el: u32, tag: string, st: ^Computed, parent: i
 	shape.fill, _ = vg.shape_from_path(path, doc.allocator, false, &p.scratch)
 	if s := &shape.style; s.stroke_width > 0 && s.stroke.kind != .None {
 		sp: vg.Paint
-		stroke_settings(&sp, s, doc, shape.path_length)
+		stroke_settings(&sp, s, doc, shape.path_length, shape.path_length_zero)
 		complete: bool
 		shape.stroke, _, complete = vg.shape_from_stroke(path, sp.stroke, doc.allocator, false, p.budget.limits[.Dash_Segments], &p.scratch)
 		if !complete {
@@ -3203,6 +3209,7 @@ text_path :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed) -> i32 {
 	// The referenced path's transform maps it into the text's space.
 	t := vg.TRANSFORM_IDENTITY
 	has_path := false
+	pe: ^xml.Element
 	if data, ok := attr(e, "path"); ok {
 		vg.path_svg(path, data)
 		for ct in path.contours {
@@ -3221,7 +3228,7 @@ text_path :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed) -> i32 {
 		if !found || local_name(p.x.elements[el].ident) != "path" {
 			return -1
 		}
-		pe := &p.x.elements[el]
+		pe = &p.x.elements[el]
 		d, _ := attr(pe, "d")
 		vg.path_svg(path, d)
 		pst := style_chain(p, el)
@@ -3239,14 +3246,38 @@ text_path :: proc(p: ^Parser, e: ^xml.Element, st: ^Computed) -> i32 {
 	}
 	if v, ok := attr(e, "startOffset"); ok {
 		if l, lok := parse_length(strings.trim_space(v)); lok {
+			has_pl := false
+			pl: f32
+			if pe != nil {
+				if plv, pok := attr(pe, "pathLength"); pok {
+					if pv, pvok := parse_number(plv); pvok && pv >= 0 {
+						has_pl = true
+						pl = pv
+					}
+				}
+			}
 			length: f32
-			if l.unit == .Percent {
+			if l.unit == .Percent || (has_pl && pl > 0) {
 				flat: vg.Flat_Path
 				vg.flat_path_init(&flat, p.tmp)
 				vg.path_flatten_contours(&doc.geometry, int(tp.contours.start), int(tp.contours.count), &flat)
 				length = vg.flat_path_length(&flat)
 			}
-			tp.start = length_px(l, length, st.font_size)
+			if l.unit == .Percent {
+				tp.start = length_px(l, length, st.font_size)
+			} else if has_pl && pl == 0 {
+				raw := length_px(l, 0, st.font_size)
+				if raw > 0 {
+					tp.start = math.inf_f32(1)
+				} else if raw < 0 {
+					tp.start = math.inf_f32(-1)
+				}
+			} else if has_pl && pl > 0 {
+				raw := length_px(l, 0, st.font_size)
+				tp.start = raw * (length / pl)
+			} else {
+				tp.start = length_px(l, 0, st.font_size)
+			}
 		}
 	}
 	append(&doc.text_paths, tp)

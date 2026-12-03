@@ -908,7 +908,7 @@ draw_shape :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip
 					vg.fill_shape(c, &sh.stroke, stroke)
 				} else if sh.contours.count > 0 {
 					stroke.anti_alias = aa
-					stroke_settings(&stroke, s, doc, sh.path_length)
+					stroke_settings(&stroke, s, doc, sh.path_length, sh.path_length_zero)
 					vg.path_reset(&d.r.path)
 					vg.path_append_contours(&d.r.path, &doc.geometry, int(sh.contours.start), int(sh.contours.count))
 					vg.stroke_path(c, &d.r.path, stroke)
@@ -949,12 +949,12 @@ draw_markers :: #force_no_inline proc(d: ^Draw, n: ^Node, sh: ^Shape, fill_ov, s
 }
 
 @(private)
-stroke_settings :: proc(p: ^vg.Paint, s: ^Style, doc: ^Document, path_length: f32) {
+stroke_settings :: proc(p: ^vg.Paint, s: ^Style, doc: ^Document, path_length: f32, path_length_zero := false) {
 	p.stroke.line_width = s.stroke_width
 	p.stroke.line_join = s.join
 	p.stroke.miter_limit = s.miter_limit
 	vg.paint_set_line_cap(p, s.cap)
-	if s.dash.count > 0 {
+	if !path_length_zero && s.dash.count > 0 {
 		p.stroke.dash = doc.dashes[s.dash.start:][:s.dash.count]
 		p.stroke.dash_offset = s.dash_offset
 		p.stroke.path_length = path_length
