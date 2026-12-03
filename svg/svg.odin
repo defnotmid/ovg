@@ -3744,7 +3744,7 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 				s.transform = t
 			}
 		}
-		coord :: proc(p: ^Parser, chain: []u32, tag, name: string, axis: int, def: string, bbox: bool) -> f32 {
+		coord :: proc(p: ^Parser, chain: []u32, tag, name: string, axis: int, def: string, bbox: bool, fs: f32) -> f32 {
 			v, _, ok := chain_attr(p, chain, name, tag)
 			if !ok {
 				v = def
@@ -3753,23 +3753,20 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 			if !lok {
 				l, _ = parse_length(def)
 			}
-			if bbox {
-				return l.v / 100 if l.unit == .Percent else l.v
-			}
-			return length_px(l, percent_base(p, axis), 16)
+			return length_px(l, 1 if bbox else percent_base(p, axis), fs)
 		}
-		b := s.bbox_units
+		b, fs := s.bbox_units, gst.font_size
 		if s.kind == .Linear {
-			s.v = {coord(p, chain, tag, "x1", 0, "0%", b), coord(p, chain, tag, "y1", 1, "0%", b), coord(p, chain, tag, "x2", 0, "100%", b), coord(p, chain, tag, "y2", 1, "0%", b), 0, 0}
+			s.v = {coord(p, chain, tag, "x1", 0, "0%", b, fs), coord(p, chain, tag, "y1", 1, "0%", b, fs), coord(p, chain, tag, "x2", 0, "100%", b, fs), coord(p, chain, tag, "y2", 1, "0%", b, fs), 0, 0}
 		} else {
-			cx := coord(p, chain, tag, "cx", 0, "50%", b)
-			cy := coord(p, chain, tag, "cy", 1, "50%", b)
-			r := coord(p, chain, tag, "r", 2, "50%", b)
+			cx := coord(p, chain, tag, "cx", 0, "50%", b, fs)
+			cy := coord(p, chain, tag, "cy", 1, "50%", b, fs)
+			r := coord(p, chain, tag, "r", 2, "50%", b, fs)
 			_, _, has_fx := chain_attr(p, chain, "fx", tag)
 			_, _, has_fy := chain_attr(p, chain, "fy", tag)
-			fx := coord(p, chain, tag, "fx", 0, "50%", b) if has_fx else cx
-			fy := coord(p, chain, tag, "fy", 1, "50%", b) if has_fy else cy
-			fr := coord(p, chain, tag, "fr", 2, "0%", b)
+			fx := coord(p, chain, tag, "fx", 0, "50%", b, fs) if has_fx else cx
+			fy := coord(p, chain, tag, "fy", 1, "50%", b, fs) if has_fy else cy
+			fr := coord(p, chain, tag, "fr", 2, "0%", b, fs)
 			s.v = {cx, cy, r, fx, fy, fr}
 			if r <= 0 {
 				// Painted with the last stop's color (below).
@@ -3843,7 +3840,7 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 				s.transform = t
 			}
 		}
-		num :: proc(p: ^Parser, chain: []u32, name: string, axis: int, bbox: bool) -> f32 {
+		num :: proc(p: ^Parser, chain: []u32, name: string, axis: int, bbox: bool, fs: f32) -> f32 {
 			v, _, ok := chain_attr(p, chain, name, "pattern")
 			if !ok {
 				return 0
@@ -3852,13 +3849,10 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 			if !lok {
 				return 0
 			}
-			if bbox {
-				return l.v / 100 if l.unit == .Percent else l.v
-			}
-			return length_px(l, percent_base(p, axis), 16)
+			return length_px(l, 1 if bbox else percent_base(p, axis), fs)
 		}
-		b := s.bbox_units
-		s.rect = {num(p, chain, "x", 0, b), num(p, chain, "y", 1, b), num(p, chain, "width", 0, b), num(p, chain, "height", 1, b)}
+		b, fs := s.bbox_units, pst.font_size
+		s.rect = {num(p, chain, "x", 0, b, fs), num(p, chain, "y", 1, b, fs), num(p, chain, "width", 0, b, fs), num(p, chain, "height", 1, b, fs)}
 		if s.rect.w <= 0 || s.rect.h <= 0 {
 			return -1
 		}
@@ -4005,7 +3999,7 @@ mask :: proc(p: ^Parser, el: u32) -> i32 {
 	m.content_bbox = cunits == "objectBoundingBox"
 	m.alpha = st.mask_alpha
 	if m.bbox_units {
-		frac :: proc(e: ^xml.Element, name: string, def: f32) -> f32 {
+		frac :: proc(e: ^xml.Element, name: string, def, fs: f32) -> f32 {
 			v, ok := attr(e, name)
 			if !ok {
 				return def
@@ -4014,9 +4008,9 @@ mask :: proc(p: ^Parser, el: u32) -> i32 {
 			if !lok {
 				return def
 			}
-			return l.v / 100 if l.unit == .Percent else l.v
+			return length_px(l, 1, fs)
 		}
-		m.rect = {frac(e, "x", -0.1), frac(e, "y", -0.1), frac(e, "width", 1.2), frac(e, "height", 1.2)}
+		m.rect = {frac(e, "x", -0.1, st.font_size), frac(e, "y", -0.1, st.font_size), frac(e, "width", 1.2, st.font_size), frac(e, "height", 1.2, st.font_size)}
 	} else {
 		vp := viewport(p)
 		m.rect = {
@@ -4380,7 +4374,7 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 			h     = attr_length(p, e, "height", 1, 1.2 * vp.y, st.font_size),
 		}
 	} else {
-		frac :: proc(e: ^xml.Element, name: string, def: f32) -> f32 {
+		frac :: proc(e: ^xml.Element, name: string, def, fs: f32) -> f32 {
 			v, ok := attr(e, name)
 			if !ok {
 				return def
@@ -4389,14 +4383,14 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 			if !lok {
 				return def
 			}
-			return l.v / 100 if l.unit == .Percent else l.v
+			return length_px(l, 1, fs)
 		}
 		f.region = {
 			units = .Object_Bounding_Box,
-			x     = frac(e, "x", -0.1),
-			y     = frac(e, "y", -0.1),
-			w     = frac(e, "width", 1.2),
-			h     = frac(e, "height", 1.2),
+			x     = frac(e, "x", -0.1, st.font_size),
+			y     = frac(e, "y", -0.1, st.font_size),
+			w     = frac(e, "width", 1.2, st.font_size),
+			h     = frac(e, "height", 1.2, st.font_size),
 		}
 	}
 	if f.region.w <= 0 || f.region.h <= 0 {
@@ -4504,11 +4498,7 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 			if !lok {
 				continue
 			}
-			if f.prim_bbox {
-				sub.v[k] = l.v / 100 if l.unit == .Percent else l.v
-			} else {
-				sub.v[k] = length_px(l, percent_base(p, k % 2), st.font_size)
-			}
+			sub.v[k] = length_px(l, 1 if f.prim_bbox else percent_base(p, k % 2), st.font_size)
 			sub.set |= 1 << u8(k)
 		}
 		prim := vg.Filter_Primitive {

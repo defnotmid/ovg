@@ -2478,3 +2478,22 @@ test_svg_paint_server_empty_transform_inheritance :: proc(t: ^testing.T) {
 	testing.expect(t, close_to(px(&s, 60, 20), [4]u8{0, 255, 0, 255}, 1))
 	testing.expect_value(t, px(&s, 110, 30), [4]u8{0, 255, 0, 255})
 }
+
+@(test)
+test_svg_obb_absolute_units :: proc(t: ^testing.T) {
+	markup := `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+		<defs>
+			<linearGradient id="g" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="1in" y2="50%">
+				<stop offset="0" stop-color="blue"/>
+				<stop offset="1" stop-color="lime"/>
+			</linearGradient>
+		</defs>
+		<rect width="100" height="100" fill="url(#g)"/>
+	</svg>`
+	doc, err := parse(transmute([]u8)markup)
+	defer destroy(&doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(doc.servers), 1)
+	testing.expect_value(t, doc.servers[0].v[2], 96)
+	testing.expect_value(t, doc.servers[0].v[3], 0.5)
+}
