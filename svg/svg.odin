@@ -3719,9 +3719,10 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 				// the coordinate space gradientTransform operates in.
 				ref_box := vg.Vec2{1, 1} if s.bbox_units else viewport(p)
 				t = apply_transform_origin(t, gst.transform_origin, ref_box)
-				if invertible(t) {
-					s.transform = t
+				if !invertible(t) {
+					return -1
 				}
+				s.transform = t
 			}
 		}
 		coord :: proc(p: ^Parser, chain: []u32, tag, name: string, axis: int, def: string, bbox: bool) -> f32 {
@@ -3817,9 +3818,10 @@ server :: proc(p: ^Parser, el: u32) -> i32 {
 				// patternTransform operates in user space, so transform-origin
 				// resolves against the nearest SVG viewport.
 				t = apply_transform_origin(t, pst.transform_origin, viewport(p))
-				if invertible(t) {
-					s.transform = t
+				if !invertible(t) {
+					return -1
 				}
+				s.transform = t
 			}
 		}
 		num :: proc(p: ^Parser, chain: []u32, name: string, axis: int, bbox: bool) -> f32 {

@@ -2428,3 +2428,26 @@ test_svg_zero_viewbox_disables_rendering :: proc(t: ^testing.T) {
 		testing.expect_value(t, px(&s, 40, 40), [4]u8{0, 255, 0, 255})
 	}
 }
+
+@(test)
+test_svg_paint_server_non_invertible_transform :: proc(t: ^testing.T) {
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80">
+		<defs>
+			<linearGradient id="lg" gradientTransform="scale(0)"><stop offset="0" stop-color="red"/></linearGradient>
+			<radialGradient id="rg" gradientTransform="matrix(0,0,0,0,0,0)"><stop offset="0" stop-color="red"/></radialGradient>
+			<pattern id="pat" width="40" height="40" patternUnits="userSpaceOnUse" patternTransform="scale(1 0)"><rect width="40" height="40" fill="red"/></pattern>
+		</defs>
+		<rect x="0" y="0" width="40" height="40" fill="url(#lg) lime"/>
+		<rect x="40" y="0" width="40" height="40" fill="url(#rg) lime"/>
+		<rect x="80" y="0" width="40" height="40" fill="url(#pat) lime"/>
+		<rect x="0" y="40" width="40" height="40" fill="url(#lg)"/>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, px(&s, 60, 20), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, px(&s, 100, 20), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, px(&s, 20, 60), [4]u8{255, 255, 255, 255})
+}
