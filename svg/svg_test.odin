@@ -2727,3 +2727,39 @@ test_svg_use_shadow_tree_css_scoping :: proc(t: ^testing.T) {
 	fx_draw(&s)
 	testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 255, 0, 255})
 }
+
+@(test)
+test_svg_filter_negative_std_deviation_per_axis :: proc(t: ^testing.T) {
+	// Filter Effects Module Level 1 §9.14 (feGaussianBlur) / §9.12 (feDropShadow)
+	// does not state a per-axis rule for negative stdDeviation; ovg clamps each
+	// negative axis to 0 consistently with the one-axis zero rule, matching WPT
+	// feGaussianBlur/feDropShadow-negative-deviation, Chromium 158 (Blink), and
+	// Zen (Gecko).
+	markup := `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+		<defs>
+			<filter id="fb">
+				<feGaussianBlur stdDeviation="-1"/>
+				<feGaussianBlur stdDeviation="-1 -1"/>
+				<feGaussianBlur stdDeviation="1 -1"/>
+				<feGaussianBlur stdDeviation="-1 1"/>
+			</filter>
+			<filter id="fd">
+				<feDropShadow stdDeviation="-1"/>
+				<feDropShadow stdDeviation="-1 -1"/>
+				<feDropShadow stdDeviation="1 -1"/>
+				<feDropShadow stdDeviation="-1 1"/>
+			</filter>
+		</defs>
+		<rect width="10" height="10" filter="url(#fb)"/>
+		<rect width="10" height="10" filter="url(#fd)"/>
+	</svg>`
+	doc, err := parse(transmute([]u8)markup)
+	defer destroy(&doc)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(doc.filter_prims), 8)
+	expected := [4][2]f32{{0, 0}, {0, 0}, {1, 0}, {0, 1}}
+	for i in 0 ..< 4 {
+		testing.expect_value(t, doc.filter_prims[i].std, expected[i])
+		testing.expect_value(t, doc.filter_prims[4 + i].std, expected[i])
+	}
+}

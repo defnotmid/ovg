@@ -4617,9 +4617,8 @@ filter_def :: proc(p: ^Parser, el: u32) -> i32 {
 					}
 				}
 			}
-			if sx < 0 || sy < 0 {
-				sx, sy = 0, 0
-			}
+			sx = max(sx, 0)
+			sy = max(sy, 0)
 			prim.std = {sx, sy}
 			if prim.op == .Drop_Shadow {
 				prim.dx = num(ce, "dx", 2)
