@@ -1107,7 +1107,9 @@ ref :: proc(p: ^Parser, ref: string) -> (u32, bool) {
 			return 0, false
 		}
 		r = strings.trim_space(r[4:end])
-		r = strings.trim(r, "'\"")
+		if len(r) >= 2 && (r[0] == '\'' || r[0] == '"') && r[len(r) - 1] == r[0] {
+			r = strings.trim_space(r[1:len(r) - 1])
+		}
 	}
 	if !strings.has_prefix(r, "#") {
 		return 0, false

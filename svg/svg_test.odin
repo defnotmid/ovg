@@ -2763,3 +2763,24 @@ test_svg_filter_negative_std_deviation_per_axis :: proc(t: ^testing.T) {
 		testing.expect_value(t, doc.filter_prims[4 + i].std, expected[i])
 	}
 }
+
+@(test)
+test_svg_url_quoted_whitespace :: proc(t: ^testing.T) {
+	// Per SVG 2 §16.1.7 / §16.1.7.1 (Processing of URL references) and WHATWG
+	// URL Standard §4.4 (via CSS Values and Units 3 §3.4.1), leading and
+	// trailing spaces inside quoted url(' #id ') references are stripped while
+	// spaces inside the id itself remain invalid.
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+		<defs>
+			<linearGradient id="g"><stop offset="0" stop-color="lime"/></linearGradient>
+		</defs>
+		<rect x="0" y="0" width="40" height="40" fill="url(' #g ') red"/>
+		<rect x="40" y="0" width="40" height="40" fill="url(' # bad ') lime"/>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	testing.expect_value(t, px(&s, 20, 20), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, px(&s, 60, 20), [4]u8{0, 255, 0, 255})
+}
