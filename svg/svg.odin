@@ -106,6 +106,7 @@ Node :: struct {
 Paint_Kind :: enum u8 {
 	None,
 	Color,
+	Current_Color,
 	// `server` indexes `Document.servers`.
 	Server,
 	Context_Fill,
@@ -133,6 +134,7 @@ Style :: struct {
 	// Computed stroke paint (kept even when stroke_width <= 0 so `context-stroke`
 	// can read it; strokes draw only when stroke_width > 0).
 	stroke:         Paint,
+	color:          vg.Color,
 	fill_opacity:   f32,
 	stroke_opacity: f32,
 	stroke_width:   f32,
@@ -1323,11 +1325,11 @@ compute_style :: proc(p: ^Parser, el: u32, parent: ^Computed) -> Computed {
 			declare(p, &st, parent, prop, v)
 		}
 	}
-	if st.fill_current {
-		st.fill = {kind = .Color, color = st.color}
+	if st.fill_current || st.fill.kind == .Current_Color {
+		st.fill = {kind = .Current_Color, color = st.color}
 	}
-	if st.stroke_current {
-		st.stroke = {kind = .Color, color = st.color}
+	if st.stroke_current || st.stroke.kind == .Current_Color {
+		st.stroke = {kind = .Current_Color, color = st.color}
 	}
 	return st
 }
@@ -1349,7 +1351,7 @@ props := [Prop]Prop_Info {
 	.Fill = {"fill", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.fill = parse_paint(p, v, st, parent.fill)
 			st.fill_decl = true
-			st.fill_current = v == "currentColor" || v == "currentcolor"
+			st.fill_current = st.fill.kind == .Current_Color
 		}, proc(st, from: ^Computed) {st.fill, st.fill_current = from.fill, from.fill_current}},
 	.Fill_Opacity = {"fill-opacity", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.fill_opacity = opacity(v)
@@ -1360,7 +1362,7 @@ props := [Prop]Prop_Info {
 	.Stroke = {"stroke", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.stroke = parse_paint(p, v, st, parent.stroke)
 			st.stroke_decl = true
-			st.stroke_current = v == "currentColor" || v == "currentcolor"
+			st.stroke_current = st.stroke.kind == .Current_Color
 		}, proc(st, from: ^Computed) {st.stroke, st.stroke_current = from.stroke, from.stroke_current}},
 	.Stroke_Opacity = {"stroke-opacity", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			st.stroke_opacity = opacity(v)
@@ -1417,7 +1419,7 @@ props := [Prop]Prop_Info {
 		}, proc(st, from: ^Computed) {st.display_none = from.display_none}},
 	.Color = {"color", true, proc(p: ^Parser, st, parent: ^Computed, v: string) {
 			// currentColor: the inherited colour, already there.
-			if v != "currentColor" {
+			if !strings.equal_fold(v, "currentcolor") {
 				if c, ok := vg.css_color_parse(v); ok {
 					st.color = c
 				}
@@ -1819,7 +1821,7 @@ blend_mode :: proc(v: string) -> vg.Blend_Mode {
 // A color value; `currentColor` is `current`, anything unparsable black.
 @(private)
 parse_color :: proc(v: string, current: vg.Color) -> vg.Color {
-	if v == "currentColor" || v == "currentcolor" {
+	if strings.equal_fold(v, "currentcolor") {
 		return current
 	}
 	c, _ := vg.css_color_parse(v)
@@ -1831,14 +1833,15 @@ parse_paint :: proc(p: ^Parser, v: string, st: ^Computed, parent: Paint) -> Pain
 	switch v {
 	case "none":
 		return {}
-	case "currentColor", "currentcolor":
-		return {kind = .Color, color = st.color}
 	case "context-fill":
 		p.uses_context_paint = true
 		return {kind = .Context_Fill}
 	case "context-stroke":
 		p.uses_context_paint = true
 		return {kind = .Context_Stroke}
+	}
+	if strings.equal_fold(v, "currentcolor") {
+		return {kind = .Current_Color, color = st.color}
 	}
 	if strings.has_prefix(v, "url(") {
 		end := strings.index_byte(v, ')')
@@ -2753,6 +2756,7 @@ shape_style :: proc(p: ^Parser, st: ^Computed) -> Style {
 	return {
 		fill           = st.fill,
 		stroke         = st.stroke,
+		color          = st.color,
 		fill_opacity   = st.fill_opacity,
 		stroke_opacity = st.stroke_opacity,
 		stroke_width   = st.stroke_width,

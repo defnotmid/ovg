@@ -867,7 +867,7 @@ draw_shape :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip
 	aa := .Crisp not_in n.flags
 	// Paints first: pattern tiles draw with the scratch path.
 	fill, stroke: vg.Paint
-	has_fill := paint(d, &fill, s.fill, s.fill_opacity, fill_ov, n.bbox, clip_mode)
+	has_fill := paint(d, &fill, s.fill, s.fill_opacity, fill_ov, n.bbox, clip_mode, s.color)
 	has_stroke := false
 	if !clip_mode && s.stroke_width > 0 {
 		if s.stroke.kind >= .Server && stroke_ov == nil && paint_is_pattern(d, s.stroke) {
@@ -885,7 +885,7 @@ draw_shape :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip
 			}
 			d.has_pattern_bbox = true
 		}
-		has_stroke = paint(d, &stroke, s.stroke, s.stroke_opacity, stroke_ov, n.bbox, false)
+		has_stroke = paint(d, &stroke, s.stroke, s.stroke_opacity, stroke_ov, n.bbox, false, s.color)
 		d.has_pattern_bbox = false
 	}
 	has_markers := !clip_mode && sh.markers.count > 0
@@ -1002,7 +1002,7 @@ paint_server :: proc(d: ^Draw, out: ^vg.Paint, server: i32, bbox: vg.Rect, user_
 // Sets `out` to the ovg paint for an SVG paint over an element with `bbox`;
 // false for none (or a bounding-box paint on an element without area).
 @(private)
-paint :: proc(d: ^Draw, out: ^vg.Paint, sp: Paint, opacity: f32, ov: Maybe(vg.Color), bbox: vg.Rect, clip_mode: bool) -> bool {
+paint :: proc(d: ^Draw, out: ^vg.Paint, sp: Paint, opacity: f32, ov: Maybe(vg.Color), bbox: vg.Rect, clip_mode: bool, color: vg.Color) -> bool {
 	if clip_mode {
 		if sp.kind == .None {
 			return false
@@ -1020,6 +1020,8 @@ paint :: proc(d: ^Draw, out: ^vg.Paint, sp: Paint, opacity: f32, ov: Maybe(vg.Co
 		return false
 	case .Color:
 		out^ = vg.paint_color(sp.color)
+	case .Current_Color:
+		out^ = vg.paint_color(color)
 	case .Server:
 		if !paint_server(d, out, sp.server, bbox, {}, false) {
 			return false
@@ -1032,6 +1034,8 @@ paint :: proc(d: ^Draw, out: ^vg.Paint, sp: Paint, opacity: f32, ov: Maybe(vg.Co
 		#partial switch rp.paint.kind {
 		case .Color:
 			out^ = vg.paint_color(rp.paint.color)
+		case .Current_Color:
+			out^ = vg.paint_color(color)
 		case .Server:
 			if !paint_server(d, out, rp.paint.server, rp.bbox, rp.xform, true) {
 				return false
@@ -1098,7 +1102,7 @@ draw_text :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip_
 			d.pattern_bbox = {}
 			d.has_pattern_bbox = true
 		}
-		has_fill := paint(d, &fill, s.fill, s.fill_opacity, fo, n.bbox, clip_mode)
+		has_fill := paint(d, &fill, s.fill, s.fill_opacity, fo, n.bbox, clip_mode, s.color)
 		d.has_pattern_bbox = false
 		fill.fill_rule = .Non_Zero
 		has_stroke := false
@@ -1112,7 +1116,7 @@ draw_text :: proc(d: ^Draw, n: ^Node, fill_ov, stroke_ov: Maybe(vg.Color), clip_
 				}
 				d.has_pattern_bbox = true
 			}
-			has_stroke = paint(d, &stroke, s.stroke, s.stroke_opacity, so, n.bbox, false)
+			has_stroke = paint(d, &stroke, s.stroke, s.stroke_opacity, so, n.bbox, false, s.color)
 			d.has_pattern_bbox = false
 			stroke_settings(&stroke, s, doc, 0)
 		}

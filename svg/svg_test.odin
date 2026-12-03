@@ -2537,3 +2537,28 @@ test_svg_marker_180_reversal_quadrants :: proc(t: ^testing.T) {
 		testing.expect_value(t, px(&s, pt[0], pt[1]), [4]u8{0, 255, 0, 255})
 	}
 }
+
+@(test)
+test_svg_current_color_fallback_and_context :: proc(t: ^testing.T) {
+	s: Fx
+	defer fx_close(&s)
+	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20">
+		<defs>
+			<g id="g" color="lime">
+				<rect width="20" height="20" fill="context-fill" stroke="context-stroke" stroke-width="6"/>
+			</g>
+		</defs>
+		<g fill="url(#missing) currentColor" color="red">
+			<rect x="0" y="0" width="20" height="20" color="lime"/>
+		</g>
+		<g color="red">
+			<use x="25" y="0" href="#g" fill="currentColor" stroke="none"/>
+			<use x="55" y="0" href="#g" fill="none" stroke="currentColor"/>
+		</g>
+	</svg>`)
+	testing.expect_value(t, err, Error.None)
+	fx_draw(&s)
+	testing.expect_value(t, px(&s, 10, 10), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, px(&s, 35, 10), [4]u8{0, 255, 0, 255})
+	testing.expect_value(t, px(&s, 55, 10), [4]u8{0, 255, 0, 255})
+}
