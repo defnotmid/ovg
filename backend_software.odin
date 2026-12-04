@@ -126,6 +126,9 @@ Software_Backend :: struct {
 	// band's 150 KB or so would open a first block of 4 MiB, zeroed.
 	lanes_free:    [dynamic]^Sw_Lanes,
 	lanes_lock:    sync.Mutex,
+	// Serializes allocator access for device-image buffers made on workers and
+	// retired on the render thread.
+	image_lock:    sync.Mutex,
 	// Every draw through the shader, none through the direct solid fill
 	// (sw_fill_solid) or image blit (sw_blit_image): what
 	// test_sw_fast_paths_match_shader holds them to.
@@ -388,6 +391,13 @@ software_backend :: proc(b: ^Software_Backend) -> Backend {
 		transient_by_lifetime = true,
 		create_program = sw_create_program,
 		delete_program = sw_delete_program,
+		maker_init     = sw_maker_init,
+		maker_make     = sw_maker_make,
+		maker_destroy  = sw_maker_destroy,
+		create_target  = sw_create_target,
+		retire_image   = sw_retire_image,
+		mark_published = sw_mark_published,
+		current_point  = sw_current_point,
 	}
 }
 
@@ -465,6 +475,98 @@ sw_delete_image :: proc(data: rawptr, img: Backend_Image, id: Image_Id) {
 		b.target = {}
 	}
 	delete(img.pixels, b.allocator)
+}
+
+@(private = "file")
+sw_maker_init :: proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, Error) {
+	return nil, nil
+}
+
+@(private = "file")
+sw_maker_make :: proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Device_Image) -> (Device_Image, Error) {
+	b := (^Software_Backend)(data)
+	retire_reuse := proc(b: ^Software_Backend, reuse: Device_Image) {
+		if reuse.backing.pixels != nil && reuse.backing.user == nil {
+			sync.lock(&b.image_lock)
+			delete(reuse.backing.pixels, b.allocator)
+			sync.unlock(&b.image_lock)
+		}
+	}
+	if src.format == {} {
+		retire_reuse(b, reuse)
+		return {}, .Unsupported_Format
+	}
+	clean_flags := flags - {.Transient}
+	info := Image_Info{clean_flags, src.width, src.height, src.format}
+	bpp := bytes_per_pixel(info.format)
+	row := src.width * bpp
+	src_stride := image_source_stride(src)
+	if src.width > 0 && src.height > 0 && (src_stride < row || len(src.data) < int(src.height - 1) * int(src_stride) + int(row)) {
+		retire_reuse(b, reuse)
+		return {}, .Image_Update_Out_Of_Bounds
+	}
+	chain := image_chain_bytes(info)
+	reusable := reuse.backing.pixels != nil && reuse.backing.user == nil &&
+		reuse.info.width == info.width && reuse.info.height == info.height &&
+		reuse.info.format == info.format && image_level_count(reuse.info) == image_level_count(info) &&
+		len(reuse.backing.pixels) >= chain
+	pixels: []u8
+	if reusable {
+		pixels = reuse.backing.pixels
+	} else {
+		sync.lock(&b.image_lock)
+		if reuse.backing.pixels != nil && reuse.backing.user == nil {
+			delete(reuse.backing.pixels, b.allocator)
+		}
+		alloc_err: mem.Allocator_Error
+		pixels, alloc_err = sw_make_pixels(chain, b.allocator)
+		sync.unlock(&b.image_lock)
+		if alloc_err != nil {
+			return {}, .Out_Of_Memory
+		}
+	}
+	for r in 0 ..< src.height {
+		copy(pixels[r * row:][:row], src.data[r * src_stride:][:row])
+	}
+	lvl0 := int(row * src.height)
+	if .Generate_Mipmaps in info.flags && chain > lvl0 {
+		image_levels_build_from_src(info, src, pixels[lvl0:])
+	}
+	return {info = info, backing = {pixels = pixels}}, nil
+}
+
+@(private = "file")
+sw_maker_destroy :: proc(data: rawptr, state: rawptr) {}
+
+@(private = "file")
+sw_create_target :: proc(data: rawptr, info: Image_Info) -> (Device_Image, Error) {
+	b := (^Software_Backend)(data)
+	n := image_chain_bytes(info)
+	sync.lock(&b.image_lock)
+	pixels, err := sw_make_pixels(n, b.allocator)
+	sync.unlock(&b.image_lock)
+	if err != nil {
+		return {}, .Out_Of_Memory
+	}
+	return {info = info, backing = {pixels = pixels}}, nil
+}
+
+@(private = "file")
+sw_retire_image :: proc(data: rawptr, img: Device_Image, published: bool) {
+	b := (^Software_Backend)(data)
+	if img.backing.pixels != nil && img.backing.user == nil {
+		sync.lock(&b.image_lock)
+		delete(img.backing.pixels, b.allocator)
+		sync.unlock(&b.image_lock)
+	}
+}
+
+@(private = "file")
+sw_mark_published :: proc(data: rawptr) {}
+
+@(private = "file")
+sw_current_point :: proc(data: rawptr) -> u64 {
+	return 0
 }
 
 @(private = "file")
@@ -998,6 +1100,16 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_F
 			case Cmd_Clear_Rect:
 				sw_bin(&run, fill, {u32(k), SW_NO_INSTANCE}, max(r.y0, i32(c.y)), min(r.y1, i32(c.y + c.h)))
 			case Cmd_Draw_Shapes:
+				if image_id_valid(cmd.image) {
+					if _, tex_ok := lookup_texture(images, cmd.image); !tex_ok {
+						continue
+					}
+				}
+				if image_id_valid(cmd.clip_image) {
+					if _, clip_ok := lookup_texture(images, cmd.clip_image); !clip_ok {
+						continue
+					}
+				}
 				if !fill && c.group != 0 && c.instances.count > 0 {
 					needs += {.Marker_Group if frame.shapes[c.instances.start].marker != .None else .Shape_Group}
 				}

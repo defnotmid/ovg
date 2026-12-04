@@ -73,7 +73,8 @@ slot_map_remove :: proc(m: ^Slot_Map($T), key: Key) -> (value: T, ok: bool) {
 	value = slot.value
 	slot.value = {}
 	slot.occupied = false
-	slot.gen += 1
+	// Keep bit 31 free so frame-scoped Image_Ids can use IMAGE_KEY_FRAME_BIT.
+	slot.gen = (slot.gen + 1) & 0x7fffffff
 	if slot.gen == 0 {
 		slot.gen = 1
 	}

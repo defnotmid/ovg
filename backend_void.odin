@@ -34,5 +34,19 @@ void_backend :: proc(b: ^Void_Backend) -> Backend {
 			return {}, nil
 		},
 		delete_program = proc(data: rawptr, program: Backend_Program) {},
+		maker_init = proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, Error) {
+			return nil, nil
+		},
+		maker_make = proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Device_Image) -> (Device_Image, Error) {
+			info := Image_Info{flags - {.Transient}, src.width, src.height, src.format}
+			return {info = info}, nil
+		},
+		maker_destroy = proc(data: rawptr, state: rawptr) {},
+		create_target = proc(data: rawptr, info: Image_Info) -> (Device_Image, Error) {
+			return {info = info}, nil
+		},
+		retire_image = proc(data: rawptr, img: Device_Image, published: bool) {},
+		mark_published = proc(data: rawptr) {},
+		current_point = proc(data: rawptr) -> u64 { return 0 },
 	}
 }

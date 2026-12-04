@@ -2,6 +2,7 @@ package ovg
 
 import "base:runtime"
 import "core:math"
+import "core:mem"
 import "core:simd"
 import "core:slice"
 
@@ -688,11 +689,30 @@ turbulence_uniforms :: proc "contextless" (t: Turbulence, half: bool) -> (frag: 
 }
 
 // Backend-owned state for one image. CPU backends keep `pixels`; GPU
-// backends keep their texture in `user` (or a numeric name in `handle`).
+// backends keep their texture in `handle` (and `user != nil` when
+// borrowed).
 Backend_Image :: struct {
 	pixels: []u8,
 	handle: u32,
 	user:   rawptr,
+}
+
+// Device image made by an `Image_Maker` or `renderer_create_target` before
+// publishing (`image_publish`, `image_replace`) or returned from
+// `image_replace` for reuse or `image_destroy`.
+Device_Image :: struct {
+	info:    Image_Info,
+	backing: Backend_Image,
+	ready:   u64,
+}
+
+// Uploads pixels into device images on any thread (e.g. a `work.Pool`
+// worker) without racing the render thread (`image_maker_init`,
+// `make_image`, `image_maker_destroy`).
+Image_Maker :: struct {
+	backend:   Backend,
+	allocator: mem.Allocator,
+	state:     rawptr,
 }
 
 // Image ids name their canvas: Key.idx holds the canvas's owner index
@@ -939,6 +959,7 @@ image_table_copy_pixels :: proc(t: ^Image_Table, src: Image_Source) -> Range {
 Image_Entry :: struct {
 	info:     Image_Info,
 	image:    Backend_Image,
+	ready:    u64,
 	// No storage: a stand-in, resolved to the image it stands for.
 	virtual:  bool,
 	stands_for: Image_Id,
@@ -954,31 +975,39 @@ Image_Entry :: struct {
 
 // The images a renderer backs, for every canvas that feeds it: a slot table
 // per owner (renderer_target), indexed by the ids' slots, and the keyed
-// images (create_image_shared, vgg.borrow_texture) by key. Backends
-// receive it in `render` to resolve the images a frame names.
+// images (create_image_shared, vgg.borrow_texture) by key, plus device
+// images published to the renderer (owner 0). Backends receive it in
+// `render` to resolve the images a frame names.
 Image_Store :: struct {
-	backend: Backend,
-	owners:  [dynamic]Slot_Map(Image_Entry),
-	keyed:   Slot_Map(Image_Entry),
-	keys:    map[u64]Key,
+	backend:   Backend,
+	published: Slot_Map(Image_Entry),
+	owners:    [dynamic]Slot_Map(Image_Entry),
+	keyed:     Slot_Map(Image_Entry),
+	keys:      map[u64]Key,
 }
 
 @(private)
 image_store_init :: proc(s: ^Image_Store, backend: Backend, allocator := context.allocator) {
 	s.backend = backend
+	slot_map_init(&s.published, allocator)
 	s.owners = make([dynamic]Slot_Map(Image_Entry), allocator)
 	slot_map_init(&s.keyed, allocator)
 	s.keys = make(map[u64]Key, allocator)
 }
 
-// Image `id`'s entry: a stand-in's is the entry of the image it stands for
-// once one is set, and a keyed image's alias resolves to its backing's,
-// its info (sampling flags) the alias's own. Nil for an id the store
-// doesn't hold.
+// Image `id`'s entry: a published device image (owner 0, returning false
+// when `id.info` differs from the stored entry's `info` after a resizing
+// `image_replace`), a stand-in resolved to its target, or a keyed alias.
 image_store_get :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Entry, bool) {
 	e := image_store_entry(s, id)
 	if e == nil {
 		return {}, false
+	}
+	if image_id_owner(id) == 0 {
+		if e.info != id.info {
+			return {}, false
+		}
+		return e^, true
 	}
 	if e.virtual {
 		if e.stands_for == {} {
@@ -1009,6 +1038,9 @@ image_store_info :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Info, bool) {
 @(private)
 image_store_entry :: proc(s: ^Image_Store, id: Image_Id) -> ^Image_Entry {
 	o := image_id_owner(id)
+	if o == 0 {
+		return slot_map_get(&s.published, id.key)
+	}
 	if int(o) >= len(s.owners) {
 		return nil
 	}
@@ -1066,30 +1098,57 @@ image_chain_bytes :: proc "contextless" (info: Image_Info) -> int {
 	return n
 }
 
+// The bytes an image's mip levels above level 0 take (0 without mips).
+image_mips_bytes :: proc "contextless" (info: Image_Info) -> int {
+	lvl0 := int(info.width) * int(info.height) * int(bytes_per_pixel(info.format))
+	return max(image_chain_bytes(info) - lvl0, 0)
+}
+
 // Builds levels 1 and on of `chain` (image_chain_bytes, level 0 written)
-// from level 0, each level from the one before: a texel is the average of
-// the area of the level below that it covers (2 x 2 texels, or a fractional
-// 2-3 a side where that level is odd), so a minified image averages what
-// each pixel covers. Straight-alpha RGBA8 averages colour weighted by
-// alpha, so the colour of transparent texels does not bleed in. A level
-// halving an 8-bit one exactly averages each 2 x 2; any other takes each
-// axis's weights from a table made once for the level. The format and the
-// alpha are fixed per level, outside the loops.
+// from level 0, each level from the one before.
 image_levels_build :: proc(info: Image_Info, chain: []u8) {
+	lvl0 := int(info.width) * int(info.height) * int(bytes_per_pixel(info.format))
+	if len(chain) <= lvl0 {
+		return
+	}
+	image_levels_build_from_src(info, {info.format, chain[:lvl0], info.width, info.height, 0}, chain[lvl0:])
+}
+
+// Builds levels 1 and on into `mips` (image_mips_bytes) directly from `src`
+// (level 0, reading `src.row_stride` without copying level 0), each level
+// from the one before: a texel is the average of the area of the level below
+// that it covers (2 x 2 texels, or a fractional 2-3 a side where that level
+// is odd), so a minified image averages what each pixel covers. Straight-alpha
+// RGBA8 averages colour weighted by alpha, so the colour of transparent texels
+// does not bleed in. A level halving an 8-bit one exactly averages each
+// 2 x 2; any other takes each axis's weights from a table made once for the
+// level. The format and the alpha are fixed per level, outside the loops.
+image_levels_build_from_src :: proc(info: Image_Info, src_img: Image_Source, mips: []u8) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	bpp := int(bytes_per_pixel(info.format))
+	lvl0 := int(info.width) * int(info.height) * bpp
 	straight := info.format == .RGBA8 && .Premultiplied not_in info.flags
 	for l in 1 ..< image_level_count(info) {
 		sw, sh, src_at := image_level(info, l - 1)
 		dw, dh, dst_at := image_level(info, l)
-		src, dst := chain[src_at:], chain[dst_at:]
+		src_bytes: []u8
+		src_stride: int
+		if l == 1 {
+			src_bytes = src_img.data
+			src_stride = int(image_source_stride(src_img))
+		} else {
+			src_bytes = mips[src_at - lvl0:]
+			src_stride = int(sw) * bpp
+		}
+		dst := mips[dst_at - lvl0:]
 		if sw == 2 * dw && sh == 2 * dh && (info.format == .RGBA8 || info.format == .Gray8) {
 			switch {
 			case info.format == .Gray8:
-				level_halve_u8(src, dst, int(dw), int(dh), 1, false)
+				level_halve_u8(src_bytes, dst, int(dw), int(dh), src_stride, 1, false)
 			case straight:
-				level_halve_u8(src, dst, int(dw), int(dh), 4, true)
+				level_halve_u8(src_bytes, dst, int(dw), int(dh), src_stride, 4, true)
 			case:
-				level_halve_u8(src, dst, int(dw), int(dh), 4, false)
+				level_halve_u8(src_bytes, dst, int(dw), int(dh), src_stride, 4, false)
 			}
 			continue
 		}
@@ -1098,16 +1157,16 @@ image_levels_build :: proc(info: Image_Info, chain: []u8) {
 		switch info.format {
 		case .RGBA8:
 			if straight {
-				level_area_u8(src, dst, int(sw), int(dw), xs, ys, 4, true)
+				level_area_u8(src_bytes, dst, int(sw), int(dw), src_stride, xs, ys, 4, true)
 			} else {
-				level_area_u8(src, dst, int(sw), int(dw), xs, ys, 4, false)
+				level_area_u8(src_bytes, dst, int(sw), int(dw), src_stride, xs, ys, 4, false)
 			}
 		case .Gray8:
-			level_area_u8(src, dst, int(sw), int(dw), xs, ys, 1, false)
+			level_area_u8(src_bytes, dst, int(sw), int(dw), src_stride, xs, ys, 1, false)
 		case .Gray16:
-			level_area_16(.Gray16, src, dst, int(sw), int(dw), xs, ys)
+			level_area_16(.Gray16, src_bytes, dst, int(dw), src_stride, xs, ys)
 		case .RGBA16F:
-			level_area_16(.RGBA16F, src, dst, int(sw), int(dw), xs, ys)
+			level_area_16(.RGBA16F, src_bytes, dst, int(dw), src_stride, xs, ys)
 		}
 	}
 }
@@ -1142,7 +1201,7 @@ level_taps :: proc(n, m: int) -> []Level_Taps {
 // (`ch` channels; straight-alpha colour times alpha, divided back once a
 // texel).
 @(private = "file")
-level_area_u8 :: proc(src, dst: []u8, sw, dw: int, xs, ys: []Level_Taps, $ch: int, $straight: bool) {
+level_area_u8 :: proc(src, dst: []u8, sw, dw, src_stride: int, xs, ys: []Level_Taps, $ch: int, $straight: bool) {
 	across := make([]#simd[4]f32, 4 * dw, context.temp_allocator)
 	// The source row each of `across`'s four rows holds (row r in slot r % 4).
 	held := [4]int{-1, -1, -1, -1}
@@ -1154,7 +1213,7 @@ level_area_u8 :: proc(src, dst: []u8, sw, dw: int, xs, ys: []Level_Taps, $ch: in
 				continue
 			}
 			held[slot] = r
-			row := src[r * sw * ch:][:sw * ch]
+			row := src[r * src_stride:][:sw * ch]
 			out := across[slot * dw:][:dw]
 			#no_bounds_check for tx, x in xs {
 				sum: #simd[4]f32
@@ -1196,11 +1255,11 @@ level_area_u8 :: proc(src, dst: []u8, sw, dw: int, xs, ys: []Level_Taps, $ch: in
 // An 8-bit level halved exactly: each texel the rounded mean of its 2 x 2,
 // straight-alpha colour weighted by alpha (none where all four are clear).
 @(private = "file")
-level_halve_u8 :: proc(src, dst: []u8, dw, dh: int, $ch: int, $straight: bool) {
+level_halve_u8 :: proc(src, dst: []u8, dw, dh, src_stride: int, $ch: int, $straight: bool) {
 	sw := 2 * dw
 	for y in 0 ..< dh {
-		r0 := src[2 * y * sw * ch:][:sw * ch]
-		r1 := src[(2 * y + 1) * sw * ch:][:sw * ch]
+		r0 := src[2 * y * src_stride:][:sw * ch]
+		r1 := src[(2 * y + 1) * src_stride:][:sw * ch]
 		out := dst[y * dw * ch:][:dw * ch]
 		when !straight {
 			for x in 0 ..< dw {
@@ -1231,14 +1290,14 @@ level_halve_u8 :: proc(src, dst: []u8, dw, dh: int, $ch: int, $straight: bool) {
 // A 16-bit level (Gray16, RGBA16F), of any size: each texel the
 // area-weighted sum of up to 4 x 4 texels below, by `xs` and `ys`.
 @(private = "file")
-level_area_16 :: proc($F: Pixel_Format, src, dst: []u8, sw, dw: int, xs, ys: []Level_Taps) where F == .Gray16 || F == .RGBA16F {
+level_area_16 :: proc($F: Pixel_Format, src, dst: []u8, dw, src_stride: int, xs, ys: []Level_Taps) where F == .Gray16 || F == .RGBA16F {
 	for ty, y in ys {
 		for tx, x in xs {
 			sum: [4]f32
 			for j in 0 ..< ty.n {
-				row := (ty.first + j) * sw + tx.first
+				row := src[(ty.first + j) * src_stride:]
 				for i in 0 ..< tx.n {
-					sum += level_load(F, src, row + i) * (ty.w[j] * tx.w[i])
+					sum += level_load(F, row, tx.first + i) * (ty.w[j] * tx.w[i])
 				}
 			}
 			level_store(F, dst, y * dw + x, sum)

@@ -16,6 +16,9 @@ Renderer :: struct {
 	allocator: mem.Allocator,
 	backend:   Backend,
 	images:    Image_Store,
+	// Lazily initialized warm maker for `renderer_make_image`.
+	maker:       Image_Maker,
+	maker_ready: bool,
 	// Backend programs by owner, then by the canvas's program slot.
 	programs:  [dynamic][dynamic]Program_Entry,
 	// Shared programs' backend programs by key (create_program_shared).
@@ -62,12 +65,22 @@ renderer_init :: proc(r: ^Renderer, backend: Backend, allocator := context.alloc
 }
 
 renderer_destroy :: proc(r: ^Renderer) {
+	if r.maker_ready {
+		image_maker_destroy(&r.maker)
+		r.maker_ready = false
+	}
 	// Every owner that made an image or a program: a canvas may make
 	// programs and no image.
 	for o in 0 ..< max(len(r.images.owners), len(r.programs)) {
 		renderer_free_owner(r, u32(o))
 	}
 	delete(r.images.owners)
+	for &s in r.images.published.slots {
+		if s.occupied && !s.value.borrowed && r.backend.retire_image != nil {
+			r.backend.retire_image(r.backend.data, {s.value.info, s.value.image, s.value.ready}, true)
+		}
+	}
+	slot_map_destroy(&r.images.published)
 	for &s in r.images.keyed.slots {
 		if s.occupied && !s.value.borrowed {
 			r.backend.delete_image(r.backend.data, s.value.image, {})
@@ -84,6 +97,150 @@ renderer_destroy :: proc(r: ^Renderer) {
 	delete(r.programs)
 	delete(r.run_programs)
 	r^ = {}
+}
+
+// ---- device images --------------------------------------------------------------------
+
+// Prepares `m` to make and upload device images on any thread (e.g. a
+// `work.Pool` worker) for `r`. One maker at a time per caller/worker thread.
+image_maker_init :: proc(m: ^Image_Maker, r: ^Renderer, allocator := context.allocator) -> Error {
+	m^ = {}
+	if r == nil || r.backend.maker_init == nil {
+		return .Unsupported_Operation
+	}
+	state, err := r.backend.maker_init(r.backend.data, allocator)
+	if err != nil {
+		return err
+	}
+	m^ = {backend = r.backend, allocator = allocator, state = state}
+	return nil
+}
+
+// Makes a device image from `src` (and optional mip chain) on any thread
+// without taking a render-thread lock during pixel copy/upload. `make_image`
+// always takes ownership of `reuse`: when `reuse` is an owned image whose
+// width, height, format, and mip levels match `src` and `flags`, `make_image`
+// waits on `reuse.ready` on this thread and uploads into its existing backing
+// without allocating a new texture or buffer; otherwise (on mismatch or on
+// error), it waits on `reuse.ready` on this thread and frees `reuse`. A
+// borrowed host texture (`wrap_texture`) is never freed.
+make_image :: proc(m: ^Image_Maker, src: Image_Source, flags: Image_Flags = {}, reuse: Device_Image = {}) -> (Device_Image, Error) {
+	if m == nil || m.backend.maker_make == nil {
+		return {}, .Unsupported_Operation
+	}
+	return m.backend.maker_make(m.backend.data, m.state, src, flags, reuse)
+}
+
+// Destroys `m`, waiting for any in-flight upload submitted through it.
+image_maker_destroy :: proc(m: ^Image_Maker) {
+	if m == nil || m.backend.maker_destroy == nil {
+		return
+	}
+	m.backend.maker_destroy(m.backend.data, m.state)
+	m^ = {}
+}
+
+// Publishes a made `Device_Image` or `wrap_texture` onto `r` (render thread),
+// returning the `Image_Id` canvases draw with from frames recorded after
+// `img.ready`.
+image_publish :: proc(r: ^Renderer, img: Device_Image) -> Image_Id {
+	if r == nil || (img.backing.pixels == nil && img.backing.handle == 0 && img.backing.user == nil) {
+		return {}
+	}
+	borrowed := img.backing.user != nil
+	key := slot_map_insert(&r.images.published, Image_Entry {
+		info     = img.info,
+		image    = img.backing,
+		ready    = img.ready,
+		borrowed = borrowed,
+	})
+	assert(key.idx < IMAGE_SLOTS, "published image count exceeds slot range")
+	if r.backend.mark_published != nil {
+		r.backend.mark_published(r.backend.data)
+	}
+	return {key, img.info}
+}
+
+// Replaces published image `id`'s backing with `img` on the render thread
+// so a caller can cycle a small ring of reusable backings for video or dynamic
+// textures, returning the updated handle (carrying the new `img.info`) and the
+// previous `Device_Image` with `previous.ready` set to the latest submitted
+// GPU timeline point so a worker can wait and `reuse` it. If `id`'s size or
+// format changed, frames recorded against the old `id` skip drawing it.
+image_replace :: proc(r: ^Renderer, id: Image_Id, img: Device_Image) -> (updated: Image_Id, previous: Device_Image) {
+	if r == nil || image_id_owner(id) != 0 {
+		return {}, img
+	}
+	e := slot_map_get(&r.images.published, id.key)
+	if e == nil {
+		return {}, img
+	}
+	pt := r.backend.current_point(r.backend.data) if r.backend.current_point != nil else 0
+	previous = {info = e.info, backing = e.image, ready = max(e.ready, pt)}
+	e.info = img.info
+	e.image = img.backing
+	e.ready = img.ready
+	e.borrowed = img.backing.user != nil
+	if r.backend.mark_published != nil {
+		r.backend.mark_published(r.backend.data)
+	}
+	return {id.key, img.info}, previous
+}
+
+// Frees either a published `Image_Id` or an unpublished/retired `Device_Image`
+// on the render thread (retiring GPU textures on the timeline and freeing CPU
+// memory at once).
+image_destroy :: proc {
+	image_destroy_id,
+	image_destroy_pending,
+}
+
+image_destroy_id :: proc(r: ^Renderer, id: Image_Id) {
+	if r == nil || image_id_owner(id) != 0 {
+		return
+	}
+	e, ok := slot_map_remove(&r.images.published, id.key)
+	if ok && !e.borrowed && r.backend.retire_image != nil {
+		r.backend.retire_image(r.backend.data, {e.info, e.image, e.ready}, true)
+	}
+}
+
+image_destroy_pending :: proc(r: ^Renderer, img: Device_Image) {
+	if r == nil || img.backing.user != nil {
+		return
+	}
+	if (img.backing.pixels != nil || img.backing.handle != 0) && r.backend.retire_image != nil {
+		r.backend.retire_image(r.backend.data, img, false)
+	}
+}
+
+// Convenience render-thread image creation using `r`'s warm `Image_Maker`
+// and `image_publish`.
+renderer_make_image :: proc(r: ^Renderer, src: Image_Source, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
+	if r == nil {
+		return {}, .Unsupported_Operation
+	}
+	if !r.maker_ready {
+		image_maker_init(&r.maker, r, r.allocator) or_return
+		r.maker_ready = true
+	}
+	img := make_image(&r.maker, src, flags) or_return
+	return image_publish(r, img), nil
+}
+
+// Creates a published render target (cleared to transparent before first read
+// or draw) on `r`'s thread, for `set_render_target`, `filter_image`, and
+// `run_program`. `.Generate_Mipmaps` is rejected.
+renderer_create_target :: proc(r: ^Renderer, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
+	if r == nil || r.backend.create_target == nil || .Generate_Mipmaps in flags {
+		return {}, .Unsupported_Operation
+	}
+	if format == {} {
+		return {}, .Unsupported_Format
+	}
+	info := Image_Info{flags - {.Transient}, width, height, format}
+	img := r.backend.create_target(r.backend.data, info) or_return
+	return image_publish(r, img), nil
 }
 
 // A canvas's target on this renderer: a new owner index each call. Call on

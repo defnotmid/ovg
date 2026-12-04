@@ -529,4 +529,14 @@ Backend :: struct {
 	// Custom programs (program.odin); nil when unsupported.
 	create_program: proc(data: rawptr, desc: Program_Desc) -> (Backend_Program, Error),
 	delete_program: proc(data: rawptr, program: Backend_Program),
+	// Device images (renderer.odin, image.odin): created and uploaded
+	// anywhere, published on the render thread, retired when replaced or
+	// destroyed.
+	maker_init:     proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, Error),
+	maker_make:     proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Device_Image) -> (Device_Image, Error),
+	maker_destroy:  proc(data: rawptr, state: rawptr),
+	create_target:  proc(data: rawptr, info: Image_Info) -> (Device_Image, Error),
+	retire_image:   proc(data: rawptr, img: Device_Image, published: bool),
+	mark_published: proc(data: rawptr),
+	current_point:  proc(data: rawptr) -> u64,
 }

@@ -87,24 +87,23 @@ output :: proc(o: ^Output) -> vg.Render_Output {
 // Taken again once the GPU is done with it (slot_settle), when what it
 // retired is freed too.
 Frame_Slot :: struct {
-	recorder:  gpu.Recorder,
-	ready:     bool,
+	recorder: gpu.Recorder,
+	ready:    bool,
 	// Its last frame not yet waited for (slot_next marks it, slot_settle
 	// waits).
-	due:       bool,
-	point:     gpu.Timeline,
+	due:      bool,
+	point:    gpu.Timeline,
 	// A frame recorded into a host's recorder: that recorder and its point
 	// before, so the slot's point is the host's next submit.
-	host:      ^gpu.Recorder,
-	host_was:  gpu.Timeline,
-	slab:      gpu.Slab,
-	size:      int,
-	staged:    int,
+	host:     ^gpu.Recorder,
+	host_was: gpu.Timeline,
+	slab:     gpu.Slab,
+	size:     int,
+	staged:   int,
 	// Uploads staged into the slab, and new textures to clear, recorded at
 	// the next frame's head (or a read's).
-	uploads:   [dynamic]Upload,
-	clears:    [dynamic]Clear,
-	retired:   [dynamic]Retired,
+	uploads:  [dynamic]Upload,
+	clears:   [dynamic]Clear,
 }
 
 // A staged copy into a texture level, from the slot's slab at `from`.
@@ -180,11 +179,12 @@ Gpu_Backend :: struct {
 	quad_rows:        [dynamic]Quad_Row,
 	quads:            [dynamic][4]f32,
 	rows:             [dynamic]Row,
-	// Textures made (create_texture) and not yet used: each gets
-	// texture_init right before its first use (record_staged for an image's
-	// first clear or upload, order for the rest, read_texture), as every
-	// oplat texture does before its first.
-	fresh:            [dynamic]gpu.Texture,
+	// Textures made (create_texture / gpu_create_target) and not yet used:
+	// each gets texture_init right before its first use.
+	fresh:                [dynamic]gpu.Texture,
+	pending_clears:       [dynamic]gpu.Texture,
+	needs_upload_barrier: bool,
+	retired:              [dynamic]Retired,
 	// Recording's hazards (render.odin): the textures written and read
 	// since the last barrier, and a pass's reads.
 	written:          [dynamic]gpu.Texture,
@@ -261,6 +261,8 @@ init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.al
 		twin_of       = make([dynamic]Twin_Of, allocator),
 		written       = make([dynamic]gpu.Texture, allocator),
 		fresh         = make([dynamic]gpu.Texture, allocator),
+		pending_clears = make([dynamic]gpu.Texture, allocator),
+		retired       = make([dynamic]Retired, allocator),
 		read          = make([dynamic]gpu.Texture, allocator),
 		pass_reads    = make([dynamic]gpu.Texture, allocator),
 	}
@@ -281,7 +283,6 @@ init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.al
 	for &s in b.slots {
 		s.uploads = make([dynamic]Upload, allocator)
 		s.clears = make([dynamic]Clear, allocator)
-		s.retired = make([dynamic]Retired, allocator)
 	}
 	b.slot_count = 2
 	return nil
@@ -306,8 +307,17 @@ destroy :: proc(b: ^Gpu_Backend) {
 		image_destroy(b, b.nearness)
 		image_destroy(b, b.offscreen)
 		store_destroy(b)
+		for r in b.retired {
+			_ = gpu.wait(d, r.after)
+			if r.texture != 0 {
+				gpu.texture_destroy(d, r.texture)
+			}
+			if r.slab != 0 {
+				gpu.slab_destroy(d, r.slab)
+			}
+		}
+		clear(&b.retired)
 		for &s in b.slots {
-			free_retired(b, &s)
 			if s.slab != 0 {
 				gpu.slab_destroy(d, s.slab)
 			}
@@ -322,8 +332,9 @@ destroy :: proc(b: ^Gpu_Backend) {
 	for &s in b.slots {
 		delete(s.uploads)
 		delete(s.clears)
-		delete(s.retired)
 	}
+	delete(b.retired)
+	delete(b.pending_clears)
 	for &variants in b.shaders {
 		for &u in variants {
 			shader_free(b, &u.vertex)
@@ -371,6 +382,13 @@ backend :: proc(b: ^Gpu_Backend) -> vg.Backend {
 		read_image = gpu_read_image,
 		create_program = gpu_create_program,
 		delete_program = gpu_delete_program,
+		maker_init     = gpu_maker_init,
+		maker_make     = gpu_maker_make,
+		maker_destroy  = gpu_maker_destroy,
+		create_target  = gpu_create_target,
+		retire_image   = gpu_retire_image,
+		mark_published = gpu_mark_published,
+		current_point  = gpu_current_point,
 	}
 }
 
@@ -430,22 +448,30 @@ gpu_delete_program :: proc(data: rawptr, program: vg.Backend_Program) {
 	free(p, b.allocator)
 }
 
-// The texture behind image `id` of renderer `r` (on this backend), for
-// compositing it in host code; 0 if the id is unknown. A texture the backend
-// lets go of waits for the frames this backend submitted; one a host
-// samples in work of its own is the host's to order.
-image_texture :: proc(r: ^vg.Renderer, id: vg.Image_Id) -> gpu.Texture {
-	return image_store_texture(&r.images, id)
+// Wraps a caller-owned `gpu.Texture` as a non-owning `Device_Image` to pass
+// to `vg.image_publish` or `vg.image_replace`. `vg.image_destroy` never
+// destroys a wrapped texture; the caller owns its lifetime.
+wrap_texture :: proc(texture: gpu.Texture, info: vg.Image_Info) -> vg.Device_Image {
+	if texture == 0 {
+		return {}
+	}
+	return {info = info, backing = {handle = u32(texture), user = rawptr(uintptr(1))}}
 }
 
 // The texture behind an image of a renderer's store, e.g. the one a
 // `vg.run_external` callback gets.
 image_store_texture :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> gpu.Texture {
 	entry, ok := vg.image_store_get(images, id)
-	if !ok || entry.image.user == nil {
+	if !ok {
 		return 0
 	}
-	return (^Image)(entry.image.user).texture
+	if entry.image.handle != 0 {
+		return gpu.Texture(entry.image.handle)
+	}
+	if entry.image.user != nil {
+		return (^Image)(entry.image.user).texture
+	}
+	return 0
 }
 
 // Binds `texture`, which stays the caller's, as renderer `r`'s keyed image
@@ -554,8 +580,7 @@ slot_settle :: proc(b: ^Gpu_Backend) -> ^Frame_Slot {
 	return s
 }
 
-// Waits for the slot's last frame, frees what it retired and empties its
-// staging.
+// Waits for the slot's last frame and empties its staging.
 @(private = "file")
 slot_done :: proc(b: ^Gpu_Backend, s: ^Frame_Slot) {
 	if s.host != nil {
@@ -564,43 +589,67 @@ slot_done :: proc(b: ^Gpu_Backend, s: ^Frame_Slot) {
 		s.point, s.host = s.host.point, nil
 	}
 	_ = gpu.wait(b.device, s.point)
-	free_retired(b, s)
 	s.staged = 0
 	clear(&s.uploads)
 	clear(&s.clears)
 }
 
 @(private = "file")
-free_retired :: proc(b: ^Gpu_Backend, s: ^Frame_Slot) {
-	for r in s.retired {
-		_ = gpu.wait(b.device, r.after)
+has_pending_host :: proc(b: ^Gpu_Backend) -> bool {
+	for &s in b.slots {
+		if s.host != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Destroys every retired texture and slab whose GPU work has completed,
+// called at frame start and inside `gpu_retire_image` so idle apps release VRAM.
+@(private)
+sweep_retired :: proc(b: ^Gpu_Backend) {
+	if len(b.retired) == 0 || has_pending_host(b) {
+		return
+	}
+	for i := 0; i < len(b.retired); {
+		r := b.retired[i]
+		if !gpu.done(b.device, r.after) {
+			i += 1
+			continue
+		}
 		if r.texture != 0 {
 			gpu.texture_destroy(b.device, r.texture)
 		}
 		if r.slab != 0 {
 			gpu.slab_destroy(b.device, r.slab)
 		}
+		unordered_remove(&b.retired, i)
 	}
-	clear(&s.retired)
 }
 
 // Lets go of a texture or slab once the frames that may use it are done:
-// those already submitted, on any thread, and the current slot's.
+// those already submitted on any thread.
 @(private)
 retire :: proc(b: ^Gpu_Backend, r: Retired) {
 	if r.texture == 0 && r.slab == 0 {
 		return
 	}
-	// One never used needs no initialising.
+	// One never used needs no initialising or clearing.
 	for f, i in b.fresh {
 		if f == r.texture {
 			unordered_remove(&b.fresh, i)
 			break
 		}
 	}
+	for t, i in b.pending_clears {
+		if t == r.texture {
+			unordered_remove(&b.pending_clears, i)
+			break
+		}
+	}
 	r := r
 	r.after = gpu.submitted(b.device)
-	append(&slot_settle(b).retired, r)
+	append(&b.retired, r)
 }
 
 // Makes the slot's slab hold `size` bytes, keeping its first `keep`; false
@@ -640,15 +689,29 @@ stage :: proc(b: ^Gpu_Backend, size: int) -> int {
 	return at
 }
 
-// Records the current slot's clears and staged uploads into `r`: the new
-// textures cleared, then the copies, each group after a barrier from what
-// came before (earlier frames sampling a texture an upload replaces), and
-// a copy into a texture an earlier copy of the group wrote after one too.
+// Records the current slot's clears, new target clears, and staged uploads
+// into `r`, plus one barrier per frame when any device image was published or
+// replaced on workers since the last frame.
 @(private)
 record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
 	ALL :: gpu.Stages{.Color_Output, .Vertex, .Fragment, .Copy}
-	gpu.barrier(r, ALL, ALL)
-	b.stats.barriers += 1
+	has_pending := len(b.pending_clears) > 0
+	if len(s.clears) > 0 || len(s.uploads) > 0 || has_pending {
+		gpu.barrier(r, ALL, ALL)
+		b.stats.barriers += 1
+	} else if b.needs_upload_barrier {
+		// Worker-uploaded device images have Copy writes on the queue; one
+		// frame-head barrier makes every published/replaced image visible.
+		gpu.barrier(r, {.Copy}, {.Copy, .Fragment})
+		b.stats.barriers += 1
+	}
+	b.needs_upload_barrier = false
+	for t in b.pending_clears {
+		init_fresh(b, r, t)
+		gpu.pass_begin(r, {colors = {0 = {texture = t, load = .Clear, store = .Store}}})
+		gpu.pass_end(r)
+	}
+	clear(&b.pending_clears)
 	for c in s.clears {
 		init_fresh(b, r, c.texture)
 		for l in 0 ..< c.levels {
@@ -659,7 +722,7 @@ record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
 	if len(s.uploads) == 0 {
 		return
 	}
-	if len(s.clears) > 0 {
+	if len(s.clears) > 0 || has_pending {
 		gpu.barrier(r, ALL, ALL)
 		b.stats.barriers += 1
 	}
@@ -917,17 +980,256 @@ read_texture :: proc(b: ^Gpu_Backend, img: Image, allocator := context.allocator
 	return pixels, nil
 }
 
+// ---- device image maker & targets -----------------------------------------------------
+
+// Per-maker upload state (one per worker thread or render-thread maker):
+// own recorder, own `.Cpu_Write` staging slab (level 0 staged straight from
+// `src.data`), and `1/3`-size CPU `mip_scratch` for levels `>= 1`.
+@(private)
+Maker :: struct {
+	allocator:   mem.Allocator,
+	recorder:    gpu.Recorder,
+	slab:        gpu.Slab,
+	slab_size:   int,
+	mip_scratch: []u8,
+}
+
+@(private = "file")
+retire_maker_reuse :: proc(b: ^Gpu_Backend, reuse: vg.Device_Image) {
+	if reuse.backing.handle != 0 && reuse.backing.user == nil {
+		if reuse.ready != 0 {
+			_ = gpu.wait(b.device, gpu.Timeline(reuse.ready))
+		}
+		gpu.texture_destroy(b.device, gpu.Texture(reuse.backing.handle))
+	}
+}
+
+@(private = "file")
+gpu_maker_init :: proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, vg.Error) {
+	b := (^Gpu_Backend)(data)
+	m := new(Maker, allocator)
+	m.allocator = allocator
+	if gpu.recorder_init(b.device, &m.recorder) != .None {
+		free(m, allocator)
+		return nil, .General
+	}
+	return m, nil
+}
+
+@(private = "file")
+gpu_maker_make :: proc(data: rawptr, state: rawptr, src: vg.Image_Source, flags: vg.Image_Flags, reuse: vg.Device_Image) -> (vg.Device_Image, vg.Error) {
+	b := (^Gpu_Backend)(data)
+	m := (^Maker)(state)
+	if m == nil || src.format == {} {
+		retire_maker_reuse(b, reuse)
+		return {}, .Unsupported_Format if src.format == {} else .General
+	}
+	clean_flags := flags - {.Transient}
+	info := vg.Image_Info{clean_flags, src.width, src.height, src.format}
+	bpp := int(vg.bytes_per_pixel(info.format))
+	row_bytes := int(src.width) * bpp
+	src_stride := int(vg.image_source_stride(src))
+	if src.width > 0 && src.height > 0 && (src_stride < row_bytes || len(src.data) < int(src.height - 1) * src_stride + row_bytes) {
+		retire_maker_reuse(b, reuse)
+		return {}, .Image_Update_Out_Of_Bounds
+	}
+	if m.recorder.point != 0 {
+		_ = gpu.wait(b.device, m.recorder.point)
+	}
+	levels := u32(vg.image_level_count(info))
+	level_offsets: [vg.IMAGE_MAX_LEVELS]int
+	total_stage := 0
+	if info.width > 0 && info.height > 0 {
+		lw, lh := info.width, info.height
+		for l in 0 ..< int(levels) {
+			total_stage = mem.align_forward_int(total_stage, 16)
+			level_offsets[l] = total_stage
+			total_stage += int(lw) * int(lh) * bpp
+			lw, lh = max(lw >> 1, 1), max(lh >> 1, 1)
+		}
+		if total_stage > m.slab_size {
+			if m.slab != 0 {
+				gpu.slab_destroy(b.device, m.slab)
+				m.slab, m.slab_size = 0, 0
+			}
+			need := mem.align_forward_int(max(total_stage, 65536), 65536)
+			slab, serr := gpu.slab_create(b.device, .Cpu_Write, need)
+			if serr != .None {
+				retire_maker_reuse(b, reuse)
+				return {}, .Out_Of_Memory
+			}
+			m.slab, m.slab_size = slab, need
+		}
+		slab_bytes := gpu.slab_cpu(b.device, m.slab)
+		out0 := slab_bytes[level_offsets[0]:]
+		for y in 0 ..< int(src.height) {
+			copy(out0[y * row_bytes:][:row_bytes], src.data[y * src_stride:][:row_bytes])
+		}
+		mips_bytes := vg.image_mips_bytes(info)
+		if levels > 1 && mips_bytes > 0 {
+			if len(m.mip_scratch) < mips_bytes {
+				delete(m.mip_scratch, m.allocator)
+				m.mip_scratch = make([]u8, mips_bytes, m.allocator)
+			}
+			vg.image_levels_build_from_src(info, src, m.mip_scratch[:mips_bytes])
+			lvl0_bytes := row_bytes * int(src.height)
+			mlw, mlh := max(info.width >> 1, 1), max(info.height >> 1, 1)
+			for l in 1 ..< int(levels) {
+				_, _, src_at := vg.image_level(info, l)
+				n := int(mlw) * int(mlh) * bpp
+				copy(slab_bytes[level_offsets[l]:][:n], m.mip_scratch[src_at - lvl0_bytes:][:n])
+				mlw, mlh = max(mlw >> 1, 1), max(mlh >> 1, 1)
+			}
+		}
+	}
+	reused := false
+	tex: gpu.Texture
+	if reuse.backing.handle != 0 {
+		if reuse.backing.user == nil &&
+			reuse.info.width == info.width &&
+			reuse.info.height == info.height &&
+			reuse.info.format == info.format &&
+			u32(vg.image_level_count(reuse.info)) == levels {
+			if reuse.ready != 0 {
+				_ = gpu.wait(b.device, gpu.Timeline(reuse.ready))
+			}
+			tex = gpu.Texture(reuse.backing.handle)
+			reused = true
+		} else {
+			retire_maker_reuse(b, reuse)
+		}
+	}
+	if !reused {
+		t, terr := gpu.texture_create(b.device, {
+			width  = max(info.width, 1),
+			height = max(info.height, 1),
+			format = texture_format(info.format),
+			usage  = {.Sampled},
+			levels = levels,
+		})
+		if terr != .None {
+			return {}, .Out_Of_Memory if terr == .Out_Of_Memory else .Unsupported_Format if terr == .Missing_Feature else .General
+		}
+		tex = t
+	}
+	gpu.begin(&m.recorder)
+	if !reused {
+		gpu.texture_init(&m.recorder, tex)
+	}
+	if info.width > 0 && info.height > 0 {
+		base := gpu.slab_gpu(b.device, m.slab)
+		clw, clh := info.width, info.height
+		for l in 0 ..< int(levels) {
+			gpu.copy_buffer_to_texture(&m.recorder, base + gpu.Gpu_Ptr(level_offsets[l]), tex, {level = u32(l), width = clw, height = clh})
+			clw, clh = max(clw >> 1, 1), max(clh >> 1, 1)
+		}
+	}
+	pt := gpu.submit(&m.recorder)
+	return {info = info, backing = {handle = u32(tex)}, ready = u64(pt)}, nil
+}
+
+@(private = "file")
+gpu_maker_destroy :: proc(data: rawptr, state: rawptr) {
+	b := (^Gpu_Backend)(data)
+	m := (^Maker)(state)
+	if m == nil {
+		return
+	}
+	if m.recorder.point != 0 {
+		_ = gpu.wait(b.device, m.recorder.point)
+	}
+	gpu.recorder_destroy(&m.recorder)
+	if m.slab != 0 {
+		gpu.slab_destroy(b.device, m.slab)
+	}
+	delete(m.mip_scratch, m.allocator)
+	free(m, m.allocator)
+}
+
+@(private = "file")
+gpu_create_target :: proc(data: rawptr, info: vg.Image_Info) -> (vg.Device_Image, vg.Error) {
+	b := (^Gpu_Backend)(data)
+	t, terr := gpu.texture_create(b.device, {
+		width  = max(info.width, 1),
+		height = max(info.height, 1),
+		format = texture_format(info.format),
+		usage  = {.Sampled, .Color_Target},
+		levels = 1,
+	})
+	if terr != .None {
+		return {}, .Out_Of_Memory if terr == .Out_Of_Memory else .Unsupported_Format if terr == .Missing_Feature else .General
+	}
+	append(&b.fresh, t)
+	append(&b.pending_clears, t)
+	return {info = info, backing = {handle = u32(t)}}, nil
+}
+
+@(private = "file")
+gpu_retire_image :: proc(data: rawptr, img: vg.Device_Image, published: bool) {
+	b := (^Gpu_Backend)(data)
+	sweep_retired(b)
+	if img.backing.handle == 0 || img.backing.user != nil {
+		return
+	}
+	tex := gpu.Texture(img.backing.handle)
+	for f, i in b.fresh {
+		if f == tex {
+			unordered_remove(&b.fresh, i)
+			break
+		}
+	}
+	for t, i in b.pending_clears {
+		if t == tex {
+			unordered_remove(&b.pending_clears, i)
+			break
+		}
+	}
+	after := max(gpu.submitted(b.device), gpu.Timeline(img.ready)) if published else gpu.Timeline(img.ready)
+	if !has_pending_host(b) && gpu.done(b.device, after) {
+		gpu.texture_destroy(b.device, tex)
+		return
+	}
+	append(&b.retired, Retired{texture = tex, after = after})
+}
+
+@(private = "file")
+gpu_mark_published :: proc(data: rawptr) {
+	b := (^Gpu_Backend)(data)
+	b.needs_upload_barrier = true
+}
+
+@(private = "file")
+gpu_current_point :: proc(data: rawptr) -> u64 {
+	b := (^Gpu_Backend)(data)
+	return u64(gpu.submitted(b.device))
+}
+
 @(private = "file")
 gpu_read_image :: proc(data: rawptr, image: vg.Backend_Image, info: vg.Image_Info, allocator: mem.Allocator) -> ([]u8, vg.Error) {
 	b := (^Gpu_Backend)(data)
-	img := (^Image)(image.user)
 	if .Transient in info.flags {
 		return nil, .Unsupported_Operation
 	}
-	if img == nil || (info.format != .RGBA8 && info.format != .RGBA16F) {
+	if info.format != .RGBA8 && info.format != .RGBA16F {
 		return nil, .Unsupported_Format
 	}
-	return read_texture(b, img^, allocator)
+	img: Image
+	if image.handle != 0 {
+		img = {
+			texture  = gpu.Texture(image.handle),
+			format   = texture_format(info.format),
+			width    = info.width,
+			height   = info.height,
+			flags    = info.flags,
+			levels   = u32(vg.image_level_count(info)),
+			borrowed = image.user != nil,
+		}
+	} else if image.user != nil {
+		img = (^Image)(image.user)^
+	} else {
+		return nil, .Unsupported_Format
+	}
+	return read_texture(b, img, allocator)
 }
 
 @(private = "file")

@@ -226,7 +226,7 @@ set_size :: proc(c: ^Canvas, width, height: u32, dpi: f32 = 1) {
 render_target_size :: proc(c: ^Canvas) -> (w, h: u32) {
 	switch id in c.current_render_target {
 	case Image_Id:
-		if info, ok := image_table_info(&c.images, id); ok {
+		if info, ok := image_info(id); ok {
 			return info.width, info.height
 		}
 		return 0, 0
@@ -250,7 +250,7 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 @(private)
 render_target_set :: proc(c: ^Canvas, target: Render_Target, origin: [2]i32, velocity: bool) {
 	if id, is_image := target.(Image_Id); is_image {
-		info, _ := image_table_info(&c.images, id)
+		info, _ := image_info(id)
 		assert(.Generate_Mipmaps not_in info.flags, "an image with mip levels is never a render target")
 	}
 	twin := velocity && c.motion_blur
