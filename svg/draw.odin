@@ -43,7 +43,7 @@ Renderer :: struct {
 	// Per document id: the override index, or -1.
 	override_of: [dynamic]i32,
 	// Device images of the bound document's bitmaps, one per bitmap.
-	images:      [dynamic]vg.Image_Id,
+	images:      [dynamic]vg.Image,
 	// The limits the last `draw` reached.
 	limited:     bit_set[vg.Limit],
 }
@@ -63,7 +63,7 @@ renderer_bind :: proc(r: ^Renderer, vr: ^vg.Renderer, doc: ^Document) {
 renderer_unbind :: proc(r: ^Renderer, vr: ^vg.Renderer) {
 	if vr != nil {
 		for id in r.images {
-			if vg.image_id_valid(id) {
+			if vg.image_valid(id) {
 				vg.image_destroy(vr, id)
 			}
 		}
@@ -425,7 +425,7 @@ draw_node :: proc(d: ^Draw, i: i32, inh: Inherit, clip_mode: bool) {
 			if bms := doc.filter_bitmaps[doc.filters[fid].bitmaps.start:][:doc.filters[fid].bitmaps.count]; ok && len(bms) > 0 {
 				// feImage bitmaps as canvas images (the filter lives until
 				// the node's layer pops, within this call).
-				ids := make([]vg.Image_Id, len(bms), context.temp_allocator)
+				ids := make([]vg.Image, len(bms), context.temp_allocator)
 				for bm, i in bms {
 					ids[i] = bitmap_image(d.r, bm)
 				}
@@ -1171,7 +1171,7 @@ glyph_transform :: proc(text: ^Layout, run: Glyph_Run, pc: ^Text_Piece, k: int) 
 // The canvas image of document bitmap `bm` (renderer_bind); none when
 // the renderer isn't bound to the document.
 @(private)
-bitmap_image :: proc(r: ^Renderer, bm: i32) -> vg.Image_Id {
+bitmap_image :: proc(r: ^Renderer, bm: i32) -> vg.Image {
 	if bm < 0 || int(bm) >= len(r.images) {
 		return {}
 	}
@@ -1184,7 +1184,7 @@ draw_image :: proc(d: ^Draw, n: ^Node) {
 	im := &doc.images[n.data]
 	b := &doc.bitmaps[im.bitmap]
 	id := bitmap_image(r, im.bitmap)
-	if !vg.image_id_valid(id) {
+	if !vg.image_valid(id) {
 		return
 	}
 	iw, ih := f32(b.width), f32(b.height)

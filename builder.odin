@@ -43,7 +43,7 @@ Builder :: struct {
 	clip_paths: [dynamic]Path,
 	wanted:     [dynamic]Builder_Open_Clip,
 	// Rows made this frame.
-	image_rows: map[Key]Scene_Image_Id,
+	image_rows: map[Image_Backing]Scene_Image_Id,
 	// Pre-allocated frame-target ids paired with their Scene_Image row so
 	// scene recording writes directly into the id returned by layer_image_begin.
 	pre_images: [dynamic]Pre_Frame_Image,
@@ -165,7 +165,7 @@ builder_init :: proc(b: ^Builder, allocator := context.allocator) {
 	b.clips = make([dynamic]Builder_Clip, allocator)
 	b.clip_paths = make([dynamic]Path, allocator)
 	b.wanted = make([dynamic]Builder_Open_Clip, allocator)
-	b.image_rows = make(map[Key]Scene_Image_Id, allocator)
+	b.image_rows = make(map[Image_Backing]Scene_Image_Id, allocator)
 	b.pre_images = make([dynamic]Pre_Frame_Image, allocator)
 	b.fonts = make([dynamic]Builder_Font, allocator)
 	b.saved = make([dynamic]State, allocator)
@@ -283,13 +283,13 @@ b_path :: proc(c: ^Canvas, p: ^Path) -> Path_Id {
 // The Scene image row of image `id` (a store image, or one the canvas made
 // this frame).
 @(private = "file")
-b_image :: proc(c: ^Canvas, id: Image_Id) -> Scene_Image_Id {
+b_image :: proc(c: ^Canvas, id: Image) -> Scene_Image_Id {
 	b := &c.build
-	if row, ok := b.image_rows[id.key]; ok {
+	if row, ok := b.image_rows[id.backing]; ok {
 		return row
 	}
 	row := scene_add_image(&b.scene, id)
-	b.image_rows[id.key] = row
+	b.image_rows[id.backing] = row
 	return row
 }
 
@@ -662,7 +662,7 @@ set_motion :: proc "contextless" (c: ^Canvas, opened: Transform2D) {
 set_render_target :: proc(c: ^Canvas, target: Render_Target, origin := [2]i32{}) {
 	assert(origin == {}, "set_render_target draws at the image's own origin")
 	b_bracket_end(c, .Render_Target)
-	if id, ok := target.(Image_Id); ok && image_id_valid(id) {
+	if id, ok := target.(Image); ok && image_valid(id) {
 		info, _ := image_info(id)
 		b_bracket_begin(c, b_image(c, id), .Render_Target, info.format, {info.width, info.height})
 	}
@@ -771,16 +771,16 @@ stroke_path :: proc(c: ^Canvas, p: ^Path, paint: Paint) {
 	b_draw(c, Scene_Stroke{path = b_path(c, p), transform = b_transform(c, state(c).transform), style = style, look = b_look(c, b_paint(c, paint))})
 }
 
-filter_image :: proc(c: ^Canvas, target: Image_Id, filter: Image_Filter, source: Image_Id) {
+filter_image :: proc(c: ^Canvas, target: Image, filter: Image_Filter, source: Image) {
 	b_image_work(c, Scene_Image_Filter{b_image(c, target), b_image(c, source), scene_add_image_filter(&c.build.scene, filter)})
 }
 
 run_program :: proc(
 	c: ^Canvas,
 	id: Program_Id,
-	target: Image_Id,
+	target: Image,
 	uniforms: []u8,
-	channels: []Image_Id = nil,
+	channels: []Image = nil,
 	flags: Program_Flags = {},
 	channel_sampling: [PROGRAM_MAX_CHANNELS]Image_Sampling = {},
 	channel_repeat: [PROGRAM_MAX_CHANNELS]Image_Repeat = {},
@@ -790,7 +790,7 @@ run_program :: proc(
 	}
 	info, ok := image_info(target)
 	if !ok {
-		return .Image_Id_Not_Found
+		return .Image_Not_Found
 	}
 	if info.format != .RGBA8 && info.format != .RGBA16F {
 		return .Unsupported_Format
@@ -804,10 +804,10 @@ run_program :: proc(
 		flags            = flags,
 	}
 	for ch, i in channels[:min(len(channels), PROGRAM_MAX_CHANNELS)] {
-		if ch.key == target.key && image_id_valid(ch) {
+		if ch.backing == target.backing && image_valid(ch) {
 			return .Unsupported_Operation
 		}
-		if image_id_valid(ch) {
+		if image_valid(ch) {
 			d.channels[i] = b_image(c, ch)
 		}
 	}
@@ -815,11 +815,6 @@ run_program :: proc(
 	return nil
 }
 
-run_external :: proc(c: ^Canvas, fn: External_Proc, user: rawptr) {
-	if fn != nil {
-		b_image_work(c, Scene_External{fn, user})
-	}
-}
 
 clip_path :: proc(c: ^Canvas, p: ^Path, rule := Fill_Rule.Non_Zero) {
 	b := &c.build
@@ -1141,11 +1136,11 @@ layer_pop :: proc(c: ^Canvas) {
 
 // A frame image the canvas makes: its id, a frame target mapped to its row.
 @(private = "file")
-b_frame_image :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> (Image_Id, Scene_Image_Id) {
+b_frame_image :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> (Image, Scene_Image_Id) {
 	b := &c.build
 	id := canvas_frame_target(c, w, h, format, flags)
 	row := scene_add_image(&b.scene, Frame_Image{w, h, .RGBA16F if format == .RGBA16F else .RGBA8_Premul})
-	b.image_rows[id.key] = row
+	b.image_rows[id.backing] = row
 	append(&b.pre_images, Pre_Frame_Image{row, id})
 	return id, row
 }
@@ -1162,7 +1157,7 @@ b_format :: proc(c: ^Canvas) -> Pixel_Format {
 	return .RGBA8
 }
 
-layer_image_begin :: proc(c: ^Canvas, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
+layer_image_begin :: proc(c: ^Canvas, w, h: u32, format := Pixel_Format.RGBA8) -> Image {
 	assert(format == .RGBA8 || format == .RGBA16F, "an offscreen image is RGBA8 or RGBA16F")
 	id, row := b_frame_image(c, w, h, format, {.Premultiplied})
 	b_bracket_begin(c, row, .Bracket, format, {w, h})
@@ -1177,7 +1172,7 @@ layer_image_end :: proc(c: ^Canvas) {
 // Canvas (`pattern_begin`, `pattern_next`, `pattern_end`).
 Pattern :: struct {
 	c:            ^Canvas,
-	tile:         Image_Id,
+	tile:         Image,
 	plan:         Pattern_Tile_Plan,
 	cell_to_user: Transform2D,
 	cur_t:        Transform2D,

@@ -58,12 +58,8 @@ main :: proc() {
 	defer vgg.destroy(&g)
 	fmt.println("gpu device:", device.name)
 
-	pool: work.Pool
-	_ = work.pool_init(&pool, work.default_threads())
-	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
-	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 
 	sw_side, gpu_side: Side
@@ -113,7 +109,7 @@ main :: proc() {
 	gpu.texture_init(&host, tex)
 	_ = gpu.wait(g.device, gpu.submit(&host))
 	scenes.draw_frame(&sw_side.c, scenes.ALL[0], &sw_res)
-	vg.renderer_flush(&sw_side.r, &sw_side.c)
+	flush_lanes(&sw_side.r, &sw_side.c)
 	a, _ := vg.renderer_screenshot(&sw_side.r)
 	defer delete(a.pixels)
 	for caller_submits in ([2]bool{false, true}) {
@@ -225,7 +221,7 @@ in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, side: ^Side, res: 
 	return scenes.report(out_dir, "in_flight_fresh", "sw", "gpu", want, shot.pixels, fd) && ok
 }
 
-// A device image published and replaced via backing reuse reads back
+// A device image remade into its own backing reads back
 // immediately on the render thread with no frame rendered between.
 update_check :: proc(g: ^vgg.Gpu_Backend, side: ^Side) -> bool {
 	px: [16 * 16 * 4]u8
@@ -251,16 +247,14 @@ update_check :: proc(g: ^vgg.Gpu_Backend, side: ^Side) -> bool {
 		fmt.println("FAIL update_check make 1:", err1)
 		return false
 	}
-	id := vg.image_publish(&side.r, dev1)
+	id := dev1
 	defer vg.image_destroy(&side.r, id)
-	dev2, err2 := vg.make_image(&maker, vg.image_source_rgba(want[:], 16, 16))
+	dev2, err2 := vg.make_image(&maker, vg.image_source_rgba(want[:], 16, 16), reuse = id)
 	if err2 != nil {
 		fmt.println("FAIL update_check make 2:", err2)
 		return false
 	}
-	var_id, prev := vg.image_replace(&side.r, id, dev2)
-	id = var_id
-	vg.image_destroy(&side.r, prev)
+	id = dev2
 	got, err := vg.renderer_read_image(&side.r, id)
 	defer delete(got)
 	if err != nil || !slice.equal(got, want[:]) {
@@ -291,7 +285,7 @@ truth_check :: proc(sw_side, gpu_side: ^Side) -> int {
 				fmt.printf("truth %-20s %s: not recorded: %v\n", cs.name, names[k], p)
 				failed += 1
 			}
-			vg.renderer_flush(&side.r, c)
+			flush_lanes(&side.r, c)
 			shot, err := vg.renderer_screenshot(&side.r)
 			if err != nil {
 				fmt.eprintln("screenshot failed:", err)
@@ -313,7 +307,7 @@ truth_check :: proc(sw_side, gpu_side: ^Side) -> int {
 draw :: proc(side: ^Side, scene: scenes.Scene, r: ^scenes.Resources, motion: bool) -> []u8 {
 	vg.canvas_motion_blur(&side.c, motion)
 	scenes.draw_frame(&side.c, scene, r)
-	vg.renderer_flush(&side.r, &side.c)
+	flush_lanes(&side.r, &side.c)
 	shot, err := vg.renderer_screenshot(&side.r)
 	if err != nil {
 		fmt.eprintln("screenshot failed:", err)
@@ -396,4 +390,18 @@ show :: proc(path: string, v: []vg.Vec2, n: []f32) {
 		px[4 * i + 3] = 255
 	}
 	image.write_png(path, px, scenes.W, scenes.H)
+}
+
+// renderer_flush on as many lanes as work.default_threads, started for the
+// call: the software backend's bands and glyph fills run across them.
+flush_lanes :: proc(vr: ^vg.Renderer, c: ^vg.Canvas) {
+	Job :: struct {
+		vr: ^vg.Renderer,
+		c:  ^vg.Canvas,
+	}
+	job := Job{vr, c}
+	work.run_lanes(work.default_threads(), proc(data: rawptr) {
+		job := (^Job)(data)
+		vg.renderer_flush(job.vr, job.c)
+	}, &job)
 }

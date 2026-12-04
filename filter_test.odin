@@ -12,6 +12,8 @@ Fx :: struct {
 	backend: Software_Backend,
 	renderer: Renderer,
 	canvas:  Canvas,
+	// The images its helpers made, destroyed with it.
+	images:  [dynamic]Image,
 }
 
 @(private = "file")
@@ -24,6 +26,10 @@ fx_open :: proc(s: ^Fx) {
 
 @(private = "file")
 fx_close :: proc(s: ^Fx) {
+	for img in s.images {
+		image_destroy(&s.renderer, img)
+	}
+	delete(s.images)
 	canvas_destroy(&s.canvas)
 	renderer_destroy(&s.renderer)
 	software_backend_destroy(&s.backend)
@@ -31,14 +37,15 @@ fx_close :: proc(s: ^Fx) {
 
 // A 1x1 premultiplied image of `px`.
 @(private = "file")
-pixel_image :: proc(s: ^Fx, px: [4]u8) -> Image_Id {
+pixel_image :: proc(s: ^Fx, px: [4]u8) -> Image {
 	px := px
 	id, _ := renderer_make_image(&s.renderer, image_source_rgba(px[:], 1, 1), {.Premultiplied})
+	append(&s.images, id)
 	return id
 }
 
 @(private = "file")
-pixel_of :: proc(s: ^Fx, id: Image_Id) -> [4]u8 {
+pixel_of :: proc(s: ^Fx, id: Image) -> [4]u8 {
 	src, _ := renderer_image_pixels(&s.renderer, id)
 	p := src.data
 	return {p[0], p[1], p[2], p[3]}
@@ -190,13 +197,15 @@ test_filter_blur :: proc(t: ^testing.T) {
 	at :: proc(x, y: int) -> int {return (y * W + x) * 4}
 	for k in 0 ..< 4 {px[at(8, 8) + k] = 255}
 	src, _ := renderer_make_image(&s.renderer, image_source_rgba(px[:], W, W), {.Premultiplied})
-	read :: proc(s: ^Fx, id: Image_Id, x, y: int) -> u8 {
+	defer image_destroy(&s.renderer, src)
+	read :: proc(s: ^Fx, id: Image, x, y: int) -> u8 {
 		src, _ := renderer_image_pixels(&s.renderer, id)
 		return src.data[at(x, y) + 3]
 	}
 
 	// Sigma 0 copies.
 	dst, _ := renderer_create_target(&s.renderer, W, W, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.renderer, dst)
 	filter_image(&s.canvas, dst, Gaussian_Blur{0}, src)
 	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, read(&s, dst, 8, 8), 255)
@@ -226,6 +235,7 @@ test_filter_blur :: proc(t: ^testing.T) {
 	// loses alpha at the border with transparent ones.
 	full: [W * W * 4]u8 = 255
 	solid, _ := renderer_make_image(&s.renderer, image_source_rgba(full[:], W, W), {.Premultiplied})
+	defer image_destroy(&s.renderer, solid)
 	filter_image(&s.canvas, dst, Blur_XY{2, 2, .Clamp}, solid)
 	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, read(&s, dst, 0, 0), 255)
@@ -308,6 +318,7 @@ test_paint_transform :: proc(t: ^testing.T) {
 	// Image paints: the transform moves the image in paint space.
 	img_px := [?]u8{255, 0, 0, 255, 0, 0, 255, 255}
 	img, _ := renderer_make_image(&s.renderer, image_source_rgba(img_px[:], 2, 1))
+	defer image_destroy(&s.renderer, img)
 	ip := paint_image(img, 0, 0, 20, 1, 0, sampling = .Nearest)
 	ip.transform = transform_translation(20, 0)
 	ip.anti_alias = false
@@ -500,8 +511,11 @@ test_blend_pixel_matches_filter :: proc(t: ^testing.T) {
 	defer fx_close(&s)
 	c := &s.canvas
 	src, _ := renderer_make_image(&s.renderer, {.RGBA16F, slice.to_bytes(src_px), N, N, 0})
+	defer image_destroy(&s.renderer, src)
 	back, _ := renderer_make_image(&s.renderer, {.RGBA16F, slice.to_bytes(back_px), N, N, 0})
+	defer image_destroy(&s.renderer, back)
 	dst, _ := renderer_create_target(&s.renderer, N, N, .RGBA16F)
+	defer image_destroy(&s.renderer, dst)
 	for mode in Blend_Mode {
 		filter_image(c, dst, Blend{mode, back}, src)
 		renderer_flush(&s.renderer, c)

@@ -307,6 +307,7 @@ test_clip_path_image :: proc(t: ^testing.T) {
 		px[i] = 255
 	}
 	img, err := renderer_make_image(&tg.renderer, {.RGBA8, px, W, H, 0}, {.Premultiplied})
+	defer image_destroy(&tg.renderer, img)
 	testing.expect_value(t, err, Error.None)
 	p: Path
 	path_init(&p)
@@ -381,6 +382,7 @@ test_clip_path_image_scaled :: proc(t: ^testing.T) {
 		px[i] = 255
 	}
 	img, err := renderer_make_image(&tg.renderer, {.RGBA8, px, 7, 5, 0}, {.Premultiplied})
+	defer image_destroy(&tg.renderer, img)
 	testing.expect_value(t, err, Error.None)
 	p: Path
 	path_init(&p)

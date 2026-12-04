@@ -102,7 +102,7 @@ Mask_Id      :: distinct u32 // masks[id - 1]
 Stroke_Id    :: distinct u32 // strokes[id - 1]
 Motion_Id    :: distinct u32 // motions[id - 1]
 Lut_Id       :: distinct u32 // luts[id - 1]
-Scene_Image_Id :: distinct u32 // images[id - 1]: a Scene_Image, not the store's Image_Id
+Scene_Image_Id :: distinct u32 // images[id - 1]: a Scene_Image, not an Image
 ```
 
 Zero is never a row. For an optional handle (a mask, a stroke style, a
@@ -110,7 +110,7 @@ motion, a transfer table) it means none, so a `Draw{}` has none of them. For
 a required one (a draw's path, transform, paint or run) it means the field
 was left out, which the check at compile time rejects instead of drawing
 row 0. Distinct types also keep a path handle from being passed where a
-transform is wanted. `Image_Id` keeps its own form (a slot key), as today.
+transform is wanted. `Image` keeps its own form (a value: info and backing).
 
 A Scene holds what the caller describes and nothing a backend derives from
 it: no image lifetimes, no glyph-reuse keys, no compiled rows. Those are
@@ -131,7 +131,7 @@ Scene :: struct {
 	// Paint
 	paints:     [dynamic]Scene_Paint,   // small tagged union, below
 	stops:      [dynamic]Gradient_Stop, // gradients refer to a range
-	images:     [dynamic]Scene_Image,   // a persistent Image_Id or a borrowed view
+	images:     [dynamic]Scene_Image,   // a persistent Image or a frame image
 
 	// Text
 	runs:       [dynamic]Glyph_Run,     // a range of glyphs
@@ -209,7 +209,7 @@ hint PDF carries maps to it.
 
 ```odin
 Scene_Image :: union {
-	Image_Id,          // persistent: published device image or render target
+	Image,             // persistent: a device image or render target
 	Frame_Image,       // made for this render: width, height, RGBA8_Premul or RGBA16F
 }
 ```
@@ -217,14 +217,14 @@ Scene_Image :: union {
 An image paint says how it reads its image: sampled (`Linear`, `Nearest`,
 `Area`), repeated along X, Y or both (clamped otherwise), and optionally
 flipped vertically (`flip_y`). Sampling and repeat live on draws, filters,
-and program channels rather than on image flags; a stored `Image_Id`
+and program channels rather than on image flags; a stored `Image`
 sampled with `Area` must be created with `.Generate_Mipmaps`.
 
 A frame image is drawn by `Target_Push` / `Target_Pop` brackets in `main`
 (see Drawing into images) and read only after one: the backend allocates it
 and shares its memory by lifetime, and nothing of it outlives the render.
 
-Formats of a `Frame_Image` (and published images with `Pixel_Format`):
+Formats of a `Frame_Image` (and device images with `Pixel_Format`):
 
 | format | samples as |
 | --- | --- |
@@ -282,7 +282,6 @@ Draw :: union {
 	Layer_Push,  // opacity, blend mode, isolated, knockout, mask; blur and filter in its transform's units
 	Layer_Pop,
 	Program,     // a custom program run into a store image (today's run_program)
-	External,    // the host's callback (today's run_external, 3D interop)
 	Image_Filter,  // an Image_Filter from one store image into another (today's filter_image)
 	Backdrop_Blur, // the target under a path blurred and filled back in (today's layer_backdrop_blur)
 	Target_Push,   // the draws to the matching pop go into a store or frame image
@@ -442,13 +441,12 @@ implement velocity twins.
 ### Programs and external work
 
 `Program` runs a registered program (`Program_Id`) into a store image (a
-Scene image row holding an `Image_Id`, RGBA8 or RGBA16F) at its place in the
+Scene image row holding an `Image`, RGBA8 or RGBA16F) at its place in the
 draw list: its uniform block a range of `bytes`, up to four channels (Scene
 image rows, 0 for none), its flags. Clips, transforms and layers don't apply
-to it; later draws read its output. `External` calls the host's procedure
-with its pointer at its place, between the draws before and after it. Both
-are today's `run_program` and `run_external`; the pointer is the one thing
-in a Scene a backend doesn't own, and it must outlive the render.
+to it; later draws read its output. It is today's `run_program`. A Scene
+holds no host callback: host work between draws is the host's own pass
+between two frames.
 
 ### Contract
 
@@ -513,7 +511,7 @@ and the difference is documented, not matched with a path of its own.
 - Recording canvases and `Player` become unnecessary: a Scene *is* a
   recorded frame. Build it on one thread and render it on another, with the
   same ordering rule a player has today. `Shared_Images` becomes persistent
-  `Image_Id`s that the renderer's thread creates.
+  `Image`s that any thread makes.
 
 ## Canvas as a builder
 
@@ -572,7 +570,7 @@ per-tile repeat and `Image_Sampling` (`Nearest` or `Area` on the virtual
 id) while `pattern_next` places each copy's clip and transform and
 `pattern_end` returns the paint. `set_render_target(img)` is a bracket into a store image. An
 image operation while a bracket is open (`filter_image`, `run_program`,
-`run_external`, which ignore the target anyway) closes the bracket and
+which ignore the target anyway) closes the bracket and
 opens it again after, so an image can be drawn, filtered and drawn into
 again (oatty does this).
 
@@ -1180,7 +1178,7 @@ update, remove, shared images and stand-ins), through programs, through
   once each, in frame order.
 - The render thread fills what a recording only names: decoded video
   frames (written between `player_apply` and `player_render`, then
-  converted by a recorded program), o3d renders through `run_external`
+  converted by a recorded program), o3d renders as the host's own pass
   into the player's images, CPU custom programs, and the motion blur and
   NV12 passes after the render.
 - Media decodes (by key, borrowed pixels) and SVG/Lottie bitmaps (by pixel
@@ -1328,18 +1326,18 @@ What the two paths cost now:
   borrowed texture keeps its key across such a toggle. (Sampling state on
   the paint instead of the image is the other shape; it would change
   every image draw's API, so not in this step.)
-- **The store a `run_external` callback gets** is the renderer's
-  `^vg.Image_Store`, keyed by owner ids: `vg.image_store_get` gives an
-  entry's info and, on a backend with `memory_images`, its pixels to write
-  (onimite's CPU 3D), and `vgg.image_store_texture` its texture.
+- **A host's own pass** reads an image as the value it holds:
+  `vg.image_pixels` gives its pixels to write on a backend with
+  `memory_images` (onimite's CPU 3D), and `backing.handle` is its
+  `gpu.Texture` on gpu/.
 - **Programs** work the same way: per-owner ids, and an optional key so
   that canvases registering the same program make one backend program.
   `create_program` copies the desc's code and entry names into the frame,
   so a caller may free its shader bytes right after the call, as on a
   direct canvas now (a recording canvas borrows them until replay today).
-  A keyed program keeps its first registration's `cpu` and `cpu_user`, so
-  a key is only for programs whose CPU side the render owns (not a
-  builder's data, which goes with the builder); others stay per canvas.
+  A keyed program keeps its first registration's `cpu` module, so a key
+  is only for programs whose module outlives every canvas that registers
+  it; others stay per canvas.
 - **A canvas's end.** `renderer_release_canvas(&r, owner)` frees what one
   canvas made and didn't release (its images and programs, not keys it
   aliased). The caller promises that no frame of that owner renders after
@@ -1444,7 +1442,7 @@ sampling flags through `vg.image_set_flags`).
   empty keyed image, keyed by a per-picture serial (a texture handle can
   be reused); its zoom's `.Nearest` toggle goes through
   `vg.image_set_flags`, keeping the pictures' pixels.
-- `run_external` and render-side writes use frame ids as they are.
+- Render-side writes use frame ids as they are.
 
 The preview's direct renderers and `render_frame` keep working through
 `renderer_flush`.
@@ -1492,8 +1490,7 @@ the render thread, so nothing is shared while recording; ids are 8 bytes.
 - `Program_Run` names its program by `Program_Id`, not a `u32` handle
   swapped in and out around the render, so the owner and generation
   survive.
-- The builder's `map[u64]Scene_Image_Id` keyed by `transmute(u64)Image_Id`
-  keeps working at 8 bytes.
+- The builder's map to `Scene_Image_Id` is keyed by `Image_Backing`.
 
 **Measured in the build (2026-12-01):** the direct canvas's second copy
 moved the needle, so the direct path got its apply point. odpdf (05cabc9,
@@ -1624,20 +1621,28 @@ both backends, svg, lottie and the tools.
 
 Canvas-owned image tables, per-frame pixel-op replay, keyed image
 aliases, `Pixel_View`, and `Image_Flag.Transient` are replaced by
-backend-allocated device images (`Image_Maker`, `image_publish`,
-`image_replace`, `image_destroy`) and internal per-frame targets/uploads in
+backend-allocated device images (`Image_Maker`, `make_image`,
+`image_destroy`) and internal per-frame targets/uploads in
 `Backend_Frame`:
 
 | removed API | replacement |
 | --- | --- |
-| `create_image`, `create_image_shared` | `Image_Maker` (`image_maker_init` / `make_image` / `image_maker_destroy`) + `image_publish` on workers, or `renderer_make_image` on the render thread |
+| `create_image`, `create_image_shared` | `Image_Maker` (`image_maker_init` / `make_image` / `image_maker_destroy`) on any thread, or `renderer_make_image` on the render thread |
 | `create_image_empty`, `create_image_shared_empty` | `renderer_create_target` (or `Frame_Image` in a `Scene`) |
-| `update_image`, `renderer_update_image`, `realloc_image` | whole-image `make_image(&m, src, flags, reuse)` + `image_replace` (cycling a small ring of reusable backings; frames carrying stale `Image_Info` skip drawing) |
-| `delete_image`, `renderer_release` | `image_destroy` (published `Image_Id` or unpublished/retired `Device_Image`) |
+| `update_image`, `renderer_update_image`, `realloc_image` | whole-image `make_image(&m, src, flags, reuse)` with `reuse` from `image_reusable` (cycling a small ring of backings) |
+| `delete_image`, `renderer_release` | `image_destroy` (any thread, once the last frame drawing the image is submitted) |
 | `renderer_create_image` | `renderer_make_image` |
-| `vgg.image_texture` | `vgg.image_store_texture` (inside `run_external`) or track caller-owned `gpu.Texture` directly |
-| `vgg.borrow_texture` | `vgg.wrap_texture` + `image_publish` / `image_replace` |
-| `Pixel_View` | `Image_Id` (published device image) or `Frame_Image` (per-frame render target) |
+| `vgg.image_texture`, `vgg.image_store_texture` | a texture image's `backing.handle`, or track caller-owned `gpu.Texture` directly |
+| `vgg.borrow_texture` | `vgg.wrap_texture` (the result is the `Image`) |
+| `Pixel_View` | `Image` (device image) or `Frame_Image` (per-frame render target) |
 | `Image_Flag.Transient` | internal per-frame targets (`Backend_Frame.frame_images`) / `Scene`'s `Frame_Image` |
 | `Image_Flag.Nearest`, `.Repeat_X`, `.Repeat_Y`, `.Flip_Y`, `image_set_flags` | per-draw `Image_Sampling` / `Image_Repeat` / `flip_y` on `paint_image*`, `run_program` (`channel_sampling`, `channel_repeat`), and `Scene_Image_Paint` |
+| `Image_Id`, `Device_Image`, `Backend_Image`, the renderer's image table | `Image`: one value (info, backing, upload point), made and destroyed from any thread |
+| `image_publish` | none: `make_image`'s result is drawn as it is |
+| `image_replace` | make the next image (`reuse` from `image_reusable` for a stream) and draw that; the caller's own slot holds the current one |
+| stale-handle skip (a frame drawing a replaced or destroyed id drew nothing) | none: drawing a destroyed image is the caller's bug; keep it until its last frame is submitted |
+| `renderer_destroy` freeing published images | the caller destroys its images |
+| `run_external`, `External_Proc`, `Cmd_Run_External`, `Scene_External` | none: the host drives its own passes between ovg frames (one frame into a device image, the host's pass on its own recorder or the same lanes, then the frame that draws it) |
+| `Program_Cpu_Proc` + `cpu_user` | `Program_Desc.cpu: ^oksl.Module`; the software backend runs it in bands on the render's lanes |
+| `Software_Backend.pool` | lanes: call `renderer_draw` / `renderer_render` / `renderer_flush` from every lane of a lane program (oplat `work`); a plain thread draws alone |
 | `svg.renderer_bind(..., ^vg.Canvas, ...)` / `lottie.renderer_bind(..., ^vg.Canvas, ...)` | `svg.renderer_bind(..., ^vg.Renderer, ...)` / `lottie.renderer_bind(..., ^vg.Renderer, ...)` (and matching `renderer_unbind` / `renderer_destroy`) |

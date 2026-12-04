@@ -5,11 +5,11 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:slice"
-import "core:sync"
 import "core:testing"
 
 import cv "deps:ocurves"
 import ft "deps:oglyph/font"
+import "deps:oksl"
 import work "deps:oplat/work"
 
 // ---- helpers ------------------------------------------------------------------
@@ -414,6 +414,7 @@ test_sw_image_paint :: proc(t: ^testing.T) {
 	clear_rect(&s.canvas, 0, 0, 32, 32, WHITE)
 	pix := [?]u8{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255}
 	id, err := renderer_make_image(&s.renderer, image_source_rgba(pix[:], 2, 2))
+	defer image_destroy(&s.renderer, id)
 	testing.expect_value(t, err, Error.None)
 	p: Path
 	defer path_destroy(&p)
@@ -956,6 +957,7 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	sw_open(&s, 32, 32)
 	defer sw_close(&s)
 	img, err := renderer_create_target(&s.renderer, 16, 16, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.renderer, img)
 	testing.expect_value(t, err, Error.None)
 	set_render_target(&s.canvas, img)
 	clear_rect(&s.canvas, 0, 0, 16, 16, BLACK)
@@ -1021,6 +1023,7 @@ test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 	defer sw_close(&s)
 	c := &s.canvas
 	img, err := renderer_create_target(&s.renderer, 32, 32, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.renderer, img)
 	testing.expect_value(t, err, Error.None)
 	clear_rect(c, 0, 0, 32, 32, BLACK)
 	set_render_target(c, img)
@@ -1058,51 +1061,38 @@ test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 	testing.expect_value(t, px(&s, 24, 24), [4]u8{0, 0, 0, 255})
 }
 
-// An external call reads, by the id layer_image_begin returned, the image
-// drawn into it earlier in the frame (onimite's 3D panels): the stand-in
-// id resolves to the image recording made.
+// An image paint draws, by the id layer_image_begin returned, the image
+// drawn into it earlier in the frame: the stand-in id resolves to the
+// image recording made.
 @(test)
-test_external_reads_layer_image :: proc(t: ^testing.T) {
+test_layer_image_drawn :: proc(t: ^testing.T) {
 	s: Sw
 	sw_open(&s, 16, 16)
 	defer sw_close(&s)
 	c := &s.canvas
-	Probe :: struct {
-		id:    Image_Id,
-		pixel: [4]u8,
-		found: bool,
-	}
-	probe: Probe
-	probe.id = layer_image_begin(c, 8, 8)
+	id := layer_image_begin(c, 8, 8)
 	clear_rect(c, 0, 0, 8, 8, rgb(32, 64, 128))
 	layer_image_end(c)
-	run_external(c, proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
-		pr := (^Probe)(user)
-		if e, ok := image_store_get(images, pr.id); ok && len(e.image.pixels) >= 4 {
-			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
-			pr.found = true
-		}
-	}, &probe)
+	p: Path
+	defer path_destroy(&p)
+	path_rect(&p, 0, 0, 8, 8)
+	ip := paint_image(id, 0, 0, 8, 8, 0)
+	ip.anti_alias = false
+	fill_path(c, &p, ip)
 	renderer_flush(&s.renderer, c)
-	testing.expect(t, probe.found, "the external finds the layer image's pixels")
-	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
+	testing.expect_value(t, px(&s, 4, 4), [4]u8{32, 64, 128, 255})
 }
 
 // A stand-in drawn with again after a mid-frame draw_scene (whose record
-// resolved it) keeps standing for its image: the external after both
-// still reads it, and the canvas draws it where it was asked to.
+// resolved it) keeps standing for its image: the canvas draws it where it
+// was asked to.
 @(test)
 test_layer_image_after_draw_scene :: proc(t: ^testing.T) {
 	s: Sw
 	sw_open(&s, 16, 16)
 	defer sw_close(&s)
 	c := &s.canvas
-	Probe :: struct {
-		id:    Image_Id,
-		pixel: [4]u8,
-	}
-	probe: Probe
-	probe.id = layer_image_begin(c, 8, 8)
+	id := layer_image_begin(c, 8, 8)
 	clear_rect(c, 0, 0, 8, 8, rgb(32, 64, 128))
 	layer_image_end(c)
 	scene: Scene
@@ -1112,37 +1102,18 @@ test_layer_image_after_draw_scene :: proc(t: ^testing.T) {
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 8, 8)
-	ip := paint_image(probe.id, 0, 0, 8, 8, 0)
+	ip := paint_image(id, 0, 0, 8, 8, 0)
 	ip.anti_alias = false
 	fill_path(c, &p, ip)
-	run_external(c, proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
-		pr := (^Probe)(user)
-		if e, ok := image_store_get(images, pr.id); ok && len(e.image.pixels) >= 4 {
-			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
-		}
-	}, &probe)
 	renderer_flush(&s.renderer, c)
-	testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
 	testing.expect_value(t, px(&s, 4, 4), [4]u8{32, 64, 128, 255})
 }
 
 // A taken frame rendered later resolves the same stand-in: the renderer's
 // store learns what the id stands for from the frame's image ops, and the
-// next frame's ops remove it (onimite renders every video this way).
+// next frame's ops remove it.
 @(test)
-test_external_reads_layer_image_taken :: proc(t: ^testing.T) {
-	Probe :: struct {
-		id:    Image_Id,
-		pixel: [4]u8,
-		found: bool,
-	}
-	read :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
-		pr := (^Probe)(user)
-		if e, ok := image_store_get(images, pr.id); ok && len(e.image.pixels) >= 4 {
-			pr.pixel = {e.image.pixels[0], e.image.pixels[1], e.image.pixels[2], e.image.pixels[3]}
-			pr.found = true
-		}
-	}
+test_layer_image_drawn_taken :: proc(t: ^testing.T) {
 	played: Software_Backend
 	software_backend_init(&played)
 	defer software_backend_destroy(&played)
@@ -1152,21 +1123,24 @@ test_external_reads_layer_image_taken :: proc(t: ^testing.T) {
 	c: Canvas
 	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
-	ids: [2]Image_Id
+	p: Path
+	defer path_destroy(&p)
+	path_rect(&p, 0, 0, 8, 8)
+	ids: [2]Image
 	for frame in 0 ..< 2 {
 		set_size(&c, 16, 16)
-		probe: Probe
-		probe.id = layer_image_begin(&c, 8, 8)
-		ids[frame] = probe.id
+		ids[frame] = layer_image_begin(&c, 8, 8)
 		clear_rect(&c, 0, 0, 8, 8, rgb(32, 64, 128))
 		layer_image_end(&c)
-		run_external(&c, read, &probe)
+		ip := paint_image(ids[frame], 0, 0, 8, 8, 0)
+		ip.anti_alias = false
+		fill_path(&c, &p, ip)
 		f: Frame
 		canvas_take(&c, &f)
 		renderer_render(&r, &f)
 		frame_destroy(&f)
-		testing.expectf(t, probe.found, "frame %d: the external finds the layer image", frame)
-		testing.expect_value(t, probe.pixel, [4]u8{32, 64, 128, 255})
+		got := (^[4]u8)(&played.pixels[(4 * 16 + 4) * 4])^
+		testing.expectf(t, got == {32, 64, 128, 255}, "frame %d: the layer image drawn is %v", frame, got)
 	}
 	// Frame 0's stand-in went with frame 1's ops.
 	if ids[0] != ids[1] {
@@ -1185,7 +1159,9 @@ test_sw_blur :: proc(t: ^testing.T) {
 	c := (16 * W + 16) * 4
 	src[c], src[c + 1], src[c + 2], src[c + 3] = 255, 255, 255, 255
 	src_id, _ := renderer_make_image(&s.renderer, image_source_rgba(src[:], W, W), {.Premultiplied})
+	defer image_destroy(&s.renderer, src_id)
 	dst_id, _ := renderer_create_target(&s.renderer, W, W, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.renderer, dst_id)
 	filter_image(&s.canvas, dst_id, Gaussian_Blur{2}, src_id)
 	renderer_flush(&s.renderer, &s.canvas)
 	d_src, _ := renderer_image_pixels(&s.renderer, dst_id)
@@ -1517,6 +1493,7 @@ test_rgba16f_target_levels :: proc(t: ^testing.T) {
 	defer sw_close(&s)
 	c := &s.canvas
 	img, err := renderer_create_target(&s.renderer, 64, 4, .RGBA16F, {.Premultiplied})
+	defer image_destroy(&s.renderer, img)
 	testing.expect_value(t, err, nil)
 	p: Path
 	defer path_destroy(&p)
@@ -1545,6 +1522,7 @@ test_rgba16f_target_levels :: proc(t: ^testing.T) {
 	testing.expectf(t, abs(edge - 0.3 * 0.12) < 0.0005, "edge alpha %v, want %v", edge, 0.3 * 0.12)
 
 	noise, nerr := renderer_create_target(&s.renderer, 64, 4, .RGBA16F, {.Premultiplied})
+	defer image_destroy(&s.renderer, noise)
 	testing.expect_value(t, nerr, nil)
 	turbulence := Turbulence{{{0.05, 0.05}, 2, true, false}, {}, {1, 1}, {0, 0, 64, 4}}
 	filter_image(c, noise, turbulence, layer_turbulence_lattice(&c.build.layers, c, 3))
@@ -1809,8 +1787,9 @@ test_canvas_uses_its_allocator :: proc(t: ^testing.T) {
 		c: Canvas
 		canvas_init(&c, renderer_target(&r), mem.tracking_allocator(&own))
 		rec: Frame
-		red := [4]u8{255, 0, 0, 255}
-		prog, _ := create_program(&c, {cpu = test_program_fill, cpu_user = &red})
+		fill := test_fill_module({1, 0, 0, 1})
+		defer oksl.destroy(fill)
+		prog, _ := create_program(&c, {cpu = fill})
 		src, _ := renderer_create_target(&r, 4, 4, .RGBA8, {.Premultiplied})
 		dst, _ := renderer_create_target(&r, 4, 4, .RGBA8, {.Premultiplied})
 		p: Path
@@ -1940,7 +1919,9 @@ test_morphology_erode_outside_valid :: proc(t: ^testing.T) {
 		b = 255
 	}
 	src_id, _ := renderer_make_image(&s.renderer, image_source_rgba(src_px[:], 16, 16), {.Premultiplied})
+	defer image_destroy(&s.renderer, src_id)
 	dst_id, _ := renderer_create_target(&s.renderer, 16, 16, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.renderer, dst_id)
 	filter_image(c, dst_id, Morphology{radius = {1, 1}, dilate = false, valid = {4, 4, 8, 8}}, src_id)
 	renderer_flush(&s.renderer, c)
 	d_src, _ := renderer_image_pixels(&s.renderer, dst_id)
@@ -1985,16 +1966,18 @@ test_software_pixels_aligned :: proc(t: ^testing.T) {
 	}
 	odd_next(odd)
 	src, _ := renderer_make_image(&r, {.RGBA16F, slice.to_bytes(half[:]), 8, 8, 0})
+	defer image_destroy(&r, src)
 	odd_next(odd)
 	dst, _ := renderer_create_target(&r, 8, 8, .RGBA16F)
+	defer image_destroy(&r, dst)
 	filter_image(&c, dst, Gaussian_Blur{sigma = 1}, src)
 	renderer_flush(&r, &c)
-	for id in ([?]Image_Id{src, dst}) {
+	for id in ([?]Image{src, dst}) {
 		e, _ := image_store_get(&r.images, id)
-		testing.expect_value(t, uintptr(raw_data(e.image.pixels)) % 64, 0)
+		testing.expect_value(t, uintptr(raw_data(image_pixels(e))) % 64, 0)
 	}
 	dst_e, _ := image_store_get(&r.images, dst)
-	got := (^[4]f16)(&dst_e.image.pixels[(4 * 8 + 4) * 8])^
+	got := (^[4]f16)(&image_pixels(dst_e)[(4 * 8 + 4) * 8])^
 	testing.expect_value(t, got, [4]f16{1, 0.5, 0.25, 1})
 }
 
@@ -2312,7 +2295,9 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 			}
 		}
 		img_pre, _ := renderer_make_image(&s.renderer, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied})
+		defer image_destroy(&s.renderer, img_pre)
 		img_raw, _ := renderer_make_image(&s.renderer, image_source_rgba(src_raw[:], 16, 16), {})
+		defer image_destroy(&s.renderer, img_raw)
 
 		for op, k in ([4]Composite_Operation{.Source_Over, .Copy, .Source_In, .Destination_Out}) {
 			save(c)
@@ -2333,9 +2318,11 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 		// others, under the four blits' operations, over a translucent ground.
 		clear_rect(c, 0, 64, W, 64, rgba(200, 40, 90, 140))
 		img_raw_flip, _ := renderer_make_image(&s.renderer, image_source_rgba(src_raw[:], 16, 16))
+		defer image_destroy(&s.renderer, img_raw_flip)
 		img_pre_flip, _ := renderer_make_image(&s.renderer, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied})
+		defer image_destroy(&s.renderer, img_pre_flip)
 		for op, k in ([4]Composite_Operation{.Source_Over, .Copy, .Source_In, .Destination_Out}) {
-			for img, j in ([3]Image_Id{img_raw, img_raw_flip, img_pre_flip}) {
+			for img, j in ([3]Image{img_raw, img_raw_flip, img_pre_flip}) {
 				save(c)
 				set_composite_operation(c, op)
 				ox := f32(j * 20 + 2)
@@ -2356,7 +2343,7 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 		// Curved paths filled with a 1:1 image (a clip layer's one-pass
 		// composite): straight and premultiplied, flipped, a translucent
 		// tint, under a scissor.
-		for img, j in ([3]Image_Id{img_raw, img_pre_flip, img_pre}) {
+		for img, j in ([3]Image{img_raw, img_pre_flip, img_pre}) {
 			save(c)
 			if j == 2 {
 				scissor(c, 44.5, 66.25, 13, 11.5)
@@ -2479,6 +2466,7 @@ test_sw_blit_straight_flipped :: proc(t: ^testing.T) {
 		}
 	}
 	img, _ := renderer_make_image(&s.renderer, image_source_rgba(src[:], IW, IH))
+	defer image_destroy(&s.renderer, img)
 	ground := [4]f32{30, 90, 160, 255}
 	clear_rect(c, 0, 0, W, H, rgb(30, 90, 160))
 	p: Path
@@ -2529,6 +2517,7 @@ test_sw_image_mipmaps :: proc(t: ^testing.T) {
 		defer sw_close(&s)
 		c := &s.canvas
 		id, err := renderer_make_image(&s.renderer, image_source_rgba(pix, N, N), flags)
+		defer image_destroy(&s.renderer, id)
 		testing.expect_value(t, err, nil)
 		p: Path
 		defer path_destroy(&p)
@@ -3091,42 +3080,20 @@ test_gradient_stops_not_retained :: proc(t: ^testing.T) {
 	}
 }
 
-// Rendering inside a stopped work.Job skips remaining stages without leaking,
+// Rendering on lanes told to stop (work.run_lanes' stop flag) skips the frame's stages without leaking,
 // releases per-frame state, and leaves the backend clean for the next frame.
 @(test)
 test_sw_stopped_render :: proc(t: ^testing.T) {
 	W, H :: 128, 128
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, 2))
-	defer work.pool_destroy(&pool)
-
+	LANES :: 3
 	sw: Sw
 	sw_open(&sw, W, H)
-	sw.backend.pool = &pool
 	defer sw_close(&sw)
 
 	fonts: Font_Collection
 	font_collection_init(&fonts)
 	defer font_collection_destroy(&fonts)
 	testing.expect(t, font_collection_add(&fonts, #load("demo/media/JetBrainsMono-Regular.ttf")) > 0)
-
-	ext_probe :: proc(user: rawptr, encoder: rawptr, images: ^Image_Store) {
-		flag := (^int)(user)
-		flag^ += 1
-	}
-	stop_on_ext :: proc(user: rawptr, encoder: rawptr, images: ^Image_Store) {
-		S :: struct {
-			stop:  ^bool,
-			calls: int,
-		}
-		s := (^S)(user)
-		s.calls += 1
-		sync.atomic_store_explicit(s.stop, true, .Relaxed)
-	}
-	prog_probe :: proc(user: rawptr, uniforms: []u8, width, height: int, pixels: []u8, stride: int, format: Pixel_Format, sampler: Program_Sampler) {
-		count := (^int)(user)
-		count^ += 1
-	}
 
 	build_rich_frame :: proc(c: ^Canvas, fonts: ^Font_Collection, out: ^Frame) {
 		set_size(c, W, H)
@@ -3155,8 +3122,9 @@ test_sw_stopped_render :: proc(t: ^testing.T) {
 		canvas_take(c, out)
 	}
 
-	prog_calls := 0
-	prog_id, prog_err := create_program(&sw.canvas, {cpu = prog_probe, cpu_user = &prog_calls})
+	fill := test_fill_module({1, 0, 0, 1})
+	defer oksl.destroy(fill)
+	prog_id, prog_err := create_program(&sw.canvas, {cpu = fill})
 	testing.expect_value(t, prog_err, Error.None)
 	prog_img, img_err := renderer_create_target(&sw.renderer, 16, 16, .RGBA8, {.Premultiplied})
 	testing.expect_value(t, img_err, Error.None)
@@ -3170,16 +3138,16 @@ test_sw_stopped_render :: proc(t: ^testing.T) {
 	render_proc :: proc(data: rawptr) {
 		rj := (^Render_Job)(data)
 		renderer_render(rj.r, rj.f)
-		rj.stopped = work.stopped()
+		if lane, _ := work.lane_here(); lane == 0 {
+			rj.stopped = work.stopped()
+		}
 	}
 
-	// 1. Pre-stopped job: skips all rendering work and releases frame bookkeeping.
+	// 1. Stopped lanes: skip all rendering work and release frame bookkeeping.
 	f1: Frame
 	defer frame_destroy(&f1)
-	ext_pre := 0
 	clear_rect(&sw.canvas, 0, 0, W, H, WHITE)
 	run_program(&sw.canvas, prog_id, prog_img, nil)
-	run_external(&sw.canvas, ext_probe, &ext_pre)
 	p: Path
 	path_init(&p)
 	defer path_destroy(&p)
@@ -3190,56 +3158,22 @@ test_sw_stopped_render :: proc(t: ^testing.T) {
 
 	stop1 := true
 	rj1 := Render_Job{r = &sw.renderer, f = &f1}
-	j1 := work.Job{procedure = render_proc, data = &rj1, stop = &stop1}
-	work.spawn(&pool, &j1, .High)
-	work.join(&j1)
+	work.run_lanes(LANES, render_proc, &rj1, &stop1)
 	testing.expect(t, rj1.stopped)
-	testing.expect_value(t, ext_pre, 0)
-	testing.expect_value(t, prog_calls, 0)
+	// The program never ran: its target is as it was made.
+	prog_px, _ := renderer_image_pixels(&sw.renderer, prog_img)
+	testing.expect_value(t, (^[4]u8)(&prog_px.data[0])^, [4]u8{})
 	testing.expect(t, sw.renderer.images.frame == nil)
 
-	// 2. Stopped mid-render: first external sets stop, later stages are skipped.
-	Stop_State :: struct {
-		stop:  ^bool,
-		calls: int,
-	}
-	stop2 := false
-	ss := Stop_State{stop = &stop2}
-	ext_after := 0
-	f2: Frame
-	defer frame_destroy(&f2)
-	set_size(&sw.canvas, W, H)
-	canvas_motion_blur(&sw.canvas, true)
-	clear_rect(&sw.canvas, 0, 0, W, H, WHITE)
-	run_external(&sw.canvas, stop_on_ext, &ss)
-	fill_path(&sw.canvas, &p, paint_color(rgb(200, 30, 40)))
-	run_program(&sw.canvas, prog_id, prog_img, nil)
-	run_external(&sw.canvas, ext_probe, &ext_after)
-	canvas_take(&sw.canvas, &f2)
-	renderer_apply(&sw.renderer, &f2)
-
-	rj2 := Render_Job{r = &sw.renderer, f = &f2}
-	j2 := work.Job{procedure = render_proc, data = &rj2, stop = &stop2}
-	work.spawn(&pool, &j2, .High)
-	work.join(&j2)
-	testing.expect(t, rj2.stopped)
-	testing.expect_value(t, ss.calls, 1)
-	testing.expect_value(t, prog_calls, 0)
-	testing.expect_value(t, ext_after, 0)
-	testing.expect(t, sw.renderer.images.frame == nil)
-
-	// 3. Next unstopped render on the reused backend matches a fresh backend byte-for-byte.
+	// 2. The next unstopped render on the reused backend matches a fresh backend byte-for-byte.
 	f3: Frame
 	defer frame_destroy(&f3)
 	build_rich_frame(&sw.canvas, &fonts, &f3)
-	renderer_render(&sw.renderer, &f3)
+	rj3 := Render_Job{r = &sw.renderer, f = &f3}
+	work.run_lanes(LANES, render_proc, &rj3)
 
-	fresh_pool: work.Pool
-	testing.expect(t, work.pool_init(&fresh_pool, 2))
-	defer work.pool_destroy(&fresh_pool)
 	fresh: Sw
 	sw_open(&fresh, W, H)
-	fresh.backend.pool = &fresh_pool
 	defer sw_close(&fresh)
 	ff: Frame
 	defer frame_destroy(&ff)

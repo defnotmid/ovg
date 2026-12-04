@@ -1,10 +1,9 @@
 package ovg
 
+import "core:mem"
 import "core:sync"
 import "core:testing"
 import "core:thread"
-
-import work "deps:oplat/work"
 
 @(private = "file")
 Sw_Worker_Args :: struct {
@@ -18,14 +17,14 @@ Sw_Worker_Args :: struct {
 
 @(private = "file")
 Sw_Made :: struct {
-	img:   Device_Image,
+	img:   Image,
 	color: [4]u8,
 	index: int,
 }
 
 @(private = "file")
-sw_worker_job :: proc(raw: rawptr) {
-	args := (^Sw_Worker_Args)(raw)
+sw_worker_job :: proc(th: ^thread.Thread) {
+	args := (^Sw_Worker_Args)(th.data)
 	W, H :: u32(16), u32(16)
 	px: [W * H * 4]u8
 	for i := args.worker_idx; i < args.total_tasks; i += args.worker_cnt {
@@ -44,7 +43,7 @@ sw_worker_job :: proc(raw: rawptr) {
 }
 
 @(test)
-test_device_image_worker_pool :: proc(t: ^testing.T) {
+test_device_image_worker_threads :: proc(t: ^testing.T) {
 	b: Software_Backend
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
@@ -65,15 +64,11 @@ test_device_image_worker_pool :: proc(t: ^testing.T) {
 		image_maker_destroy(&m)
 	}
 
-	pool: work.Pool
-	_ = work.pool_init(&pool, N_MAKERS)
-	defer work.pool_destroy(&pool)
-
 	lock: sync.Mutex
 	ready := make([dynamic]Sw_Made)
 	defer delete(ready)
 	args: [N_MAKERS]Sw_Worker_Args
-	jobs: [N_MAKERS]work.Job
+	threads: [N_MAKERS]^thread.Thread
 	for w in 0 ..< N_MAKERS {
 		args[w] = {
 			maker       = &makers[w],
@@ -83,8 +78,9 @@ test_device_image_worker_pool :: proc(t: ^testing.T) {
 			worker_cnt  = N_MAKERS,
 			total_tasks = N_TASKS,
 		}
-		jobs[w] = {procedure = sw_worker_job, data = &args[w]}
-		work.spawn(&pool, &jobs[w], .High)
+		threads[w] = thread.create(sw_worker_job)
+		threads[w].data = &args[w]
+		thread.start(threads[w])
 	}
 
 	p: Path
@@ -106,8 +102,8 @@ test_device_image_worker_pool :: proc(t: ^testing.T) {
 			continue
 		}
 		for item in batch {
-			id := image_publish(&r, item.img)
-			testing.expect(t, image_id_valid(id))
+			id := item.img
+			testing.expect(t, image_valid(id))
 			set_size(&c, 16, 16)
 			clear_rect(&c, 0, 0, 16, 16, TRANSPARENT)
 			fill_path(&c, &p, paint_image(id, 0, 0, 16, 16, 0))
@@ -117,13 +113,14 @@ test_device_image_worker_pool :: proc(t: ^testing.T) {
 			done += 1
 		}
 	}
-	for &j in jobs {
-		work.join(&j)
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
 	}
 }
 
 @(test)
-test_device_image_destroy_unpublished :: proc(t: ^testing.T) {
+test_device_image_destroy_undrawn :: proc(t: ^testing.T) {
 	b: Software_Backend
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
@@ -141,8 +138,11 @@ test_device_image_destroy_unpublished :: proc(t: ^testing.T) {
 	image_destroy(&r, img)
 }
 
+// image_destroy from another thread, after the frame that drew the image:
+// the pixels stay until the render thread next renders (or the backend is
+// destroyed), and the frame drawn is the one drawn without the destroy.
 @(test)
-test_device_image_destroy_after_frame_queued :: proc(t: ^testing.T) {
+test_device_image_destroy_from_another_thread :: proc(t: ^testing.T) {
 	b: Software_Backend
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
@@ -157,28 +157,54 @@ test_device_image_destroy_after_frame_queued :: proc(t: ^testing.T) {
 	for i := 0; i < len(px); i += 4 {
 		px[i], px[i + 3] = 200, 255
 	}
-	id, err := renderer_make_image(&r, image_source_rgba(px[:], 4, 4), {.Premultiplied})
-	testing.expect_value(t, err, Error.None)
-
-	set_size(&c, 8, 8)
-	clear_rect(&c, 0, 0, 8, 8, TRANSPARENT)
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 4, 4)
-	fill_path(&c, &p, paint_image(id, 0, 0, 4, 4, 0))
-	f: Frame
-	canvas_take(&c, &f)
-	defer frame_destroy(&f)
+	draw :: proc(r: ^Renderer, c: ^Canvas, p: ^Path, img: Image) {
+		set_size(c, 8, 8)
+		clear_rect(c, 0, 0, 8, 8, TRANSPARENT)
+		fill_path(c, p, paint_image(img, 0, 0, 4, 4, 0))
+		renderer_flush(r, c)
+	}
 
-	renderer_render(&r, &f)
-	testing.expect_value(t, b.pixels[0], u8(200))
-	image_destroy(&r, id)
-	_, still_there := image_store_get(&r.images, id)
-	testing.expect(t, !still_there)
+	kept, err := renderer_make_image(&r, image_source_rgba(px[:], 4, 4), {.Premultiplied})
+	testing.expect_value(t, err, Error.None)
+	defer image_destroy(&r, kept)
+	draw(&r, &c, &p, kept)
+	want := make([]u8, len(b.pixels))
+	defer delete(want)
+	copy(want, b.pixels)
+
+	img, err2 := renderer_make_image(&r, image_source_rgba(px[:], 4, 4), {.Premultiplied})
+	testing.expect_value(t, err2, Error.None)
+	draw(&r, &c, &p, img)
+	testing.expect(t, mem.compare(want, b.pixels) == 0, "the frame with the image to destroy")
+
+	Destroy :: struct {
+		r:   ^Renderer,
+		img: Image,
+	}
+	d := Destroy{&r, img}
+	th := thread.create(proc(th: ^thread.Thread) {
+		d := (^Destroy)(th.data)
+		image_destroy(d.r, d.img)
+	})
+	th.data = &d
+	thread.start(th)
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect_value(t, len(b.retired), 1)
+
+	draw(&r, &c, &p, kept)
+	testing.expect_value(t, len(b.retired), 0)
+	testing.expect(t, mem.compare(want, b.pixels) == 0, "the frame after the destroy")
 }
 
+// A stream's frames through a ring of three backings: the image drawn last
+// frame comes back through image_reusable and make_image's `reuse`, and
+// every frame draws what fresh images would.
 @(test)
-test_device_image_video_ring_reuse :: proc(t: ^testing.T) {
+test_device_image_stream_reuse :: proc(t: ^testing.T) {
 	b: Software_Backend
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
@@ -194,10 +220,10 @@ test_device_image_video_ring_reuse :: proc(t: ^testing.T) {
 
 	W, H :: u32(16), u32(16)
 	px: [W * H * 4]u8
-	// 3 resting in the FIFO ring + 1 currently published = 4 buffers total.
-	ring: [3]Device_Image
+	// Three resting in the ring and the one drawn: four backings in all.
+	ring: [3]Image
 	ptrs: [4]rawptr
-	published: Image_Id
+	current: Image
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 16, 16)
@@ -212,30 +238,29 @@ test_device_image_video_ring_reuse :: proc(t: ^testing.T) {
 		img, err := make_image(&m, image_source_rgba(px[:], W, H), {.Premultiplied}, reuse)
 		testing.expect_value(t, err, Error.None)
 		if frame < 4 {
-			ptrs[frame] = raw_data(img.backing.pixels)
+			ptrs[frame] = img.backing.pixels
 		} else {
-			testing.expect(t, raw_data(img.backing.pixels) == ptrs[frame % 4], "software reuse keeps buffer in place")
+			testing.expect(t, img.backing.pixels == ptrs[frame % 4], "a reused image keeps its pixels in place")
 		}
-		if frame == 0 {
-			published = image_publish(&r, img)
-		} else {
-			prev: Device_Image
-			published, prev = image_replace(&r, published, img)
-			ring[2] = prev
-		}
+		// The frames so far drew `current`; the next draws `img`.
+		ring[2] = image_reusable(&r, current)
+		current = img
 		set_size(&c, 16, 16)
-		fill_path(&c, &p, paint_image(published, 0, 0, 16, 16, 0))
+		fill_path(&c, &p, paint_image(current, 0, 0, 16, 16, 0))
 		renderer_flush(&r, &c)
 		testing.expect_value(t, b.pixels[0], v)
 	}
-	image_destroy(&r, published)
+	image_destroy(&r, current)
 	for img in ring {
 		image_destroy(&r, img)
 	}
 }
 
+// A frame recorded with a slot image draws whichever image each draw names
+// for the slot, and nothing of it when the slot is empty or holds another
+// size.
 @(test)
-test_device_image_stale_info_skipped :: proc(t: ^testing.T) {
+test_slot_image :: proc(t: ^testing.T) {
 	b: Software_Backend
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
@@ -245,45 +270,39 @@ test_device_image_stale_info_skipped :: proc(t: ^testing.T) {
 	c: Canvas
 	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
-	m: Image_Maker
-	testing.expect_value(t, image_maker_init(&m, &r), Error.None)
-	defer image_maker_destroy(&m)
 
-	small: [8 * 8 * 4]u8
-	for i := 0; i < len(small); i += 4 {
-		small[i + 1], small[i + 3] = 255, 255 // green
+	solid :: proc(r: ^Renderer, n: u32, v: u8) -> Image {
+		px := make([]u8, n * n * 4, context.temp_allocator)
+		for i := 0; i < len(px); i += 4 {
+			px[i], px[i + 3] = v, 255
+		}
+		img, _ := renderer_make_image(r, image_source_rgba(px, n, n), {.Premultiplied})
+		return img
 	}
-	big: [16 * 16 * 4]u8
-	for i := 0; i < len(big); i += 4 {
-		big[i + 2], big[i + 3] = 255, 255 // blue
+	a, a2, small := solid(&r, 4, 50), solid(&r, 4, 200), solid(&r, 2, 90)
+	defer {
+		image_destroy(&r, a)
+		image_destroy(&r, a2)
+		image_destroy(&r, small)
 	}
-	img1, _ := make_image(&m, image_source_rgba(small[:], 8, 8), {.Premultiplied})
-	id1 := image_publish(&r, img1)
 
-	set_size(&c, 16, 16)
-	clear_rect(&c, 0, 0, 16, 16, rgb(255, 0, 0))
+	slot := slot_image(0, a.info)
+	set_size(&c, 4, 4)
+	clear_rect(&c, 0, 0, 4, 4, BLACK)
 	p: Path
 	defer path_destroy(&p)
-	path_rect(&p, 0, 0, 16, 16)
-	fill_path(&c, &p, paint_image(id1, 0, 0, 16, 16, 0))
-	f_old: Frame
-	canvas_take(&c, &f_old)
-	defer frame_destroy(&f_old)
+	path_rect(&p, 0, 0, 4, 4)
+	fill_path(&c, &p, paint_image(slot, 0, 0, 4, 4, 0))
+	f: Frame
+	defer frame_destroy(&f)
+	canvas_take(&c, &f)
+	testing.expect_value(t, renderer_apply(&r, &f), Error.None)
 
-	// Replace with different size before f_old renders.
-	img2, _ := make_image(&m, image_source_rgba(big[:], 16, 16), {.Premultiplied})
-	id2, prev := image_replace(&r, id1, img2)
-	image_destroy(&r, prev)
-
-	renderer_render(&r, &f_old)
-	// Draw of stale id1 must be skipped: red background stays untouched.
-	testing.expect_value(t, [4]u8{b.pixels[0], b.pixels[1], b.pixels[2], b.pixels[3]}, [4]u8{255, 0, 0, 255})
-
-	// Drawing with the updated id2 draws the new blue image.
-	clear_rect(&c, 0, 0, 16, 16, rgb(255, 0, 0))
-	fill_path(&c, &p, paint_image(id2, 0, 0, 16, 16, 0))
-	renderer_flush(&r, &c)
-	testing.expect_value(t, [4]u8{b.pixels[0], b.pixels[1], b.pixels[2], b.pixels[3]}, [4]u8{0, 0, 255, 255})
+	for want, i in ([?]u8{50, 200, 0, 0}) {
+		slots := [?][]Image{{a}, {a2}, {small}, nil}
+		testing.expect_value(t, renderer_draw(&r, &f, slots = slots[i]), Error.None)
+		testing.expectf(t, b.pixels[0] == want, "draw %d: %d, want %d", i, b.pixels[0], want)
+	}
 }
 
 @(test)

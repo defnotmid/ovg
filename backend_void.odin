@@ -1,6 +1,7 @@
 package ovg
 
 import "core:mem"
+import work "deps:oplat/work"
 
 // Null backend: draws nothing, remembers the size of the last frame. For
 // tests that only inspect recorded commands.
@@ -16,9 +17,12 @@ void_backend :: proc(b: ^Void_Backend) -> Backend {
 			b := (^Void_Backend)(data)
 			b.width, b.height = width, height
 		},
-		render = proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
+		render = proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) -> Error {
 			b := (^Void_Backend)(data)
-			b.last_frame_commands = len(frame.commands)
+			if lane, _ := work.lane_here(); lane == 0 {
+				b.last_frame_commands = len(frame.commands)
+			}
+			return nil
 		},
 		screenshot = proc(data: rawptr, allocator: mem.Allocator) -> (Screenshot, Error) {
 			return {}, .Unsupported_Operation
@@ -30,16 +34,15 @@ void_backend :: proc(b: ^Void_Backend) -> Backend {
 		maker_init = proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, Error) {
 			return nil, nil
 		},
-		maker_make = proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Device_Image) -> (Device_Image, Error) {
+		maker_make = proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Image) -> (Image, Error) {
 			info := Image_Info{flags, src.width, src.height, src.format}
 			return {info = info}, nil
 		},
 		maker_destroy = proc(data: rawptr, state: rawptr) {},
-		create_target = proc(data: rawptr, info: Image_Info) -> (Device_Image, Error) {
+		create_target = proc(data: rawptr, info: Image_Info) -> (Image, Error) {
 			return {info = info}, nil
 		},
-		retire_image = proc(data: rawptr, img: Device_Image, published: bool) {},
-		mark_published = proc(data: rawptr) {},
+		retire_image = proc(data: rawptr, img: Image) {},
 		current_point = proc(data: rawptr) -> u64 { return 0 },
 	}
 }

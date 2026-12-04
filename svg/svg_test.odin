@@ -556,13 +556,11 @@ test_svg_clip_text_fill_none :: proc(t: ^testing.T) {
 	testing.expectf(t, blue > 100, "clipped area: %d blue pixels", blue)
 }
 
-// Bands on the caller's pool (oplat's work.Pool) draw what one thread draws:
-// a frame's runs, a group, a two-pass blur and feTurbulence.
+// A render called by three lanes (oplat's work.run_lanes) draws what one
+// thread draws: a frame's runs, a group, a two-pass blur and feTurbulence.
+// Lane 0 records the frame; the others only join its render.
 @(test)
-test_sw_pool_bands_match :: proc(t: ^testing.T) {
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, 2))
-	defer work.pool_destroy(&pool)
+test_sw_lanes_bands_match :: proc(t: ^testing.T) {
 	s: Fx
 	defer fx_close(&s)
 	err := fx_open(&s, `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="128">
@@ -574,9 +572,14 @@ test_sw_pool_bands_match :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error.None)
 	fx_draw(&s)
 	alone := slice.clone(s.backend.pixels, context.temp_allocator)
-	s.backend.pool = &pool
-	fx_draw(&s)
-	s.backend.pool = nil
+	work.run_lanes(3, proc(data: rawptr) {
+		s := (^Fx)(data)
+		if lane, _ := work.lane_here(); lane == 0 {
+			fx_draw(s)
+		} else {
+			vg.renderer_flush(&s.renderer, &s.canvas)
+		}
+	}, &s)
 	testing.expect(t, slice.equal(alone, s.backend.pixels))
 }
 

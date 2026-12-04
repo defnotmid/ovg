@@ -66,7 +66,7 @@ Renderer :: struct {
 	stops:    [dynamic]vg.Gradient_Stop,
 	dashes:   [dynamic]f32,
 	// Device images of the bound document's bitmaps (renderer_bind).
-	images:   [dynamic]vg.Image_Id,
+	images:   [dynamic]vg.Image,
 	// Per document layer: the override index, or -1.
 	override_of: [dynamic]i32,
 	// Text layers' fonts (set before drawing; borrowed). Without it text
@@ -121,7 +121,7 @@ renderer_bind :: proc(r: ^Renderer, vr: ^vg.Renderer, doc: ^Document) {
 renderer_unbind :: proc(r: ^Renderer, vr: ^vg.Renderer) {
 	if vr != nil {
 		for id in r.images {
-			if vg.image_id_valid(id) {
+			if vg.image_valid(id) {
 				vg.image_destroy(vr, id)
 			}
 		}
@@ -593,7 +593,7 @@ draw_image :: proc(d: ^Draw, l: ^Layer) {
 		return
 	}
 	c, r := d.c, d.r
-	if int(l.ref) >= len(r.images) || !vg.image_id_valid(r.images[l.ref]) {
+	if int(l.ref) >= len(r.images) || !vg.image_valid(r.images[l.ref]) {
 		return // not bound to the document (renderer_bind)
 	}
 	b := &d.doc.bitmaps[l.ref]

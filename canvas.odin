@@ -223,7 +223,7 @@ set_size :: proc(c: ^Canvas, width, height: u32, dpi: f32 = 1) {
 
 render_target_size :: proc(c: ^Canvas) -> (w, h: u32) {
 	switch id in c.current_render_target {
-	case Image_Id:
+	case Image:
 		if info, ok := image_info(id); ok {
 			return info.width, info.height
 		}
@@ -244,15 +244,15 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 }
 
 @(private)
-canvas_frame_target :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags = {.Premultiplied}) -> Image_Id {
+canvas_frame_target :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags = {.Premultiplied}) -> Image {
 	idx := u32(len(c.frame_images))
 	info := Image_Info{flags, w, h, format}
 	append(&c.frame_images, Frame_Image_Desc{kind = .Target, info = info})
-	return frame_image_id(idx, info)
+	return frame_image(idx, info)
 }
 
 @(private)
-canvas_frame_upload :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> Image_Id {
+canvas_frame_upload :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> Image {
 	info := Image_Info{flags, src.width, src.height, src.format}
 	row := int(src.width * bytes_per_pixel(src.format))
 	stride := int(image_source_stride(src))
@@ -267,14 +267,14 @@ canvas_frame_upload :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = 
 	}
 	idx := u32(len(c.frame_images))
 	append(&c.frame_images, Frame_Image_Desc{kind = .Upload, info = info, pixels = {u32(start), u32(count)}})
-	return frame_image_id(idx, info)
+	return frame_image(idx, info)
 }
 
 // set_render_target, an image keeping a velocity twin with `velocity` (a
 // layer's content, whose motion the layer stack composites).
 @(private)
 render_target_set :: proc(c: ^Canvas, target: Render_Target, origin: [2]i32, velocity: bool) {
-	if id, is_image := target.(Image_Id); is_image {
+	if id, is_image := target.(Image); is_image {
 		info, _ := image_info(id)
 		assert(.Generate_Mipmaps not_in info.flags, "an image with mip levels is never a render target")
 	}
@@ -444,8 +444,8 @@ rec_clear_rect :: proc(c: ^Canvas, x, y, width, height: u32, color: Color) {
 	)
 }
 
-image_info :: proc "contextless" (id: Image_Id) -> (Image_Info, bool) {
-	if !image_id_valid(id) {
+image_info :: proc "contextless" (id: Image) -> (Image_Info, bool) {
+	if !image_valid(id) {
 		return {}, false
 	}
 	return id.info, true
@@ -455,7 +455,7 @@ image_info :: proc "contextless" (id: Image_Id) -> (Image_Info, bool) {
 // images must have the same size and format. Transforms, scissor and the
 // current render target do not apply.
 @(private)
-rec_filter_image :: proc(c: ^Canvas, target: Image_Id, filter: Image_Filter, source: Image_Id) {
+rec_filter_image :: proc(c: ^Canvas, target: Image, filter: Image_Filter, source: Image) {
 	append(&c.filters, filter)
 	append(&c.commands, Command{type = Cmd_Filter_Image{target, u32(len(c.filters) - 1)}, image = source})
 }
@@ -525,7 +525,7 @@ stroke_path_row :: proc(c: ^Canvas, p: ^Path, stroke: Stroke_Settings, row: Pain
 @(private)
 image_row :: proc(
 	c: ^Canvas,
-	id: Image_Id,
+	id: Image,
 	at, size: Vec2,
 	alpha: f32 = 1,
 	sampling := Image_Sampling.Linear,
@@ -601,7 +601,7 @@ Paint_Slot :: struct {
 // paint, whatever state each is drawn under (its Draw_State).
 Paint_Row :: struct {
 	row:      u32,
-	image:    Image_Id,
+	image:    Image,
 	made:     bool,
 	sampling: Image_Sampling,
 	repeat:   Image_Repeat,
@@ -627,7 +627,7 @@ rec_draw_markers :: proc(c: ^Canvas, kind: Marker_Kind, radius, outline: f32, fi
 	}
 	// A draw binds one image (an image paint's, a gradient's ramp): a fill
 	// and a stroke drawing two take two batches.
-	if filled && stroked && image_id_valid(fr.image) && image_id_valid(sr.image) {
+	if filled && stroked && image_valid(fr.image) && image_valid(sr.image) {
 		rec_draw_markers(c, kind, radius, outline, fr, nil, points)
 		rec_draw_markers(c, kind, radius, outline, nil, sr, points)
 		return
@@ -655,7 +655,7 @@ rec_draw_markers :: proc(c: ^Canvas, kind: Marker_Kind, radius, outline: f32, fi
 			if stroked {
 				scmd := paint_command(c, sr)
 				tint = sr.row
-				if !filled || image_id_valid(sr.image) {
+				if !filled || image_valid(sr.image) {
 					cmd = scmd
 				}
 			}
@@ -687,7 +687,7 @@ params_image_read :: proc "contextless" (c: ^Canvas, p: ^Params) {
 // The ramp image a gradient's colours sample (more than two stops), or
 // none.
 @(private)
-gradient_ramp :: proc(c: ^Canvas, colors: Gradient_Colors) -> Image_Id {
+gradient_ramp :: proc(c: ^Canvas, colors: Gradient_Colors) -> Image {
 	if ms, ok := colors.(Multi_Stop_Gradient); ok {
 		if id, err := gradient_store_lookup_or_add(&c.gradients, ms, c); err == nil {
 			return id
@@ -812,7 +812,7 @@ push_shape_in :: proc(c: ^Canvas, base: Command, inst: Shape_Instance, row: u32,
 	at := u32(len(c.shapes) - 1)
 	if n := len(c.commands); n > 0 {
 		last := &c.commands[n - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.key == base.image.key && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[inst.state].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.backing == base.image.backing && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[inst.state].clip {
 			d.instances.count += 1
 			return
 		}
@@ -836,7 +836,7 @@ commit_instances :: proc(c: ^Canvas, base: Command, start: int, group: u32 = 0) 
 	at := u32(start)
 	if k := len(c.commands); k > 0 {
 		last := &c.commands[k - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.key == base.image.key && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.backing == base.image.backing && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
 			d.instances.count += u32(n)
 			return
 		}
@@ -859,7 +859,7 @@ push_instances :: proc(c: ^Canvas, base: Command, n: int, group: u32 = 0) {
 	// A group is one call's: never one with the last.
 	if k := len(c.commands); k > 0 && group == 0 {
 		last := &c.commands[k - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.key == base.image.key && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.backing == base.image.backing && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
 			d.instances.count += u32(n)
 			return
 		}
@@ -1126,7 +1126,7 @@ params_color :: proc "contextless" (color: Color) -> Params {
 // with up to 4x4 sub-pixel taps over the pixel footprint.
 @(private)
 params_image :: proc(
-	id: Image_Id,
+	id: Image,
 	at, size: Vec2,
 	angle: f32,
 	tint: Color,

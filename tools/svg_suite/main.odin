@@ -116,12 +116,8 @@ main :: proc() {
 	}
 	slice.sort(files[:])
 
-	pool: work.Pool
-	_ = work.pool_init(&pool, work.default_threads())
-	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
-	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 	vr: vg.Renderer
 	vg.renderer_init(&vr, vg.software_backend(&sw))
@@ -255,7 +251,7 @@ run_one :: proc(svg_path: string, vr: ^vg.Renderer, c: ^vg.Canvas, sw: ^vg.Softw
 	if perr2 == .None && doc.width > 0 && doc.height > 0 {
 		svg.draw(c, r, &doc, &text, vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height))
 	}
-	vg.renderer_flush(vr, c)
+	flush_lanes(vr, c)
 	svg.renderer_unbind(r, vr)
 	px := sw.pixels
 	refpx := ref[:w * h * 4]
@@ -320,12 +316,8 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	h := u32(f32(w) * doc.height / doc.width)
 	xf := vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height)
 
-	pool: work.Pool
-	_ = work.pool_init(&pool, work.default_threads())
-	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
-	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 	vr: vg.Renderer
 	vg.renderer_init(&vr, vg.software_backend(&sw))
@@ -365,7 +357,7 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 		vg.set_size(&c, w, h)
 		vg.clear_rect(&c, 0, 0, w, h, vg.WHITE)
 		svg.draw(&c, &r, &doc, &text, xf)
-		vg.renderer_flush(&vr, &c)
+		flush_lanes(&vr, &c)
 		sw_best = min(sw_best, time.duration_milliseconds(time.tick_since(t0)))
 	}
 	fmt.printfln("%s: %d bytes, %d nodes, %d shapes, %d path segments, %d servers", path, len(data), len(doc.nodes), len(doc.shapes), len(doc.geometry.kinds), len(doc.servers))
@@ -380,4 +372,18 @@ flat_name :: proc(root, p: string) -> string {
 	rel = rel[:len(rel) - 4]
 	out, _ := strings.replace_all(rel, "/", "_", context.temp_allocator)
 	return out
+}
+
+// renderer_flush on as many lanes as work.default_threads, started for the
+// call: the software backend's bands and glyph fills run across them.
+flush_lanes :: proc(vr: ^vg.Renderer, c: ^vg.Canvas) {
+	Job :: struct {
+		vr: ^vg.Renderer,
+		c:  ^vg.Canvas,
+	}
+	job := Job{vr, c}
+	work.run_lanes(work.default_threads(), proc(data: rawptr) {
+		job := (^Job)(data)
+		vg.renderer_flush(job.vr, job.c)
+	}, &job)
 }

@@ -6,6 +6,7 @@ import "core:mem"
 import "core:slice"
 
 import gpu "deps:oplat/gpu"
+import work "deps:oplat/work"
 import vg ".."
 
 // A frame is planned, laid out, then recorded. Planning turns the commands
@@ -90,8 +91,6 @@ Row_Kind :: enum u8 {
 	Copy,
 	// A custom program over `target` (`program`).
 	Program,
-	// Host work (`external`) recorded between passes.
-	External,
 }
 
 // One GPU operation of the frame.
@@ -112,7 +111,6 @@ Row :: struct {
 	program:  ^vg.Program_Run,
 	// A program row's backend program (Backend_Frame.programs).
 	backend_program: vg.Backend_Program,
-	external: ^vg.Cmd_Run_External,
 }
 
 // Where a frame's tables lie in its slot's slab (render's layout).
@@ -140,8 +138,26 @@ shape_frac_bits :: proc "contextless" (si: ^vg.Shader_Instance, box: [4]f32) -> 
 	return 24
 }
 
+// A frame on a lost device (gpu.lost) records nothing and says so; one
+// lost while it was recorded or waited for says so too. The waits on a
+// lost device return at once, so nothing blocks on it.
 @(private)
-gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store, frame: vg.Backend_Frame) {
+gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store, frame: vg.Backend_Frame) -> vg.Error {
+	// One thread records a frame: lane 0 of the lanes that called the
+	// render.
+	if lane, _ := work.lane_here(); lane != 0 {
+		return nil
+	}
+	b := (^Gpu_Backend)(data)
+	if gpu.lost(b.device) {
+		return .Device_Lost
+	}
+	gpu_render_frame(data, out, images, frame)
+	return .Device_Lost if gpu.lost(b.device) else nil
+}
+
+@(private = "file")
+gpu_render_frame :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store, frame: vg.Backend_Frame) {
 	// What this puts on the temp allocator goes when it returns.
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	b := (^Gpu_Backend)(data)
@@ -174,6 +190,7 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 	if s == nil {
 		return
 	}
+	retire_let_go(b)
 	sweep_retired(b)
 	if !prepare_frame_images(b, images, frame) {
 		return
@@ -337,7 +354,7 @@ plan_frame :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Backend_F
 		case vg.Cmd_Set_Render_Target:
 			p.target = screen
 			p.origin = c.origin
-			if id, ok := c.target.(vg.Image_Id); ok {
+			if id, ok := c.target.(vg.Image); ok {
 				if img, img_ok := lookup(&p, id); img_ok {
 					p.target = img
 				}
@@ -351,12 +368,12 @@ plan_frame :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Backend_F
 			if c.instances.count == 0 {
 				continue
 			}
-			if vg.image_id_valid(cmd.image) {
+			if vg.image_valid(cmd.image) {
 				if _, img_ok := lookup(&p, cmd.image); !img_ok {
 					continue
 				}
 			}
-			if vg.image_id_valid(cmd.clip_image) {
+			if vg.image_valid(cmd.clip_image) {
 				if _, clip_ok := lookup(&p, cmd.clip_image); !clip_ok {
 					continue
 				}
@@ -388,8 +405,6 @@ plan_frame :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Backend_F
 				continue
 			}
 			append(&b.rows, Row{kind = .Program, target = target, program = run, backend_program = frame.programs[c.run]})
-		case vg.Cmd_Run_External:
-			append(&b.rows, Row{kind = .External, external = &c})
 		}
 	}
 	plan_resolve_velocity(&p)
@@ -506,7 +521,7 @@ plan_quad :: proc(p: ^Planner, target: Image, origin: [2]i32, key: Pipeline_Key,
 
 // Image `id`'s texture, false if unresolved.
 @(private = "file")
-lookup :: proc(p: ^Planner, id: vg.Image_Id) -> (Image, bool) {
+lookup :: proc(p: ^Planner, id: vg.Image) -> (Image, bool) {
 	return lookup_image(p.images, id)
 }
 
@@ -705,7 +720,7 @@ plan_filter :: proc(p: ^Planner, cmd: vg.Command, c: vg.Cmd_Filter_Image) {
 	}
 	backdrop := vg.filter_backdrop(filter)
 	back: Maybe(vg.Image_Info)
-	if info, back_ok := vg.image_store_info(p.images, backdrop); vg.image_id_valid(backdrop) && back_ok {
+	if info, back_ok := vg.image_store_info(p.images, backdrop); vg.image_valid(backdrop) && back_ok {
 		back = info
 	}
 	plan, plan_ok := vg.filter_plan(filter, src_info, dst_info, back, c.target_image == cmd.image || c.target_image == backdrop)
@@ -803,15 +818,6 @@ record_rows :: proc(b: ^Gpu_Backend, r: ^gpu.Recorder, images: ^vg.Image_Store, 
 			flush(&rec)
 			end_pass(&rec)
 			run_program(&rec, row)
-		case .External:
-			flush(&rec)
-			end_pass(&rec)
-			// It may read or write anything, and what it does is unknown.
-			if rec.unknown || len(b.written) > 0 || len(b.read) > 0 {
-				barrier(&rec)
-			}
-			row.external.fn(row.external.user, r, images)
-			rec.unknown = true
 		}
 	}
 	flush(&rec)
@@ -1000,7 +1006,7 @@ run_program :: proc(rec: ^Recording, row: Row) {
 	reads: [vg.PROGRAM_MAX_CHANNELS]gpu.Texture
 	for i in 0 ..< p.num_samplers {
 		binding: Binding
-		if vg.image_id_valid(c.channels[i]) {
+		if vg.image_valid(c.channels[i]) {
 			if ch_img, ch_ok := lookup_image(rec.images, c.channels[i]); ch_ok {
 				binding = texture_binding(ch_img, c.channel_sampling[i], c.channel_repeat[i])
 			}
@@ -1018,19 +1024,19 @@ run_program :: proc(rec: ^Recording, row: Row) {
 
 // Image `id`'s texture in `images`.
 @(private = "file")
-lookup_image :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> (Image, bool) {
+lookup_image :: proc(images: ^vg.Image_Store, id: vg.Image) -> (Image, bool) {
 	entry, ok := vg.image_store_get(images, id)
-	if !ok || entry.image.handle == 0 {
+	if !ok || entry.backing.handle == 0 {
 		return {}, false
 	}
 	return {
-		texture  = gpu.Texture(entry.image.handle),
+		texture  = gpu.Texture(entry.backing.handle),
 		format   = texture_format(entry.info.format),
 		width    = entry.info.width,
 		height   = entry.info.height,
 		flags    = entry.info.flags,
 		levels   = u32(vg.image_level_count(entry.info)),
-		borrowed = entry.image.user != nil,
+		borrowed = entry.backing.kind == .Host_Texture,
 	}, true
 }
 
@@ -1157,7 +1163,7 @@ prepare_frame_images :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg
 				clw, clh = max(clw >> 1, 1), max(clh >> 1, 1)
 			}
 		}
-		b.frame_entries[i] = {info = desc.info, image = {handle = u32(img.texture)}}
+		b.frame_entries[i] = {info = desc.info, backing = {handle = u32(img.texture), kind = .Texture}}
 	}
 
 	// 2. Frame `.Target`s: alias non-overlapping lifetimes via `b.target_pool`.
@@ -1210,7 +1216,7 @@ prepare_frame_images :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg
 		}
 		b.target_pool[pool_idx].last_used = b.frame
 		append(&b.target_live, [2]int{pool_idx, b.target_use[idx][1]})
-		b.frame_entries[idx] = {info = desc.info, image = {handle = u32(b.target_pool[pool_idx].image.texture)}}
+		b.frame_entries[idx] = {info = desc.info, backing = {handle = u32(b.target_pool[pool_idx].image.texture), kind = .Texture}}
 	}
 	images.frame = b.frame_entries[:]
 	return true

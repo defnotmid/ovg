@@ -20,11 +20,14 @@ Error :: enum u8 {
 	Font_Parse,
 	Shader_Compile,
 	Render_Target,
-	Image_Id_Not_Found,
+	Image_Not_Found,
 	Image_Update_Out_Of_Bounds,
 	Image_Update_With_Different_Format,
 	Unsupported_Format,
 	Unsupported_Operation,
+	// The GPU device failed (oplat's gpu.lost): nothing more renders on it.
+	// Destroy the renderer, the backend and the device, and make them again.
+	Device_Lost,
 }
 
 // `[start, start + count)` into one of the frame's arrays; `count == 0`
@@ -213,11 +216,11 @@ pack_draw_state :: proc "contextless" (d: Draw_State) -> (out: [6][4]f32) {
 	return
 }
 
-// `nil` is the screen (the backend's default output); an `Image_Id` renders
+// `nil` is the screen (the backend's default output); an `Image` renders
 // into that image. Images rendered into are stored top-down, like uploaded
 // images, on every backend.
 Render_Target :: union {
-	Image_Id,
+	Image,
 }
 
 Fill_Rule :: cv.Fill_Rule
@@ -323,7 +326,7 @@ Cmd_Set_Render_Target :: struct {
 // spread the layer its motion stays its content's. Both images lie at the
 // window.
 Cmd_Composite_Velocity :: struct {
-	source, alpha: Image_Id,
+	source, alpha: Image,
 	x, y, w, h:    f32,
 	opacity:       f32,
 }
@@ -429,7 +432,7 @@ instance_footprint :: proc "contextless" (inst: Shape_Instance) -> (u, v: Vec2) 
 }
 // `Frame.filters[filter]` from the command's image into `target_image`.
 Cmd_Filter_Image :: struct {
-	target_image: Image_Id,
+	target_image: Image,
 	filter:       u32,
 }
 
@@ -439,14 +442,13 @@ Command_Type :: union {
 	Cmd_Draw_Shapes,
 	Cmd_Filter_Image,
 	Cmd_Run_Program,
-	Cmd_Run_External,
 	Cmd_Composite_Velocity,
 }
 
 Command :: struct {
 	type:                Command_Type,
 	// Paint image, gradient ramp, or the filter source.
-	image:               Image_Id,
+	image:               Image,
 	image_sampling:      Image_Sampling,
 	image_repeat:        Image_Repeat,
 	composite_operation: Composite_Operation_State,
@@ -456,7 +458,7 @@ Command :: struct {
 	scissor_rect:        Maybe(Rect),
 	// A shape draw's clip image (clip_path): its draws' coverage times the
 	// image's at the pixel, inside the cell their paint rows give.
-	clip_image:          Image_Id,
+	clip_image:          Image,
 }
 
 Frame_Image_Kind :: enum u8 {
@@ -473,19 +475,18 @@ Frame_Image_Desc :: struct {
 }
 
 // Computes the first and last command index using each `.Target` entry in
-// `frame.frame_images` (`{-1, -1}` when unused); `Cmd_Run_External` extends
-// overlapping lifetimes across the external call.
+// `frame.frame_images` (`{-1, -1}` when unused).
 frame_target_lifetimes :: proc(frame: Backend_Frame, uses: ^[dynamic][2]int) {
 	resize(uses, len(frame.frame_images))
 	for &u in uses {
 		u = {-1, -1}
 	}
-	use :: proc "contextless" (frame: Backend_Frame, uses: [][2]int, id: Image_Id, at: int) {
-		if !image_id_is_frame(id) {
+	use :: proc "contextless" (frame: Backend_Frame, uses: [][2]int, id: Image, at: int) {
+		if !image_is_frame(id) {
 			return
 		}
-		i := int(id.key.idx)
-		if i < 0 || i >= len(frame.frame_images) || frame.frame_images[i].kind != .Target {
+		i := int(id.backing.handle)
+		if i >= len(frame.frame_images) || frame.frame_images[i].kind != .Target {
 			return
 		}
 		u := &uses[i]
@@ -494,15 +495,14 @@ frame_target_lifetimes :: proc(frame: Backend_Frame, uses: ^[dynamic][2]int) {
 		}
 		u[1] = at
 	}
-	externals := false
-	active_target: Image_Id
+	active_target: Image
 	for cmd, k in frame.commands {
 		use(frame, uses[:], cmd.image, k)
 		use(frame, uses[:], cmd.clip_image, k)
 		switch c in cmd.type {
 		case Cmd_Set_Render_Target:
 			active_target = {}
-			if id, ok := c.target.(Image_Id); ok {
+			if id, ok := c.target.(Image); ok {
 				active_target = id
 				use(frame, uses[:], id, k)
 			}
@@ -519,20 +519,6 @@ frame_target_lifetimes :: proc(frame: Backend_Frame, uses: ^[dynamic][2]int) {
 			use(frame, uses[:], r.target, k)
 			for ch in r.channels {
 				use(frame, uses[:], ch, k)
-			}
-		case Cmd_Run_External:
-			externals = true
-		}
-	}
-	if externals {
-		for cmd, k in frame.commands {
-			if _, ok := cmd.type.(Cmd_Run_External); !ok {
-				continue
-			}
-			for &u in uses {
-				if u[0] >= 0 {
-					u[0], u[1] = min(u[0], k), max(u[1], k)
-				}
 			}
 		}
 	}
@@ -587,25 +573,26 @@ Screenshot :: struct {
 Backend :: struct {
 	data:       rawptr,
 	set_size:   proc(data: rawptr, width, height: u32, dpi: f32),
-	render:     proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame),
+	render:     proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) -> Error,
 	screenshot: proc(data: rawptr, allocator: mem.Allocator) -> (Screenshot, Error),
 	// An image's texels as stored, tightly packed (`read_image`); nil when
 	// unsupported.
-	read_image: proc(data: rawptr, image: Backend_Image, info: Image_Info, allocator: mem.Allocator) -> ([]u8, Error),
-	// Images are read from memory as stored (`Backend_Image.pixels`,
+	read_image: proc(data: rawptr, image: Image, allocator: mem.Allocator) -> ([]u8, Error),
+	// Images are read from memory as stored (`image_pixels`,
 	// `renderer_image_pixels`).
 	memory_images: bool,
 	// Custom programs (program.odin); nil when unsupported.
 	create_program: proc(data: rawptr, desc: Program_Desc) -> (Backend_Program, Error),
 	delete_program: proc(data: rawptr, program: Backend_Program),
-	// Device images (renderer.odin, image.odin): created and uploaded
-	// anywhere, published on the render thread, retired when replaced or
-	// destroyed.
+	// Device images (renderer.odin, image.odin): made and uploaded on any
+	// thread (maker_*), and let go of from any thread (retire_image only
+	// notes the image; the backend frees it at a frame boundary, when the
+	// frames that drew it are done).
 	maker_init:     proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, Error),
-	maker_make:     proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Device_Image) -> (Device_Image, Error),
+	maker_make:     proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Image) -> (Image, Error),
 	maker_destroy:  proc(data: rawptr, state: rawptr),
-	create_target:  proc(data: rawptr, info: Image_Info) -> (Device_Image, Error),
-	retire_image:   proc(data: rawptr, img: Device_Image, published: bool),
-	mark_published: proc(data: rawptr),
+	create_target:  proc(data: rawptr, info: Image_Info) -> (Image, Error),
+	retire_image:   proc(data: rawptr, img: Image),
+	// The point the frames submitted so far finish at (image_reusable).
 	current_point:  proc(data: rawptr) -> u64,
 }

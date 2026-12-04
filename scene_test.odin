@@ -388,7 +388,7 @@ test_scene_truth_mask_backdrop :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {W, 0}, {W, 4}, {0, 4}}), transform = id, look = look})
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 4}, {W, 4}, {W, H}, {0, H}}), transform = id, look = look})
 	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
-	testing.expect(t, image_id_valid(tg.canvas.build.render.mask_images[0]), "the mask was rendered")
+	testing.expect(t, image_valid(tg.canvas.build.render.mask_images[0]), "the mask was rendered")
 	renderer_flush(&tg.renderer, &tg.canvas)
 	for y in ([2]int{1, 6}) {
 		red, back := target_px(&tg, 1, y)[0], target_px(&tg, 6, y)[0]
@@ -1471,7 +1471,7 @@ test_scene_truth_pattern_large_single_copy_shading :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {cell_w, 0}, {cell_w, cell_w}, {0, cell_w}}), transform = scene_add_transform(&s, transform_scaling(scale, scale)), look = scene_look(paint)})
 	testing.expect_value(t, draw_scene(&tg.canvas, &s), Scene_Problem{})
 	tile := tg.canvas.build.render.tiles[0]
-	testing.expect(t, image_id_valid(tile.image) && tile.plan.size == {834, 834} && !tile.plan.repeat.x && !tile.plan.repeat.y)
+	testing.expect(t, image_valid(tile.image) && tile.plan.size == {834, 834} && !tile.plan.repeat.x && !tile.plan.repeat.y)
 	renderer_flush(&tg.renderer, &tg.canvas)
 	// Interior (139, 139): exact gradient.
 	mid := target_px(&tg, 139, 139)

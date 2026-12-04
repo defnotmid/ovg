@@ -22,32 +22,33 @@ Scene :: struct {
 
 Resources :: struct {
 	vr:       ^vg.Renderer,
-	checker:  vg.Image_Id,
+	checker:  vg.Image,
 	// Odd-sized, straight-alpha images with mip levels (scene_mipmaps).
-	mipped:   [2]vg.Image_Id,
+	mipped:   [2]vg.Image,
 	// Written again each time their scene is drawn.
-	updated:  [2]vg.Image_Id,
+	updated:  [2]vg.Image,
 	// Vera, and a layout of text in it (`lay`).
 	fonts:    vg.Font_Collection,
 	layout:   vg.Text_Layout,
 	scratch:  vg.Path,
 	glyphs:   [dynamic]vg.Positioned_Glyph,
 	path:     vg.Path,
-	target:   vg.Image_Id,
-	blurred:  vg.Image_Id,
+	target:   vg.Image,
+	blurred:  vg.Image,
 	// Filter inputs and outputs: 32x32 tiles and 96x96 panels.
-	tile_a:   vg.Image_Id,
-	tile_b:   vg.Image_Id,
-	tile_out: vg.Image_Id,
-	panel:    vg.Image_Id,
-	panel_out: vg.Image_Id,
+	tile_a:   vg.Image,
+	tile_b:   vg.Image,
+	tile_out: vg.Image,
+	panel:    vg.Image,
+	panel_out: vg.Image,
 	// The "program" scene: a custom program and its two outputs.
 	program:  vg.Program_Id,
 	// The program compiled by oksl: its CPU program runs it on the software
 	// backend.
-	program_cpu: Program_Cpu,
-	prog_out: vg.Image_Id,
-	prog_opaque: vg.Image_Id,
+	// program.frag compiled: the program's module, kept for its life.
+	program_frag: ^oksl.Module,
+	prog_out: vg.Image,
+	prog_opaque: vg.Image,
 	// The layer scenes (layer_scenes.odin).
 	// The SVG scene (svg_scenes.odin), parsed on first use.
 	svg_doc:   svg.Document,
@@ -166,8 +167,7 @@ resources_destroy :: proc(vr: ^vg.Renderer, r: ^Resources) {
 	vg.path_destroy(&r.scratch)
 	vg.path_destroy(&r.path)
 	delete(r.glyphs)
-	oksl.destroy(r.program_cpu.frag)
-	oksl.scratch_destroy(&r.program_cpu.scratch)
+	oksl.destroy(r.program_frag)
 }
 
 setup :: proc(vr: ^vg.Renderer, c: ^vg.Canvas, r: ^Resources) {
@@ -222,7 +222,7 @@ setup :: proc(vr: ^vg.Renderer, c: ^vg.Canvas, r: ^Resources) {
 	// backend's shader and the software backend's CPU program.
 	frag, _, frag_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl})
 	assert(frag_ok && frag.block_size == size_of(Program_Params))
-	r.program_cpu.frag = frag
+	r.program_frag = frag
 	r.program, _ = vg.create_program(
 		c,
 		{
@@ -232,8 +232,7 @@ setup :: proc(vr: ^vg.Renderer, c: ^vg.Canvas, r: ^Resources) {
 			msl_entry = oksl.MSL_ENTRY,
 			uniform_size = size_of(Program_Params),
 			num_samplers = frag.num_samplers,
-			cpu = program_cpu,
-			cpu_user = &r.program_cpu,
+			cpu = frag,
 		},
 	)
 	r.prog_out, _ = vg.renderer_create_target(vr, 100, 80, .RGBA8, {.Premultiplied})
@@ -478,21 +477,20 @@ scene_mipmaps :: proc(c: ^vg.Canvas, r: ^Resources) {
 	}
 }
 
-// Images replaced many times before their frame draws them by whole-image
-// `make_image(..., reuse)` + `image_replace`. Each texel shows its last
+// Images remade many times before their frame draws them, each into the
+// last one's backing (`make_image(..., reuse)`). Each texel shows its last
 // write.
 scene_image_updates :: proc(c: ^vg.Canvas, r: ^Resources) {
 	Write :: struct {
 		x, y, w, h, stride, seed: u32,
 	}
-	write :: proc(vr: ^vg.Renderer, id: ^vg.Image_Id, format: vg.Pixel_Format, img_w, img_h: u32, writes: []Write) {
+	write :: proc(vr: ^vg.Renderer, id: ^vg.Image, format: vg.Pixel_Format, img_w, img_h: u32, writes: []Write) {
 		channels := vg.bytes_per_pixel(format)
 		dst: [64 * 64 * 4]u8
 		dst_stride := img_w * channels
 		maker: vg.Image_Maker
 		_ = vg.image_maker_init(&maker, vr)
 		defer vg.image_maker_destroy(&maker)
-		prev: vg.Device_Image
 		for w in writes {
 			px: [64 * 72 * 4]u8
 			stride := w.stride if w.stride != 0 else w.w * channels
@@ -505,10 +503,8 @@ scene_image_updates :: proc(c: ^vg.Canvas, r: ^Resources) {
 				}
 				copy(dst[(w.y + y) * dst_stride + w.x * channels:][:row_bytes], px[y * stride:][:row_bytes])
 			}
-			dev, _ := vg.make_image(&maker, {format, dst[:dst_stride * img_h], img_w, img_h, 0}, reuse = prev)
-			id^, prev = vg.image_replace(vr, id^, dev)
+			id^, _ = vg.make_image(&maker, {format, dst[:dst_stride * img_h], img_w, img_h, 0}, reuse = vg.image_reusable(vr, id^))
 		}
-		vg.image_destroy(vr, prev)
 	}
 	rgba := [?]Write {
 		{0, 0, 64, 64, 0, 1},
@@ -646,7 +642,7 @@ scene_targets :: proc(c: ^vg.Canvas, r: ^Resources) {
 // Pixel difference between two RGBA8 images of the same size.
 // Draws `img` (w x h) at (x, y) on the current target.
 @(private = "file")
-show :: proc(c: ^vg.Canvas, r: ^Resources, img: vg.Image_Id, x, y, w, h: f32) {
+show :: proc(c: ^vg.Canvas, r: ^Resources, img: vg.Image, x, y, w, h: f32) {
 	p := &r.path
 	vg.path_reset(p)
 	vg.path_rect(p, x, y, w, h)
@@ -933,24 +929,6 @@ Program_Params :: struct {
 	color_b: [4]f32,
 	// Ring radius, ring width, texture scale.
 	shape:   [4]f32,
-}
-
-// program.frag's CPU program and a run's working memory (one run at a
-// time).
-Program_Cpu :: struct {
-	frag:    ^oksl.Module,
-	scratch: oksl.Scratch,
-}
-
-// The program on the CPU: oksl's CPU program into the RGBA8 target, its
-// push block (a pointer to the uniforms, then each channel's texture and
-// sampler) packed by oksl.fixed_push.
-program_cpu :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: vg.Pixel_Format, sampler: vg.Program_Sampler) {
-	p := (^Program_Cpu)(user)
-	s := sampler
-	fp: oksl.Fixed_Push
-	push, opts := oksl.fixed_push(&fp, p.frag, uniforms, s.images[:])
-	oksl.run(&p.frag.program, push, width, height, out, stride, &p.scratch, opts)
 }
 
 scene_program :: proc(c: ^vg.Canvas, r: ^Resources) {

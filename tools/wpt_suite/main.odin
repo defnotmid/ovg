@@ -740,7 +740,7 @@ cache_get_pixels :: proc(rc: ^Renderer_Ctx, path: string) -> ([]u8, bool) {
 	if perr == .None && doc.width > 0 && doc.height > 0 {
 		svg.draw(rc.c, rc.r, &doc, &text, vg.TRANSFORM_IDENTITY)
 	}
-	vg.renderer_flush(rc.vr, rc.c)
+	flush_lanes(rc.vr, rc.c)
 	svg.renderer_unbind(rc.r, rc.vr)
 
 	expected := WPT_PIXEL_COUNT * 4
@@ -1114,12 +1114,8 @@ run_suite :: proc(inputs: []string, opts: Options, fonts: ^vg.Font_Collection) -
 	runnable_unsup := make([dynamic]bool)
 	defer delete(runnable_unsup)
 
-	pool: work.Pool
-	_ = work.pool_init(&pool, work.default_threads())
-	defer work.pool_destroy(&pool)
 	sw: vg.Software_Backend
 	vg.software_backend_init(&sw)
-	sw.pool = &pool
 	defer vg.software_backend_destroy(&sw)
 	vr: vg.Renderer
 	vg.renderer_init(&vr, vg.software_backend(&sw))
@@ -1497,4 +1493,18 @@ main :: proc() {
 	rep := run_suite(inputs[:], opts, &fonts)
 	defer destroy_report(&rep)
 	print_report(&rep)
+}
+
+// renderer_flush on as many lanes as work.default_threads, started for the
+// call: the software backend's bands and glyph fills run across them.
+flush_lanes :: proc(vr: ^vg.Renderer, c: ^vg.Canvas) {
+	Job :: struct {
+		vr: ^vg.Renderer,
+		c:  ^vg.Canvas,
+	}
+	job := Job{vr, c}
+	work.run_lanes(work.default_threads(), proc(data: rawptr) {
+		job := (^Job)(data)
+		vg.renderer_flush(job.vr, job.c)
+	}, &job)
 }

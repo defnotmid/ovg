@@ -13,6 +13,8 @@ Fx2 :: struct {
 	backend: Software_Backend,
 	renderer: Renderer,
 	canvas:  Canvas,
+	// The images its helpers made, destroyed with it.
+	images:  [dynamic]Image,
 }
 
 @(private = "file")
@@ -25,19 +27,24 @@ fx2_open :: proc(s: ^Fx2) {
 
 @(private = "file")
 fx2_close :: proc(s: ^Fx2) {
+	for img in s.images {
+		image_destroy(&s.renderer, img)
+	}
+	delete(s.images)
 	canvas_destroy(&s.canvas)
 	renderer_destroy(&s.renderer)
 	software_backend_destroy(&s.backend)
 }
 
 @(private = "file")
-row_image :: proc(s: ^Fx2, px: [][4]u8) -> Image_Id {
+row_image :: proc(s: ^Fx2, px: [][4]u8) -> Image {
 	id, _ := renderer_make_image(&s.renderer, image_source_rgba(slice.to_bytes(px), u32(len(px)), 1), {.Premultiplied})
+	append(&s.images, id)
 	return id
 }
 
 @(private = "file")
-row_pixels :: proc(s: ^Fx2, id: Image_Id, n: int) -> [][4]u8 {
+row_pixels :: proc(s: ^Fx2, id: Image, n: int) -> [][4]u8 {
 	src, _ := renderer_image_pixels(&s.renderer, id)
 	return slice.reinterpret([][4]u8, src.data)[:n]
 }
@@ -72,6 +79,7 @@ test_transfer_functions :: proc(t: ^testing.T) {
 	funcs := [4]Transfer_Function{lin, TRANSFER_IDENTITY, Transfer_Function{kind = .Linear, slope = 0, intercept = 1}, TRANSFER_IDENTITY}
 	lut := component_transfer_lut(funcs, values)
 	lut_id, _ := renderer_make_image(&s.renderer, image_source_rgba(lut[:], 256, 1), {.Premultiplied})
+	defer image_destroy(&s.renderer, lut_id)
 	// Straight (200, 100, 50) at alpha 0.5.
 	src := row_image(&s, {{100, 50, 25, 128}})
 	dst := row_image(&s, {{}})

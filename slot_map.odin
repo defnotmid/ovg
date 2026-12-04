@@ -1,7 +1,7 @@
 package ovg
 
 // Generational handle. The zero key is never issued, so a zero-valued
-// handle (`Image_Id{}`) always means "none".
+// handle (`Image{}`) always means "none".
 Key :: struct {
 	idx: u32,
 	gen: u32,
@@ -73,7 +73,6 @@ slot_map_remove :: proc(m: ^Slot_Map($T), key: Key) -> (value: T, ok: bool) {
 	value = slot.value
 	slot.value = {}
 	slot.occupied = false
-	// Keep bit 31 free so frame-scoped Image_Ids can use IMAGE_KEY_FRAME_BIT.
 	slot.gen = (slot.gen + 1) & 0x7fffffff
 	if slot.gen == 0 {
 		slot.gen = 1

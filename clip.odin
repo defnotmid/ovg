@@ -296,7 +296,7 @@ clip_seal :: proc(c: ^Canvas) {
 	}
 	// Per-frame clip mask targets are allocated via `canvas_frame_target`;
 	// backends alias non-overlapping lifetimes automatically.
-	image_of := make([]Image_Id, n, context.temp_allocator)
+	image_of := make([]Image, n, context.temp_allocator)
 	// By first reader, then index: a parent before its children.
 	by_first := make([dynamic][2]int, 0, n, context.temp_allocator)
 	for k in 0 ..< n {
@@ -319,7 +319,7 @@ clip_seal :: proc(c: ^Canvas) {
 	for &d in c.draw_states {
 		if k := d.clip; k != 0 {
 			r := c.clips[k - 1].used
-			d.clip_cell = {f32(r[0]), f32(r[1]), f32(r[2]), f32(r[3])} if image_id_valid(image_of[k - 1]) else {}
+			d.clip_cell = {f32(r[0]), f32(r[1]), f32(r[2]), f32(r[3])} if image_valid(image_of[k - 1]) else {}
 		}
 	}
 	// The renders: white, each under its clip's parent.
@@ -357,7 +357,7 @@ clip_seal :: proc(c: ^Canvas) {
 				if c.motion_blur {
 					append(&c.motions, Shape_Motion{})
 				}
-				parent_image := Image_Id{}
+				parent_image := Image{}
 				if p := c.clips[k].parent; p != 0 {
 					parent_image = image_of[p - 1]
 				}

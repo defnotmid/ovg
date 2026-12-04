@@ -2,14 +2,16 @@ package ovg
 
 import "core:testing"
 
+import "deps:oksl"
+
 // A canvas whose frames are taken and rendered later draws what the same
 // canvas flushed draws: gradients (ramp images made across frames),
-// published device images, blurred layers.
+// device images, blurred layers.
 
 @(private = "file")
 Taken_Scene :: struct {
 	path:   Path,
-	image:  Image_Id,
+	image:  Image,
 	pixels: [16 * 16 * 4]u8,
 }
 
@@ -18,7 +20,7 @@ taken_scene_draw :: proc(s: ^Taken_Scene, r: ^Renderer, c: ^Canvas, frame: int) 
 	set_size(c, 64, 48)
 	reset(c)
 	clear_rect(c, 0, 0, 64, 48, rgb(10, 20, 30))
-	if !image_id_valid(s.image) {
+	if !image_valid(s.image) {
 		for &p, i in s.pixels {
 			p = u8(i * 7)
 		}
@@ -53,6 +55,7 @@ test_taken_matches_flushed :: proc(t: ^testing.T) {
 	defer canvas_destroy(&dc)
 	ds: Taken_Scene
 	defer path_destroy(&ds.path)
+	defer image_destroy(&r_direct, ds.image)
 
 	played: Software_Backend
 	software_backend_init(&played)
@@ -65,6 +68,7 @@ test_taken_matches_flushed :: proc(t: ^testing.T) {
 	defer canvas_destroy(&rc)
 	rs: Taken_Scene
 	defer path_destroy(&rs.path)
+	defer image_destroy(&r_played, rs.image)
 	f: Frame
 	defer frame_destroy(&f)
 
@@ -108,16 +112,18 @@ two_close :: proc(s: ^Two_Canvases) {
 }
 
 // renderer_release_canvas frees what a canvas made (its own programs),
-// not shared programs or published device images; a later canvas gets a new
+// not shared programs or device images; a later canvas gets a new
 // owner so released program ids name nothing.
 @(test)
 test_renderer_release_canvas :: proc(t: ^testing.T) {
 	s: Two_Canvases
 	two_open(&s)
 	defer two_close(&s)
-	red := [4]u8{255, 0, 0, 255}
-	pa, _ := create_program(&s.a, {cpu = test_program_fill, cpu_user = &red})
+	fill := test_fill_module({1, 0, 0, 1})
+	defer oksl.destroy(fill)
+	pa, _ := create_program(&s.a, {cpu = fill})
 	img, _ := renderer_create_target(&s.r, 2, 2, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.r, img)
 	renderer_flush(&s.r, &s.a)
 	testing.expect(t, renderer_program(&s.r, pa) != {})
 
@@ -136,11 +142,14 @@ test_renderer_shared_program :: proc(t: ^testing.T) {
 	s: Two_Canvases
 	two_open(&s)
 	defer two_close(&s)
-	red := [4]u8{255, 0, 0, 255}
-	pa, _ := create_program_shared(&s.a, {cpu = test_program_fill, cpu_user = &red}, 3)
-	pb, _ := create_program_shared(&s.b, {cpu = test_program_fill, cpu_user = &red}, 3)
+	fill := test_fill_module({1, 0, 0, 1})
+	defer oksl.destroy(fill)
+	pa, _ := create_program_shared(&s.a, {cpu = fill}, 3)
+	pb, _ := create_program_shared(&s.b, {cpu = fill}, 3)
 	ia, _ := renderer_create_target(&s.r, 2, 2, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.r, ia)
 	ib, _ := renderer_create_target(&s.r, 2, 2, .RGBA8, {.Premultiplied})
+	defer image_destroy(&s.r, ib)
 	run_program(&s.a, pa, ia, nil)
 	run_program(&s.b, pb, ib, nil)
 	renderer_flush(&s.r, &s.a)
@@ -177,6 +186,7 @@ test_renderer_apply_canvas :: proc(t: ^testing.T) {
 		blue[i + 2], blue[i + 3] = 255, 255
 	}
 	id, err := renderer_make_image(&r, image_source_rgba(blue[:], 4, 4), {.Premultiplied})
+	defer image_destroy(&r, id)
 	testing.expect_value(t, err, Error.None)
 	prog, _ := create_program(&c, {spirv = {1, 2, 3, 4}})
 	failures: [dynamic]Render_Failure
@@ -191,7 +201,7 @@ test_renderer_apply_canvas :: proc(t: ^testing.T) {
 	testing.expect_value(t, [4]u8{b.pixels[0], b.pixels[1], b.pixels[2], b.pixels[3]}, [4]u8{0, 0, 255, 255})
 }
 
-// renderer_make_image publishes an image on the render thread directly
+// renderer_make_image makes an image on the render thread directly
 // without storing pixels on the canvas's frame.
 @(test)
 test_renderer_make_image :: proc(t: ^testing.T) {
@@ -210,6 +220,7 @@ test_renderer_make_image :: proc(t: ^testing.T) {
 		green[i + 1], green[i + 3] = 200, 255
 	}
 	id, err := renderer_make_image(&r, image_source_rgba(green[:], 4, 4), {.Premultiplied})
+	defer image_destroy(&r, id)
 	testing.expect_value(t, err, Error.None)
 	src, made := renderer_image_pixels(&r, id)
 	testing.expect(t, made && src.data[1] == 200)

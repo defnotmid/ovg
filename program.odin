@@ -2,11 +2,10 @@ package ovg
 
 import "deps:oksl"
 
-// Custom fragment programs: a host-supplied fragment shader (and its CPU
-// twin for the software backend) run over a whole image, like a filter.
-// The host compiles it (with oksl, say) and registers the blobs; the CPU
-// program's inputs are oksl's bound images, so a host passes them straight
-// to oksl.run.
+// Custom fragment programs: a host-supplied fragment shader run over a
+// whole image, like a filter. The host compiles it with oksl and registers
+// the module: the GPU backend takes its SPIR-V or MSL, the software backend
+// runs its CPU program itself, in row bands on the render's lanes.
 //
 // A run is a recorded command executed in order when the frame renders: the
 // target image is cleared, then every pixel is shaded from a uniform block
@@ -26,29 +25,10 @@ import "deps:oksl"
 
 PROGRAM_MAX_CHANNELS :: 4
 
-// The input images a CPU program reads, channel by channel. An oksl CPU
-// program (in oplat's layout, as every oksl compile is) with loose uniforms
-// and channels runs on them through oksl.fixed_push(&fp, module, uniforms,
-// images[:]): channel k is `images[k]`, filtered and wrapped as its image's
-// flags say (Nearest, Repeat_X, Repeat_Y), as the GPU's samplers are, and
-// its size (textureSize, texelFetch's bounds, an implicit mip level) is the
-// image's own. Texels are as stored (Gray8 and Gray16 are (g, 0, 0, 1)); an
-// unbound channel's entry is empty, and oksl reads a transparent black
-// texel there. The software backend has no mipmaps and images have one
-// layer.
-Program_Sampler :: struct {
-	images: [PROGRAM_MAX_CHANNELS]oksl.Channel_Image,
-}
-
-// The CPU program: shades a `width x height` image into `out` (`format`
-// texels: RGBA8, or RGBA16F stored as is; `stride` bytes per row,
-// top-down, premultiplied). `out` starts cleared; pixels the program leaves
-// alone stay that way.
-Program_Cpu_Proc :: #type proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: Pixel_Format, sampler: Program_Sampler)
-
 // What a backend needs to run a program. Backends take the parts they
-// understand (gpu/: SPIR-V or MSL; software: `cpu`) and copy what they
-// keep, so the blobs only need to live through `create_program`.
+// understand (gpu/: SPIR-V or MSL; software: `cpu`). The blobs are copied,
+// so they need only live through `create_program`; the module is not: it
+// stays the host's and outlives the program.
 Program_Desc :: struct {
 	// The fragment shader as oksl compiles it (above); entry point
 	// names nil mean "main".
@@ -60,8 +40,11 @@ Program_Desc :: struct {
 	uniform_size: int,
 	// Fragment samplers the program declares (channels 0 ..< num_samplers).
 	num_samplers: int,
-	cpu:          Program_Cpu_Proc,
-	cpu_user:     rawptr,
+	// The compiled module (oksl.compile, in oplat's layout with loose
+	// uniforms and channels), whose CPU program shades a target: RGBA8, or
+	// RGBA16F kept unclamped. The target starts cleared; pixels the
+	// program discards stay that way.
+	cpu:          ^oksl.Module,
 }
 
 // A backend's handle for a registered program.
@@ -71,7 +54,7 @@ Backend_Program :: struct {
 }
 
 // A canvas's program: its key carries the canvas's owner index and the
-// program's slot, as an Image_Id's does.
+// program's slot, as an Image's does.
 Program_Id :: struct {
 	key: Key,
 }
@@ -101,10 +84,10 @@ Cmd_Run_Program :: struct {
 // program is Backend_Frame.programs[run].
 Program_Run :: struct {
 	program:          Program_Id,
-	target:           Image_Id,
+	target:           Image,
 	// The uniform block: a range of `Frame.bytes`.
 	uniforms:         Range,
-	channels:         [PROGRAM_MAX_CHANNELS]Image_Id,
+	channels:         [PROGRAM_MAX_CHANNELS]Image,
 	channel_sampling: [PROGRAM_MAX_CHANNELS]Image_Sampling,
 	channel_repeat:   [PROGRAM_MAX_CHANNELS]Image_Repeat,
 	flags:            Program_Flags,
@@ -158,9 +141,9 @@ create_program :: proc(c: ^Canvas, desc: Program_Desc) -> (Program_Id, Error) {
 // A program every canvas of a renderer registering `key` shares: the first
 // frame naming the key makes one backend program, which the others' ids
 // name, and it lives as long as the renderer. A key names one program for
-// the renderer's life, so the first registration's code, `cpu` and
-// `cpu_user` stay: share only programs whose CPU side lives as long as the
-// renderer (not a builder's data). delete_program drops only the canvas's
+// the renderer's life, so the first registration's code and `cpu` module
+// stay: share only programs whose module lives as long as the renderer
+// (not a builder's data). delete_program drops only the canvas's
 // name for it.
 create_program_shared :: proc(c: ^Canvas, desc: Program_Desc, key: u64) -> (Program_Id, Error) {
 	return program_log(c, desc, key, true)
@@ -242,9 +225,9 @@ delete_program :: proc(c: ^Canvas, id: Program_Id) {
 rec_run_program :: proc(
 	c: ^Canvas,
 	id: Program_Id,
-	target: Image_Id,
+	target: Image,
 	uniforms: []u8,
-	channels: []Image_Id = nil,
+	channels: []Image = nil,
 	flags: Program_Flags = {},
 	channel_sampling: [PROGRAM_MAX_CHANNELS]Image_Sampling = {},
 	channel_repeat: [PROGRAM_MAX_CHANNELS]Image_Repeat = {},
@@ -254,13 +237,13 @@ rec_run_program :: proc(
 	}
 	info, ok := image_info(target)
 	if !ok {
-		return .Image_Id_Not_Found
+		return .Image_Not_Found
 	}
 	if info.format != .RGBA8 && info.format != .RGBA16F {
 		return .Unsupported_Format
 	}
 	for ch in channels {
-		if ch.key == target.key && image_id_valid(ch) {
+		if ch.backing == target.backing && image_valid(ch) {
 			// A GPU pass can't sample the texture it renders into.
 			return .Unsupported_Operation
 		}
@@ -284,38 +267,6 @@ rec_run_program :: proc(
 	append(&c.runs, cmd)
 	append(&c.commands, Command{type = Cmd_Run_Program{u32(len(c.runs) - 1)}})
 	return nil
-}
-
-// Host work run at its place in the frame (`run_external`). `gpu` is the
-// backend's handle for the frame's GPU work (gpu/: the `^gpu.Recorder`,
-// outside any pass, after a barrier from ovg's work); nil on the software
-// backend.
-// `images` is the renderer's store the frame's images live in
-// (`image_store_info`, `image_store_get(..).image.pixels` on the software
-// backend, `ovg/gpu.image_store_texture`).
-External_Proc :: #type proc(user: rawptr, gpu: rawptr, images: ^Image_Store)
-
-// Calls `fn(user, gpu, images)`.
-Cmd_Run_External :: struct {
-	fn:   External_Proc,
-	user: rawptr,
-}
-
-// Runs `fn(user, gpu, images)` when the frame renders, after the commands recorded
-// before it and before those after it: GPU work the host records there
-// (3D renders into canvas images, say) reads what earlier commands made
-// and later draws read its output. The images it touches are the host's
-// own business (`images` holds them): ovg
-// neither tracks them nor bounds layers by them, and layer stand-ins don't
-// apply. On gpu/ `fn` records into the recorder it gets, without
-// submitting it, and orders its own work with barriers; ovg puts a barrier
-// before it and after it. `user` must stay valid until the frame has
-// rendered, and every renderer_draw of the frame calls `fn` again.
-@(private)
-rec_run_external :: proc(c: ^Canvas, fn: External_Proc, user: rawptr) {
-	if fn != nil {
-		append(&c.commands, Command{type = Cmd_Run_External{fn, user}})
-	}
 }
 
 frame_bytes :: #force_inline proc "contextless" (f: Backend_Frame, r: Range) -> []u8 {

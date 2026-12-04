@@ -481,24 +481,21 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.build.scene.paints), 1)
 	fill_shape(&c, &box, paint, slot = &slot)
 	testing.expect_value(t, len(c.build.scene.paints), 2)
-	// A paint slot is cleared when its paint changes (e.g. a replaced image's
-	// handle carries a new format).
+	// A paint slot is cleared when its paint changes (another image).
 	{
 		img2, _ := renderer_create_target(&r, 4, 4, .RGBA8, {.Premultiplied})
 		ip := paint_image(img2, 0, 0, 4, 4, 0, 1)
 		islot: Paint_Slot
 		fill_shape(&c, &box, ip, slot = &islot)
 		before := len(c.build.scene.paints)
-		next_dev, _ := r.backend.create_target(r.backend.data, {{.Premultiplied}, 4, 4, .RGBA16F})
-		prev: Device_Image
-		img2, prev = image_replace(&r, img2, next_dev)
-		image_destroy(&r, prev)
+		img3, _ := renderer_create_target(&r, 4, 4, .RGBA16F, {.Premultiplied})
 		islot = {}
-		ip2 := paint_image(img2, 0, 0, 4, 4, 0, 1)
+		ip2 := paint_image(img3, 0, 0, 4, 4, 0, 1)
 		fill_shape(&c, &box, ip2, slot = &islot)
 		testing.expectf(t, len(c.build.scene.paints) == before + 1, "image change: %d rows, %d before", len(c.build.scene.paints), before)
-		image_destroy(&r, img2)
 		renderer_flush(&r, &c)
+		image_destroy(&r, img2)
+		image_destroy(&r, img3)
 	}
 	// A canvas made again at the same address: its rows are new.
 	{

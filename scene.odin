@@ -23,7 +23,7 @@ Motion_Id :: distinct u32
 Lut_Id :: distinct u32
 Filter_Id :: distinct u32
 Image_Filter_Id :: distinct u32
-// A Scene's image row (Scene_Image), not the image store's Image_Id.
+// A Scene's image row (Scene_Image), not the image store's Image.
 Scene_Image_Id :: distinct u32
 
 // What a path is made of, in the units the caller drew it. A verb takes
@@ -154,9 +154,9 @@ Frame_Image :: struct {
 	format:        Scene_Pixel_Format,
 }
 
-// A persistent published image or a frame-scoped render target.
+// A persistent image or a frame-scoped render target.
 Scene_Image :: union {
-	Image_Id,
+	Image,
 	Frame_Image,
 }
 
@@ -298,13 +298,6 @@ Scene_Program :: struct {
 	flags:            Program_Flags,
 }
 
-// The host's procedure called with `user` at its place in the draw list,
-// as run_external. `user` must outlive the render.
-Scene_External :: struct {
-	fn:   External_Proc,
-	user: rawptr,
-}
-
 // Markers at `points` (a range of `Scene.points`, in the user space of
 // `transform`), `radius` device pixels whatever the transform scales or
 // turns, as draw_markers: filled with the look's paint (0: none) and
@@ -353,7 +346,6 @@ Scene_Draw :: union {
 	Layer_Push,
 	Layer_Pop,
 	Scene_Program,
-	Scene_External,
 	Scene_Image_Filter,
 	Scene_Backdrop_Blur,
 	Target_Push,
@@ -1080,8 +1072,6 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			if e == .None {
 				state[d.target - 1] = 2
 			}
-		case Scene_External:
-			e = .Misplaced if !is_main else .Missing_Handle if d.fn == nil else .None
 		case Layer_Pop:
 			if last, ok := pop_safe(&open); !ok || last != .Layer {
 				e = .Unbalanced

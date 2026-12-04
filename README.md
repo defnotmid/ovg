@@ -78,9 +78,9 @@ dev-2026-12, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.6), `deps:oicut/image` ([oicut](https://github.com/defnotmid/oicut) v0.1.20), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.28), `deps:oplat/work` ([oplat](https://github.com/defnotmid/oplat) v0.1.18) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.6), `deps:oicut/image` ([oicut](https://github.com/defnotmid/oicut) v0.1.22), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.33), `deps:oplat/work` ([oplat](https://github.com/defnotmid/oplat) v0.1.24) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
-| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.18); Vulkan 1.3 or Metal 3 at runtime |
+| `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.24); Vulkan 1.3 or Metal 3 at runtime |
 
 ## Use
 
@@ -88,9 +88,9 @@ dev-2026-12, as CI does, and needs nothing else:
 git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.6 https://github.com/defnotmid/oglyph
 git clone -b v0.1.6 https://github.com/defnotmid/ocurves
-git clone -b v0.1.20 https://github.com/defnotmid/oicut
-git clone -b v0.1.28 https://github.com/defnotmid/oksl
-git clone -b v0.1.18 https://github.com/defnotmid/oplat   # for ovg/gpu and Software_Backend.pool
+git clone -b v0.1.22 https://github.com/defnotmid/oicut
+git clone -b v0.1.33 https://github.com/defnotmid/oksl
+git clone -b v0.1.24 https://github.com/defnotmid/oplat   # for ovg/gpu and the lanes a render runs on
 ```
 
 ```odin
@@ -168,9 +168,9 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
   maker's `gpu.Recorder`, building mip levels with `image_levels_build_from_src`.
   With `reuse` of matching size, format, and mip count, `make_image` waits on
   `reuse.ready` and uploads in place into the existing texture without
-  allocating. When any worker-uploaded device image is published or replaced,
-  the next frame emits one frame-head upload barrier making all published
-  uploads visible to draws.
+  allocating. When a maker on another thread has uploaded since the last
+  frame, the next frame begins with one barrier that makes those uploads
+  visible to its draws.
 - Gray8 images are stored as R8, Gray16 as R16, RGBA16F as
   `RGBA16_Float`. An image with `Generate_Mipmaps` gets a texture of that
   many levels, uploaded from the same CPU builder as the software
@@ -195,18 +195,17 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
   Filter intermediates, per-frame targets, per-frame uploads, and velocity
   twins are kept in pooled GPU textures and released after 2 frames unused.
 - `vgg.wrap_texture(tex, info)` wraps a caller-owned `gpu.Texture` (which
-  the caller initialises and destroys) as a `Device_Image` to publish with
-  `vg.image_publish` or swap with `vg.image_replace`.
-  `vgg.image_store_texture(&r.images, id)` returns the `gpu.Texture` behind
-  an image inside `run_external`; `vgg.velocity_textures` returns motion
+  the caller initialises and destroys) as an `Image` canvases draw.
+  A texture image's `backing.handle` is its `gpu.Texture`, for a host that
+  records its own passes into it between ovg's frames;
+  `vgg.velocity_textures` returns motion
   blur's velocity and nearness, written at `Color_Output` (a reader follows
   a barrier from it). Retired textures and slabs sit on a single `retired`
   list swept at frame start and inside `vg.image_destroy` once their GPU
   timeline point completes.
 - Custom programs take a fragment shader compiled by oksl, in oplat's
   layout (`Program_Desc.spirv`, `msl`; program.odin), drawn with the
-  backend's own vertex shader. A `run_external` callback gets the frame's
-  `^gpu.Recorder`, outside any pass, with a barrier before and after it.
+  backend's own vertex shader.
 - `tools/gpu_parity` holds it to the software backend (and the truth scenes
   to their exact answers); `OVG_GPU_DEBUG=1` runs it on a validating
   device. It passes on Linux (RADV, with Vulkan's synchronization
@@ -242,9 +241,10 @@ A canvas records; a renderer draws. Drawing on a canvas never touches a
 backend: per-frame targets and per-frame uploads live on the `Frame`
 itself (`frame_images`, `frame_pixels`), and only custom program creations
 and deletions are logged into `program_ops`. Retained images are created
-and uploaded directly on the backend as `Device_Image`s (on any thread via
-`Image_Maker`, or on the render thread via `renderer_make_image` /
-`renderer_create_target`) and published onto a `Renderer`:
+and uploaded directly on the backend (on any thread via `Image_Maker`, or
+on the render thread via `renderer_make_image` /
+`renderer_create_target`). An `Image` is a value; there is no table of
+them and nothing to publish:
 
 ```odin
 r: vg.Renderer
@@ -252,8 +252,8 @@ vg.renderer_init(&r, vgg.backend(&g))   // on the backend's thread
 
 m: vg.Image_Maker
 vg.image_maker_init(&m, &r)             // on any worker or render thread
-dev, _ := vg.make_image(&m, src)        // CPU copy/mips + GPU upload off render thread
-img := vg.image_publish(&r, dev)        // O(1) slot publish on the render thread
+img, _ := vg.make_image(&m, src)        // CPU copy/mips + GPU upload off the render
+                                        // thread; any canvas draws img from here on
 
 c: vg.Canvas
 vg.canvas_init(&c, vg.renderer_target(&r))  // on any thread
@@ -265,25 +265,32 @@ vg.renderer_render(&r, &f)              // back on the backend's thread:
                                         // renderer_apply, then renderer_draw
 ```
 
-- `Image_Id` is a plain value carrying both its slot key and its
-  `Image_Info` (`width`, `height`, `format`, `flags`), so canvases read
-  `image_info(id)` without touching `Renderer`. If an `Image_Id` is replaced
-  with a different size or format (`image_replace`), frames recorded
-  against the previous handle carry the old `Image_Info` and skip drawing
-  that image cleanly.
+- `Image` is a plain value: its `Image_Info` (`width`, `height`, `format`,
+  `flags`), its backing (a texture, or the software backend's pixels) and
+  the point its upload finishes at. Canvases read `image_info(img)` without
+  touching a `Renderer`; two images are the same when their backings are.
 - `renderer_flush(&r, &c)` renders a canvas's frame where it stands, from
   the canvas's own arrays, for a caller that renders at once. `canvas_take`
   swaps the arrays instead, so both keep their capacity. One canvas's
   frames render in the order taken; several canvases may feed one
   renderer, and several renderers may share a backend on its thread.
-- `image_replace(&r, id, new_dev)` swaps a published image's backing on
-  the render thread for video or dynamic textures and returns the
-  updated `Image_Id` plus the previous `Device_Image` stamped with
-  `ready` so a worker can wait on it and pass it as `reuse` to
-  `make_image` (cycling a small ring of reusable backings).
-- `image_destroy(&r, id_or_dev)` destroys either a published `Image_Id` or
-  an unpublished/retired `Device_Image` on the render thread, retiring GPU
-  textures on the device timeline. `renderer_destroy(&r)` frees everything.
+- `image_destroy(&r, img)` lets go of an image from any thread. Its owner
+  keeps it until the last frame that draws it has been submitted
+  (`renderer_render` / `renderer_flush` has returned for that frame; a
+  host's recorder: the frame is recorded); drawing it afterwards is the
+  caller's bug, as with any freed handle. The backend frees it when those
+  frames are done, at its next frame or when it is destroyed. Images are
+  the caller's: `renderer_destroy` frees none.
+- A frame recorded ahead of what it shows draws `slot_image(index, info)`:
+  each `renderer_draw(&r, &f, slots = ...)` (or `renderer_render`) names the image that slot is
+  for that draw (same `info`, or its draws are skipped), so a recorded
+  frame is never edited and can be drawn again with another image.
+- A stream (a video's planes) remakes its image each frame without a new
+  texture: `image_reusable(&r, img)` on the render thread, once the last
+  frame drawing `img` is submitted, marks it; the thread making the next
+  image passes that as `make_image(&m, src, flags, reuse)`, which waits for
+  those frames and writes into the same backing when size, format and
+  levels match. A ring of three or four backings never waits in practice.
 - `renderer_apply` applies the frame's program work (`program_ops`) and
   `renderer_draw` draws it; `renderer_apply_canvas(&r, &c)` applies a direct
   canvas's logged program work ahead of drawing. `create_program_shared(c,
@@ -294,8 +301,8 @@ vg.renderer_render(&r, &f)              // back on the backend's thread:
   four f16 a pixel) and, on the software backend, `renderer_image_pixels`
   read what the last frame drew.
 - `vgsvg.renderer_bind(&sr, &r, &doc)` and
-  `vglottie.renderer_bind(&lr, &r, &doc)` publish a document's bitmaps as
-  device images on `vg.Renderer`, released by `renderer_unbind` /
+  `vglottie.renderer_bind(&lr, &r, &doc)` make a document's bitmaps as
+  images on `vg.Renderer`, released by `renderer_unbind` /
   `renderer_destroy`.
 
 The pixels are the same as rendering at once (`renderer_test.odin`).
@@ -771,7 +778,7 @@ prog, err := vg.create_program(&c, {
 	spirv = spirv, spirv_entry = oksl.SPIRV_ENTRY,   // oksl's output, for gpu/
 	msl = msl, msl_entry = oksl.MSL_ENTRY,
 	uniform_size = size_of(Params), num_samplers = 1,
-	cpu = my_cpu_shader, cpu_user = &state,   // software backend
+	cpu = module,                            // oksl's ^Module: the software backend runs it
 })
 vg.run_program(&c, prog, target, mem.ptr_to_bytes(&params), {photo}, {.Opaque})
 vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged Premultiplied
@@ -792,35 +799,24 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   follow each channel's `channel_sampling` and `channel_repeat`.
 - `renderer_read_image` copies an image's texels back as stored (RGBA16F:
   four f16 per pixel), as of the last frame drawn.
-- Software: calls `cpu(user, uniforms, w, h, out, stride, format, sampler)`
-  (`out` holds `format` texels: RGBA8, or RGBA16F as `[4]f16`).
-  `sampler.images` holds the channel images as oksl's bound images
-  (`oksl.Channel_Image`): nearest or linear, clamp or repeat by the
-  run's channel settings as the GPU's samplers are, texels as stored, an
-  unbound channel's entry empty (oksl reads a transparent black texel
-  there); each image's size is its own (GLSL `textureSize`). An oksl CPU
-  program, compiled as
-  for the GPU, runs as `push, opts := oksl.fixed_push(&fp,
-  module, uniforms, sampler.images[:])` then `oksl.run(..., push, ...,
-  opts)` (`tools/scenes`' `program_cpu`). It may split the image across
-  threads.
+- Software: the backend runs the module's CPU program itself
+  (`Program_Desc.cpu`, the `^oksl.Module` the GPU blobs came from, which
+  stays the host's and outlives the program), in bands of 16 rows claimed
+  by the render's lanes, each with its own oksl scratch. Channels are
+  bound as oksl's images: nearest or linear, clamp or repeat by the run's
+  channel settings as the GPU's samplers are, texels as stored, each
+  image's size its own (GLSL `textureSize`); an unbound channel reads as
+  one transparent black texel.
 - Backends without programs leave `create_program` nil, and creating one
   then returns `.Unsupported_Operation`. A program the backend can't make
   (the software backend's without `cpu`) is reported when its frame's work
   is applied (`Render_Failure.program`), and its runs draw nothing.
-- `run_external(c, fn, user)` runs host work at its place in the frame:
-  `fn(user, gpu, images)` sees what earlier commands made, and later draws
-  see its output (a 3D render into a canvas image that samples this frame's
-  video frame, say). `images` is the renderer's store the frame's images
-  live in. On gpu/ `gpu` is the
-  frame's `^gpu.Recorder`, outside any pass; `fn` records into it without
-  submitting it and orders its own work with barriers (ovg puts one before
-  and after it), and `vgg.image_store_texture(images, id)` gives an
-  image's texture. The software backend calls `fn` with `gpu = nil`; it reads and
-  writes an image's pixels through `image_store_get(images, id)`. ovg
-  doesn't track the images `fn` touches (layers neither bound nor redirect
-  it). `user` must outlive the frame's draws; every `renderer_draw` of
-  it calls `fn`.
+- Host work between ovg's draws (a 3D render into an image a later frame
+  draws, say) is the host's own pass, not a callback: render one frame
+  into the image (`set_render_target`), run the host's pass on its own
+  `gpu.Recorder` (or on the same lanes), ordered with the host's barriers,
+  then render the frame that draws the image. A target made before that
+  first frame is initialised and cleared by it.
 
 Paints:
 
@@ -975,8 +971,9 @@ every part follows:
   externals are a run, each instance is binned once into the bands it
   reaches (counted, summed, filled), and each band draws its own in order,
   so every pixel gets the same draws in the same order on any number of
-  threads. Bands run on the caller's `Software_Backend.pool` (oplat's
-  `work.Pool`; nil draws them all on the calling thread), as do blurs and
+  threads. Bands run on the lanes that call the render (oplat's lane
+  programs: `work.run_lanes`, or a wide task of a `work.Async`; a plain
+  thread draws them all), as do blurs and
   morphology (two banded passes) and the other filters. Images flagged
   `.Transient`, which the layer stack's layers, tiles and offscreen images
   are (cleared as they become targets, holding nothing between frames), get

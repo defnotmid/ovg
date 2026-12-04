@@ -90,31 +90,83 @@ Image_Info :: struct {
 	format: Pixel_Format,
 }
 
-// Handle to an image, carrying its size, format, and intrinsic flags so
-// recording reads nothing shared. The zero value is "no image".
-Image_Id :: struct {
-	key:  Key,
-	info: Image_Info,
+// What an image is made of. Whoever owns the memory owns the handle: a GPU
+// backend's texture (`handle`), the software backend's pixels (`pixels`,
+// image_chain_bytes(info) of them), or a frame's own image (`handle` its
+// index in the frame, resolved by the backend while it renders). Two images
+// are the same image when their backings are equal.
+Image_Backing :: struct {
+	pixels: rawptr,
+	handle: u32,
+	kind:   Image_Kind,
 }
 
-image_id_valid :: #force_inline proc "contextless" (id: Image_Id) -> bool {
-	return id.key.gen != 0
+Image_Kind :: enum u8 {
+	None,
+	// A frame's target or upload (canvas_frame_target, layers, ramps).
+	Frame,
+	// Pixels the software backend made.
+	Pixels,
+	// A texture a GPU backend made.
+	Texture,
+	// A host's texture (wrap_texture): drawn, never freed.
+	Host_Texture,
+	// A layer's placeholder while a canvas records (layers.odin): never
+	// drawn, replaced by the layer's frame image when the layer ends.
+	Stand_In,
+	// A place a render fills in (slot_image): `handle` indexes the images
+	// the render is given.
+	Slot,
 }
 
-// Frame-scoped images (layer targets, clip masks, pattern tiles, gradient
-// ramps, filter LUTs and lattices) tag `key.gen` with bit 31 so backends
-// resolve them from `Image_Store.frame` in `0` time with no canvas ops.
-IMAGE_KEY_FRAME_BIT :: u32(1) << 31
-IMAGE_KEY_FRAME_GEN :: IMAGE_KEY_FRAME_BIT | 1
+// An image: a plain value that says its size, format and flags, what it is
+// made of, and the GPU timeline point its upload is done at (0 when there
+// is none), so recording and rendering read nothing shared. Made on any
+// thread (make_image), copied freely, drawn by any canvas of its renderer,
+// and let go of with image_destroy. The zero value is "no image".
+//
+// Its owner keeps it until the last frame that draws it has been submitted:
+// nothing checks a destroyed image, as nothing checks a freed pointer.
+Image :: struct {
+	info:    Image_Info,
+	backing: Image_Backing,
+	ready:   u64,
+}
+
+image_valid :: #force_inline proc "contextless" (img: Image) -> bool {
+	return img.backing.kind != .None
+}
+
+// A frame's image `index` (layer targets, clip masks, pattern tiles,
+// gradient ramps, filter LUTs and lattices): backends resolve it from
+// `Image_Store.frame` while the frame renders.
+@(private)
+frame_image :: #force_inline proc "contextless" (index: u32, info: Image_Info) -> Image {
+	return {info = info, backing = {handle = index, kind = .Frame}}
+}
 
 @(private)
-frame_image_id :: #force_inline proc "contextless" (index: u32, info: Image_Info) -> Image_Id {
-	return {{index, IMAGE_KEY_FRAME_GEN}, info}
+image_is_frame :: #force_inline proc "contextless" (img: Image) -> bool {
+	return img.backing.kind == .Frame
 }
 
-@(private)
-image_id_is_frame :: #force_inline proc "contextless" (id: Image_Id) -> bool {
-	return id.key.gen == IMAGE_KEY_FRAME_GEN
+// An image named when a frame is drawn, not when it is recorded: slot
+// `index` of the `slots` given to renderer_draw (renderer_render,
+// renderer_flush), which must hold an image with this `info` there, or the
+// draws of it are skipped. For frames recorded ahead of what they show: a
+// video clip's frame is recorded once with a slot and drawn with whichever
+// decoded image is current, and one recorded frame can be drawn again with
+// another.
+slot_image :: #force_inline proc "contextless" (index: u32, info: Image_Info) -> Image {
+	return {info = info, backing = {handle = index, kind = .Slot}}
+}
+
+// A software image's texels, all its levels.
+image_pixels :: #force_inline proc "contextless" (img: Image) -> []u8 {
+	if img.backing.pixels == nil {
+		return nil
+	}
+	return ([^]u8)(img.backing.pixels)[:image_chain_bytes(img.info)]
 }
 
 // ---- image filters ------------------------------------------------------------------
@@ -191,7 +243,7 @@ Bloom_Bright :: struct {
 // (the pixel's centre, in the target's pixels) so that it can be smaller, in
 // linear light. `encoded`: the source and the target are sRGB-encoded.
 Bloom_Add :: struct {
-	glow:      Image_Id,
+	glow:      Image,
 	intensity: f32,
 	uv:        [4]f32,
 	encoded:   bool,
@@ -362,7 +414,7 @@ Blend_Mode :: enum u8 {
 // co = cs (1 - ab) + cb (1 - as) + as ab B(Cb, Cs), ao = as + ab - as ab.
 Blend :: struct {
 	mode:     Blend_Mode,
-	backdrop: Image_Id,
+	backdrop: Image,
 }
 
 // SVG feComposite operators (`Lighter` is SVG 2's).
@@ -382,7 +434,7 @@ Composite_Operator :: enum u8 {
 Composite :: struct {
 	op:       Composite_Operator,
 	k:        [4]f32,
-	backdrop: Image_Id,
+	backdrop: Image,
 }
 
 // The neighbourhood filters below (morphology, lighting, convolution,
@@ -396,7 +448,7 @@ Composite :: struct {
 // 256 x 1 RGBA8 image (see `component_transfer_lut`), it need not match the
 // source's size.
 Component_Transfer :: struct {
-	lut: Image_Id,
+	lut: Image,
 }
 
 // SVG feMorphology: per premultiplied channel, the minimum (erode) or
@@ -450,7 +502,7 @@ Tile :: struct {
 // rounded to whole pixels; transparent where that falls outside `valid`.
 // `channels` select R, G, B, A (0..3) of the (premultiplied) map for x, y.
 Displacement_Map :: struct {
-	displacement: Image_Id,
+	displacement: Image,
 	scale:        [2]f32,
 	channels:     [2]u8,
 	valid:        [4]f32,
@@ -506,7 +558,7 @@ Image_Filter :: union {
 
 // The second input of a two-input filter (zero for one-input filters).
 // Only Blend, Composite and Displacement_Map need it the source's size.
-filter_backdrop :: proc "contextless" (f: Image_Filter) -> Image_Id {
+filter_backdrop :: proc "contextless" (f: Image_Filter) -> Image {
 	#partial switch v in f {
 	case Blend:
 		return v.backdrop
@@ -598,7 +650,7 @@ filter_plan :: proc "contextless" (filter: Image_Filter, src, dst: Image_Info, b
 	}
 
 	back_tt: f32
-	if image_id_valid(filter_backdrop(filter)) {
+	if image_valid(filter_backdrop(filter)) {
 		info, has_back := back.?
 		_, is_lut := filter.(Component_Transfer)
 		_, is_glow := filter.(Bloom_Add)
@@ -696,27 +748,10 @@ turbulence_uniforms :: proc "contextless" (t: Turbulence, half: bool) -> (frag: 
 	return
 }
 
-// Backend-owned state for one image. CPU backends keep `pixels`; GPU
-// backends keep their texture in `handle` (and `user != nil` when
-// borrowed).
-Backend_Image :: struct {
-	pixels: []u8,
-	handle: u32,
-	user:   rawptr,
-}
-
-// Device image made by an `Image_Maker` or `renderer_create_target` before
-// publishing (`image_publish`, `image_replace`) or returned from
-// `image_replace` for reuse or `image_destroy`.
-Device_Image :: struct {
-	info:    Image_Info,
-	backing: Backend_Image,
-	ready:   u64,
-}
-
-// Uploads pixels into device images on any thread (e.g. a `work.Pool`
-// worker) without racing the render thread (`image_maker_init`,
-// `make_image`, `image_maker_destroy`).
+// Makes images on any thread (`image_maker_init`, `make_image`,
+// `image_maker_destroy`): its own staging and recorder on a GPU backend, so
+// an upload takes nothing from the render thread. One maker per thread that
+// makes images.
 Image_Maker :: struct {
 	backend:   Backend,
 	allocator: mem.Allocator,
@@ -725,50 +760,49 @@ Image_Maker :: struct {
 
 // ---- a renderer's images -------------------------------------------------------------
 
-Image_Entry :: struct {
-	info:  Image_Info,
-	image: Backend_Image,
-	ready: u64,
-}
-
-// The images a renderer backs: published device images (entries) and the
-// current frame's per-frame targets and uploads (bound to `frame` while
-// rendering).
+// The frame's own images while it renders (targets and uploads the backend
+// made for it), by their index, and the images its slots name for this
+// render (slot_image). Device images need no table: an Image carries its
+// backing.
 Image_Store :: struct {
 	backend: Backend,
-	entries: Slot_Map(Image_Entry),
-	frame:   []Image_Entry,
+	frame:   []Image,
+	slots:   []Image,
 }
 
-@(private)
-image_store_init :: proc(s: ^Image_Store, backend: Backend, allocator := context.allocator) {
-	s.backend = backend
-	slot_map_init(&s.entries, allocator)
-}
-
-// Image `id`'s entry: a frame-scoped image (while rendering) or a published
-// device image, returning false when `id.info` differs from the stored entry's
-// `info`.
-image_store_get :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Entry, bool) {
-	if image_id_is_frame(id) {
-		if int(id.key.idx) >= len(s.frame) {
+// `img` as the backend reads it: a frame image's backing for this frame
+// (false when the frame has none, or its info differs), a slot's image for
+// this render (false when there is none, or its info differs), a device
+// image itself.
+image_store_get :: proc(s: ^Image_Store, img: Image) -> (Image, bool) {
+	#partial switch img.backing.kind {
+	case .Pixels, .Texture, .Host_Texture:
+		return img, true
+	case .Frame:
+		if int(img.backing.handle) >= len(s.frame) {
 			return {}, false
 		}
-		e := s.frame[id.key.idx]
-		if e.info != id.info {
+		e := s.frame[img.backing.handle]
+		if e.info != img.info || e.backing.kind == .None {
+			return {}, false
+		}
+		return e, true
+	case .Slot:
+		if int(img.backing.handle) >= len(s.slots) {
+			return {}, false
+		}
+		e := s.slots[img.backing.handle]
+		kind := e.backing.kind
+		if e.info != img.info || kind != .Pixels && kind != .Texture && kind != .Host_Texture {
 			return {}, false
 		}
 		return e, true
 	}
-	e := slot_map_get(&s.entries, id.key)
-	if e == nil || e.info != id.info {
-		return {}, false
-	}
-	return e^, true
+	return {}, false
 }
 
-image_store_info :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Info, bool) {
-	e, ok := image_store_get(s, id)
+image_store_info :: proc(s: ^Image_Store, img: Image) -> (Image_Info, bool) {
+	e, ok := image_store_get(s, img)
 	return e.info, ok
 }
 

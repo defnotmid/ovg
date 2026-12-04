@@ -3,6 +3,8 @@ package ovg
 import "core:slice"
 import "core:testing"
 
+import "deps:oksl"
+
 import cv "deps:ocurves"
 
 // The Scene's effects (layer blur and filter graphs, motion, programs and
@@ -233,49 +235,28 @@ test_scene_motion_matches_canvas :: proc(t: ^testing.T) {
 
 // A uniform-coloured program: the first four uniform floats, premultiplied.
 @(private = "file")
-effects_program_cpu :: proc(user: rawptr, uniforms: []u8, width, height: int, out: []u8, stride: int, format: Pixel_Format, sampler: Program_Sampler) {
-	col := slice.reinterpret([]f32, uniforms)
-	for y in 0 ..< height {
-		for x in 0 ..< width {
-			p := out[y * stride + x * 4:]
-			for k in 0 ..< 4 {
-				p[k] = u8(col[k] * 255 + 0.5)
-			}
-		}
-	}
-}
+EFFECTS_FRAG :: `uniform vec4 fill;
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 color;
+void main() {
+    color = fill;
+}`
 
-@(private = "file")
-Effects_Probe :: struct {
-	image: Image_Id,
-	seen:  [4]u8,
-	calls: int,
-}
-
-// Sees the program's output, then paints the image's first row blue.
-@(private = "file")
-effects_external :: proc(user: rawptr, gpu: rawptr, images: ^Image_Store) {
-	probe := (^Effects_Probe)(user)
-	e, _ := image_store_get(images, probe.image)
-	pixels := e.image.pixels
-	probe.seen = (^[4]u8)(&pixels[0])^
-	probe.calls += 1
-	(^[4]u8)(&pixels[0])^ = {0, 0, 255, 255}
-}
-
-// A program runs into its target at its place, an external call after it
-// sees its output, and a fill after both reads what they made.
+// A program runs into its target at its place, and a fill after it reads
+// what it made.
 @(test)
-test_scene_program_external :: proc(t: ^testing.T) {
+test_scene_program :: proc(t: ^testing.T) {
 	W, H :: 4, 2
 	scene_t: Effects_Target
 	effects_open(&scene_t, W, H)
 	defer effects_close(&scene_t)
 	c := &scene_t.canvas
-	prog, perr := create_program(c, {uniform_size = 16, cpu = effects_program_cpu})
+	m := test_module(EFFECTS_FRAG)
+	defer oksl.destroy(m)
+	prog, perr := create_program(c, {uniform_size = m.block_size, cpu = m})
 	testing.expect_value(t, perr, Error.None)
 	target, _ := renderer_create_target(&scene_t.renderer, 2, 1, .RGBA8, {.Premultiplied})
-	probe := Effects_Probe{image = target}
+	defer image_destroy(&scene_t.renderer, target)
 
 	s: Scene
 	scene_init(&s)
@@ -284,16 +265,13 @@ test_scene_program_external :: proc(t: ^testing.T) {
 	img := scene_add_image(&s, target)
 	col := [4]f32{0, 1, 0, 1}
 	scene_draw(&s, Scene_Program{program = prog, target = img, uniforms = scene_add_bytes(&s, slice.to_bytes(col[:]))})
-	scene_draw(&s, Scene_External{effects_external, &probe})
 	stretch := scene_add_transform(&s, {2, 0, 0, 2, 0, 0}) // 2 x 1 pixels onto 4 x 2
 	paint := scene_add_paint(&s, Scene_Image_Paint{image = img, transform = stretch, tint = {1, 1, 1, 1}, sampling = .Nearest})
 	scene_draw(&s, Scene_Fill{path = effects_polygon(&s, {{0, 0}, {4, 0}, {4, 2}, {0, 2}}), transform = id, look = scene_look(paint)})
 	p := effects_record(&scene_t, &s)
 	testing.expectf(t, p.error == .None, "scene: %v", p)
-	testing.expect_value(t, probe.calls, 1)
-	testing.expect_value(t, probe.seen, [4]u8{0, 255, 0, 255})
 	px := scene_t.backend.pixels
-	testing.expect_value(t, (^[4]u8)(&px[0])^, [4]u8{0, 0, 255, 255})
+	testing.expect_value(t, (^[4]u8)(&px[0])^, [4]u8{0, 255, 0, 255})
 	testing.expect_value(t, (^[4]u8)(&px[3 * 4])^, [4]u8{0, 255, 0, 255})
 }
 
@@ -342,11 +320,6 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Program{target = own, channels = {own, 0, 0, 0}})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
 
-	// An external call with no procedure.
-	id, square, look = add(&s)
-	scene_draw(&s, Scene_External{})
-	testing.expect_value(t, scene_check(&s), Scene_Problem{.Missing_Handle, .Draws, 0})
-
 	// Markers with neither fill nor stroke; a backdrop blur in a mask's draws.
 	id, square, look = add(&s)
 	scene_draw(&s, Scene_Markers{kind = .Circle, radius = 2, transform = id, look = {opacity = 1}})
@@ -370,11 +343,6 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	moving.motion = scene_add_motion(&s, transform_translation(1, 0))
 	scene_draw(&s, Layer_Push{opacity = 1, isolated = true, knockout = true})
 	scene_draw(&s, Scene_Fill{path = square, transform = id, look = moving})
-	scene_draw(&s, Layer_Pop{})
-	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 1})
-	id, square, look = add(&s)
-	scene_draw(&s, Layer_Push{opacity = 1, isolated = true})
-	scene_draw(&s, Scene_External{effects_external, nil})
 	scene_draw(&s, Layer_Pop{})
 	testing.expect_value(t, effects_record(&tg, &s), Scene_Problem{.Unsupported, .Draws, 1})
 }
@@ -406,13 +374,19 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 		v := u8(255) if (i % 16) / 4 % 2 == 0 else 0
 		stripes[i * 4], stripes[i * 4 + 1], stripes[i * 4 + 2], stripes[i * 4 + 3] = v, v, v, 255
 	}
-	images :: proc(vr: ^Renderer, stripes: []u8) -> (source, target: Image_Id) {
+	images :: proc(vr: ^Renderer, stripes: []u8) -> (source, target: Image) {
 		source, _ = renderer_make_image(vr, {.RGBA8, stripes, 16, 16, 0}, {.Premultiplied})
 		target, _ = renderer_create_target(vr, 16, 16, .RGBA8, {.Premultiplied})
 		return
 	}
 	s_src, s_dst := images(&scene_t.renderer, stripes[:])
 	c_src, c_dst := images(&canvas_t.renderer, stripes[:])
+	defer {
+		image_destroy(&scene_t.renderer, s_src)
+		image_destroy(&scene_t.renderer, s_dst)
+		image_destroy(&canvas_t.renderer, c_src)
+		image_destroy(&canvas_t.renderer, c_dst)
+	}
 
 	s: Scene
 	scene_init(&s)
@@ -483,7 +457,9 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 		b = 128
 	}
 	s_store, _ := renderer_make_image(&scene_t.renderer, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
+	defer image_destroy(&scene_t.renderer, s_store)
 	c_store, _ := renderer_make_image(&canvas_t.renderer, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
+	defer image_destroy(&canvas_t.renderer, c_store)
 	tri := [3]Vec2{{1, 1}, {7, 2}, {3, 7}}
 	bar := [4]Vec2{{0, 5}, {8, 5}, {8, 6.5}, {0, 6.5}}
 	disc := [4]Vec2{{2, 2}, {10, 3}, {9, 10}, {3, 9}}

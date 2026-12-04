@@ -21,7 +21,7 @@ Software_Backend :: struct {
 	pixels:    []u8,
 	width:     u32,
 	height:    u32,
-	target:    Image_Id,
+	target:    Image,
 	// The target's `Cmd_Set_Render_Target.origin`.
 	origin:    [2]i32,
 	// A filter's intermediate (filter_plan), reused.
@@ -53,7 +53,7 @@ Software_Backend :: struct {
 	glyph_filled:    int,
 	// Frame-scoped images (targets packed into `transient`, uploads into
 	// `upload_pixels`) bound to `images.frame` for the duration of `sw_render`.
-	frame_entries: [dynamic]Image_Entry,
+	frame_entries: [dynamic]Image,
 	upload_pixels: []u8,
 	transient:  []u8,
 	lend_use:   [dynamic][2]int,
@@ -62,13 +62,6 @@ Software_Backend :: struct {
 	lend_order: [dynamic][2]int,
 	lend_live:  [dynamic]int,
 	lend_free:  [dynamic][2]int,
-	// The caller's pool a frame's row bands and glyph fills run on via
-	// `work.lanes` (oplat's `work.Pool`); nil runs them all on the calling thread
-	// at lane 0. When a render runs inside a `work.Job` whose stop flag is set,
-	// `sw_render` skips remaining stages and returns early: the stopped frame's
-	// pixels are undefined, and the caller checks `work.stopped()` after the
-	// render to know.
-	pool:      ^work.Pool,
 	// Motion blur (Frame.motion): the velocity twins of the screen and of
 	// each image a frame draws into with `velocity`, one block carved for a
 	// render (sw_twins) and kept at the largest render's size; `twin_at`
@@ -118,18 +111,29 @@ Software_Backend :: struct {
 	grid_builder:  cv.Builder,
 	piece_rows:    [dynamic]u32,
 	piece_list:    [dynamic]u32,
-	// One shading scratch set per worker lane, kept warm across frames on the
-	// heap so the pool's threads can grow dynamic buffers together without
-	// inflating each thread's temp arena. No lock is needed: every band runs
-	// inside `sw_render`, one frame at a time per backend, and device-image
-	// makers never touch `lanes`. `sw_render` sizes `lanes` up to
-	// `work.lane_count(b.pool)` before dispatching (at most once to the pool's
-	// maximum), so each lane indexes `b.lanes[lane]` without contention and
-	// callers outside `work.lanes` use lane 0.
+	// One shading scratch set per lane, kept warm across frames on the heap
+	// so the lanes can grow dynamic buffers together without inflating each
+	// thread's temp arena. No lock is needed: every band runs inside
+	// `sw_render`, one frame at a time per backend, and device-image makers
+	// never touch `lanes`. `sw_render` sizes `lanes` to the render's lane
+	// count before any stage runs, so each lane indexes `b.lanes[lane]`
+	// without contention.
 	lanes:         [dynamic]Sw_Lanes,
 	// Serializes allocator access for device-image buffers made on workers and
 	// retired on the render thread.
-	image_lock:    sync.Mutex,
+	// A stage's counters, zeroed by lane 0 before it hands the stage to
+	// the lanes: the next band each claims (a filter's two passes have one
+	// each) and the next glyph entry.
+	band_next:     [2]int,
+	glyph_next:    int,
+	// Device images let go of (image_destroy, any thread) and not yet freed,
+	// and the list the render thread frees from (sw_free_retired).
+	retire_lock:   sync.Mutex,
+	retired:       [dynamic]Image,
+	retiring:      [dynamic]Image,
+	// The device images this frame draws into with velocity, in the order
+	// sw_twins met them: their twins' slots follow the frame images'.
+	twin_images:   [dynamic]Image_Backing,
 	// Every draw through the shader, none through the direct solid fill
 	// (sw_fill_solid) or image blit (sw_blit_image): what
 	// test_sw_fast_paths_match_shader holds them to.
@@ -261,7 +265,10 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b^ = {allocator = allocator}
 	b.binned = make([dynamic]Sw_Binned, allocator)
 	b.starts = make([dynamic]u32, allocator)
-	b.frame_entries = make([dynamic]Image_Entry, allocator)
+	b.frame_entries = make([dynamic]Image, allocator)
+	b.retired = make([dynamic]Image, runtime.heap_allocator())
+	b.retiring = make([dynamic]Image, runtime.heap_allocator())
+	b.twin_images = make([dynamic]Image_Backing, allocator)
 	b.bounds = make([dynamic]Bounds, allocator)
 	b.glyph_of = make([dynamic]u32, allocator)
 	b.lend_use = make([dynamic][2]int, allocator)
@@ -343,6 +350,10 @@ software_backend_destroy :: proc(b: ^Software_Backend) {
 	delete(b.glyph_at)
 	delete(b.glyph_acc)
 	delete(b.frame_entries)
+	sw_free_retired(b)
+	delete(b.retired)
+	delete(b.retiring)
+	delete(b.twin_images)
 	delete(b.upload_pixels, b.allocator)
 	delete(b.transient, b.allocator)
 	delete(b.twins, b.allocator)
@@ -395,7 +406,6 @@ software_backend :: proc(b: ^Software_Backend) -> Backend {
 		maker_destroy  = sw_maker_destroy,
 		create_target  = sw_create_target,
 		retire_image   = sw_retire_image,
-		mark_published = sw_mark_published,
 		current_point  = sw_current_point,
 	}
 }
@@ -437,18 +447,18 @@ sw_maker_init :: proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, Error)
 	return nil, nil
 }
 
+// A device image's pixels come from the process heap, which any thread
+// may allocate from and free to: a maker's thread makes them and the render
+// thread frees them, with no lock between.
 @(private = "file")
-sw_maker_make :: proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Device_Image) -> (Device_Image, Error) {
-	b := (^Software_Backend)(data)
-	retire_reuse := proc(b: ^Software_Backend, reuse: Device_Image) {
-		if reuse.backing.pixels != nil && reuse.backing.user == nil {
-			sync.lock(&b.image_lock)
-			delete(reuse.backing.pixels, b.allocator)
-			sync.unlock(&b.image_lock)
+sw_maker_make :: proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Image) -> (Image, Error) {
+	free_reuse :: proc(reuse: Image) {
+		if reuse.backing.kind == .Pixels {
+			delete(image_pixels(reuse), runtime.heap_allocator())
 		}
 	}
 	if src.format == {} {
-		retire_reuse(b, reuse)
+		free_reuse(reuse)
 		return {}, .Unsupported_Format
 	}
 	info := Image_Info{flags, src.width, src.height, src.format}
@@ -456,25 +466,21 @@ sw_maker_make :: proc(data: rawptr, state: rawptr, src: Image_Source, flags: Ima
 	row := src.width * bpp
 	src_stride := image_source_stride(src)
 	if src.width > 0 && src.height > 0 && (src_stride < row || len(src.data) < int(src.height - 1) * int(src_stride) + int(row)) {
-		retire_reuse(b, reuse)
+		free_reuse(reuse)
 		return {}, .Image_Update_Out_Of_Bounds
 	}
 	chain := image_chain_bytes(info)
-	reusable := reuse.backing.pixels != nil && reuse.backing.user == nil &&
+	// The same size, format and levels: the same bytes.
+	reusable := reuse.backing.kind == .Pixels &&
 		reuse.info.width == info.width && reuse.info.height == info.height &&
-		reuse.info.format == info.format && image_level_count(reuse.info) == image_level_count(info) &&
-		len(reuse.backing.pixels) >= chain
+		reuse.info.format == info.format && image_level_count(reuse.info) == image_level_count(info)
 	pixels: []u8
 	if reusable {
-		pixels = reuse.backing.pixels
+		pixels = image_pixels(reuse)
 	} else {
-		sync.lock(&b.image_lock)
-		if reuse.backing.pixels != nil && reuse.backing.user == nil {
-			delete(reuse.backing.pixels, b.allocator)
-		}
+		free_reuse(reuse)
 		alloc_err: mem.Allocator_Error
-		pixels, alloc_err = sw_make_pixels(chain, b.allocator)
-		sync.unlock(&b.image_lock)
+		pixels, alloc_err = sw_make_pixels(chain, runtime.heap_allocator())
 		if alloc_err != nil {
 			return {}, .Out_Of_Memory
 		}
@@ -486,37 +492,48 @@ sw_maker_make :: proc(data: rawptr, state: rawptr, src: Image_Source, flags: Ima
 	if .Generate_Mipmaps in info.flags && chain > lvl0 {
 		image_levels_build_from_src(info, src, pixels[lvl0:])
 	}
-	return {info = info, backing = {pixels = pixels}}, nil
+	return {info = info, backing = {pixels = raw_data(pixels), kind = .Pixels}}, nil
 }
 
 @(private = "file")
 sw_maker_destroy :: proc(data: rawptr, state: rawptr) {}
 
 @(private = "file")
-sw_create_target :: proc(data: rawptr, info: Image_Info) -> (Device_Image, Error) {
-	b := (^Software_Backend)(data)
-	n := image_chain_bytes(info)
-	sync.lock(&b.image_lock)
-	pixels, err := sw_make_pixels(n, b.allocator)
-	sync.unlock(&b.image_lock)
+sw_create_target :: proc(data: rawptr, info: Image_Info) -> (Image, Error) {
+	pixels, err := sw_make_pixels(image_chain_bytes(info), runtime.heap_allocator())
 	if err != nil {
 		return {}, .Out_Of_Memory
 	}
-	return {info = info, backing = {pixels = pixels}}, nil
+	return {info = info, backing = {pixels = raw_data(pixels), kind = .Pixels}}, nil
 }
 
+// Notes `img` as let go of, from any thread: a render in progress may be
+// reading it, so its pixels are freed by the thread that renders, between
+// renders (sw_free_retired).
 @(private = "file")
-sw_retire_image :: proc(data: rawptr, img: Device_Image, published: bool) {
+sw_retire_image :: proc(data: rawptr, img: Image) {
 	b := (^Software_Backend)(data)
-	if img.backing.pixels != nil && img.backing.user == nil {
-		sync.lock(&b.image_lock)
-		delete(img.backing.pixels, b.allocator)
-		sync.unlock(&b.image_lock)
+	if img.backing.kind != .Pixels {
+		return
 	}
+	sync.lock(&b.retire_lock)
+	append(&b.retired, img)
+	sync.unlock(&b.retire_lock)
 }
 
+// Frees the images let go of so far: taken whole under the lock (the two
+// lists swap), freed outside it. Called where no render is reading images:
+// as a render starts, as it returns, and when the backend is destroyed.
 @(private = "file")
-sw_mark_published :: proc(data: rawptr) {}
+sw_free_retired :: proc(b: ^Software_Backend) {
+	sync.lock(&b.retire_lock)
+	b.retired, b.retiring = b.retiring, b.retired
+	sync.unlock(&b.retire_lock)
+	for img in b.retiring {
+		delete(image_pixels(img), runtime.heap_allocator())
+	}
+	clear(&b.retiring)
+}
 
 @(private = "file")
 sw_current_point :: proc(data: rawptr) -> u64 {
@@ -524,13 +541,14 @@ sw_current_point :: proc(data: rawptr) -> u64 {
 }
 
 @(private = "file")
-sw_read_image :: proc(data: rawptr, img: Backend_Image, info: Image_Info, allocator: mem.Allocator) -> ([]u8, Error) {
+sw_read_image :: proc(data: rawptr, img: Image, allocator: mem.Allocator) -> ([]u8, Error) {
+	info := img.info
 	n := int(info.width * info.height * bytes_per_pixel(info.format))
 	pixels, err := make([]u8, n, allocator)
 	if err != nil {
 		return nil, .Out_Of_Memory
 	}
-	copy(pixels, img.pixels[:n])
+	copy(pixels, image_pixels(img)[:n])
 	return pixels, nil
 }
 
@@ -565,29 +583,99 @@ Sw_Twin :: struct {
 
 @(private = "file")
 sw_active_target :: proc(b: ^Software_Backend, images: ^Image_Store) -> (Sw_Target, bool) {
-	if image_id_valid(b.target) {
+	if image_valid(b.target) {
 		entry, ok := image_store_get(images, b.target)
-		if !ok || entry.image.pixels == nil {
+		if !ok || entry.backing.pixels == nil {
 			return {}, false
 		}
-		return {entry.image.pixels, entry.info.width, entry.info.height, entry.info.format}, true
+		return {image_pixels(entry), entry.info.width, entry.info.height, entry.info.format}, true
 	}
 	return {b.pixels, b.width, b.height, .RGBA8}, true
 }
 
 // Clears and draws gather into runs on one target, each drawn in row bands
-// (sw_draw_run); a target switch, a filter, a program or an external ends a
-// run and runs on its own, after it.
+// (sw_draw_run); a target switch, a filter or a program ends a run and runs
+// on its own, after it.
 @(private = "file")
-sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
-	if work.stopped() {
+sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) -> Error {
+	sw_render_frame(data, output, images, frame)
+	return nil
+}
+
+// Lane code: every lane that called the render (renderer_draw) runs this
+// with the same frame; a plain thread runs it alone. Lane 0 does the
+// frame's serial work (lending images, binning a run, a filter's plan) and
+// every lane walks the same commands, so all arrive at each parallel stage
+// (a run's glyph fills and row bands, a filter's passes, a program's
+// bands), where lane 0 hands them what it set up (work.lane_broadcast) and
+// they claim bands from one counter. The walk depends only on the frame's
+// commands, never on what lane 0 found, so no lane waits at a stage the
+// others skip.
+//
+// When the lanes' task is told to stop (oplat's work.stopped), the
+// remaining stages are skipped: the stopped frame's pixels are undefined,
+// and the caller reads work.stopped() after the render to know. Lane 0
+// reads it for each stage and hands the answer on with the stage, so every
+// lane leaves the render together.
+@(private = "file")
+sw_render_frame :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
+	b := (^Software_Backend)(data)
+	lane, lanes := work.lane_here()
+	if lane == 0 {
+		sw_frame_begin(b, images, frame, lanes)
+	}
+	defer if lane == 0 {
+		sw_frame_end(b, images)
+	}
+	run := 0
+	for cmd, i in frame.commands {
+		#partial switch _ in cmd.type {
+		case Cmd_Clear_Rect, Cmd_Draw_Shapes:
+			continue
+		}
+		if sw_draw_run(b, images, frame, frame.commands[run:i]) {
+			return
+		}
+		run = i + 1
+		#partial switch v in cmd.type {
+		case Cmd_Set_Render_Target:
+			if lane == 0 {
+				b.target = {}
+				b.origin = v.origin
+				if id, is_image := v.target.(Image); is_image {
+					b.target = id
+				}
+				b.twin = sw_twin_of(b, images, v.target, v.velocity)
+			}
+		case Cmd_Composite_Velocity:
+			if sw_composite_velocity(b, images, v) {
+				return
+			}
+		case Cmd_Filter_Image:
+			if sw_filter_image(b, images, frame, cmd, v) {
+				return
+			}
+		case Cmd_Run_Program:
+			if sw_run_program(b, images, frame, v.run) {
+				return
+			}
+		}
+	}
+	if sw_draw_run(b, images, frame, frame.commands[run:]) {
 		return
 	}
-	b := (^Software_Backend)(data)
-	sw_lanes_ensure(b, work.lane_count(b.pool))
+	if lane == 0 && !work.stopped() {
+		sw_resolve_velocity(b)
+	}
+}
+
+// Lane 0's work before a frame's first stage.
+@(private = "file")
+sw_frame_begin :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, lanes: int) {
+	sw_lanes_ensure(b, lanes)
+	sw_free_retired(b)
 	sw_lend(b, images, frame)
 	images.frame = b.frame_entries[:]
-	defer images.frame = nil
 	sw_twins(b, images, frame)
 	b.target = {}
 	b.origin = {}
@@ -599,7 +687,6 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 	sw_glyph_frame(b, len(frame.shapes))
 	// The paints, states and motions as the shaders read them, once a frame.
 	b.paint_rows = frame.paints
-	defer b.paint_rows = nil
 	resize(&b.state_rows, len(frame.draw_states))
 	for d, i in frame.draw_states {
 		b.state_rows[i] = pack_draw_state(d)
@@ -608,68 +695,48 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 	for m, i in frame.motions {
 		b.motion_rows[i] = shader_motion(m)
 	}
-	run := 0
-	for cmd, i in frame.commands {
-		#partial switch _ in cmd.type {
-		case Cmd_Clear_Rect, Cmd_Draw_Shapes:
-			continue
-		}
-		if work.stopped() {
-			return
-		}
-		sw_draw_run(b, images, frame, frame.commands[run:i])
-		run = i + 1
-		if work.stopped() {
-			return
-		}
-		#partial switch v in cmd.type {
-		case Cmd_Set_Render_Target:
-			b.target = {}
-			b.origin = v.origin
-			if id, is_image := v.target.(Image_Id); is_image {
-				b.target = id
-			}
-			b.twin = sw_twin_of(b, images, v.target, v.velocity)
-		case Cmd_Composite_Velocity:
-			sw_composite_velocity(b, images, v)
-		case Cmd_Filter_Image:
-			sw_filter_image(b, images, cmd, v.target_image, frame.filters[v.filter])
-		case Cmd_Run_Program:
-			sw_run_program(images, frame, v.run)
-		case Cmd_Run_External:
-			v.fn(v.user, nil, images)
-		}
-	}
-	if work.stopped() {
-		return
-	}
-	sw_draw_run(b, images, frame, frame.commands[run:])
-	if work.stopped() {
-		return
-	}
-	sw_resolve_velocity(b)
 }
 
-// Image `id`'s dense index (`0..<frame_n` for frame images, `frame_n+...`
-// for published device images) and its info, or -1 and false when missing
-// or mismatched.
+// Lane 0's work after a frame's last stage.
 @(private = "file")
-sw_image_index :: proc(images: ^Image_Store, frame_n: int, id: Image_Id) -> (int, Image_Info, bool) {
-	if !image_id_valid(id) {
-		return -1, {}, false
+sw_frame_end :: proc(b: ^Software_Backend, images: ^Image_Store) {
+	b.paint_rows = nil
+	images.frame = nil
+	sw_free_retired(b)
+}
+
+// What lane 0 hands the lanes at a stage: whether the render is stopped
+// (every lane leaves it), and whether the stage has work.
+@(private = "file")
+Sw_Stage :: struct {
+	stop: bool,
+	go:   bool,
+}
+
+// Image `id`'s slot in the frame's twin tables and its info: its index for
+// a frame image, and after those a device image's place in `twin_images`
+// (-1 and false for one the frame gives no twin).
+@(private = "file")
+sw_image_index :: proc(b: ^Software_Backend, images: ^Image_Store, frame_n: int, id: Image) -> (int, Image_Info, bool) {
+	id := id
+	if id.backing.kind == .Slot {
+		id = image_store_get(images, id) or_else {}
 	}
-	if image_id_is_frame(id) {
-		i := int(id.key.idx)
+	#partial switch id.backing.kind {
+	case .Frame:
+		i := int(id.backing.handle)
 		if i >= frame_n || images.frame[i].info != id.info {
 			return -1, {}, false
 		}
-		return i, images.frame[i].info, true
+		return i, id.info, true
+	case .Pixels:
+		for t, i in b.twin_images {
+			if t == id.backing {
+				return frame_n + i, id.info, true
+			}
+		}
 	}
-	e := slot_map_get(&images.entries, id.key)
-	if e == nil || e.info != id.info {
-		return -1, {}, false
-	}
-	return frame_n + int(id.key.idx), e.info, true
+	return -1, {}, false
 }
 
 // Gives the screen and every image the frame draws into with `velocity` a
@@ -687,15 +754,26 @@ sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Fram
 	// shares the block with twins whose uses don't overlap it; the
 	// screen's comes first, live throughout.
 	frame_n := len(frame.frame_images)
-	n := frame_n + len(images.entries.slots)
+	clear(&b.twin_images)
+	for cmd in frame.commands {
+		c := cmd.type.(Cmd_Set_Render_Target) or_continue
+		id := c.target.(Image) or_continue
+		if id.backing.kind == .Slot {
+			id = image_store_get(images, id) or_else {}
+		}
+		if c.velocity && id.backing.kind == .Pixels && !slice.contains(b.twin_images[:], id.backing) {
+			append(&b.twin_images, id.backing)
+		}
+	}
+	n := frame_n + len(b.twin_images)
 	resize(&b.lend_use, n)
 	resize(&b.lend_size, n)
 	for &u in b.lend_use {
 		u = {-1, -1}
 	}
 	slice.zero(b.lend_size[:])
-	use :: proc(b: ^Software_Backend, images: ^Image_Store, frame_n: int, id: Image_Id, at: int) {
-		i, info, ok := sw_image_index(images, frame_n, id)
+	use :: proc(b: ^Software_Backend, images: ^Image_Store, frame_n: int, id: Image, at: int) {
+		i, info, ok := sw_image_index(b, images, frame_n, id)
 		if !ok {
 			return
 		}
@@ -709,12 +787,12 @@ sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Fram
 	for cmd, k in frame.commands {
 		#partial switch c in cmd.type {
 		case Cmd_Set_Render_Target:
-			if id, is_image := c.target.(Image_Id); is_image && c.velocity {
+			if id, is_image := c.target.(Image); is_image && c.velocity {
 				use(b, images, frame_n, id, k)
 			}
 		case Cmd_Composite_Velocity:
 			// Only an image drawn into with velocity has a twin to read.
-			if i, _, ok := sw_image_index(images, frame_n, c.source); ok && b.lend_use[i][0] >= 0 {
+			if i, _, ok := sw_image_index(b, images, frame_n, c.source); ok && b.lend_use[i][0] >= 0 {
 				use(b, images, frame_n, c.source, k)
 			}
 		}
@@ -739,11 +817,11 @@ sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Fram
 // The twin of `target` (nil: the screen), none without `velocity`.
 @(private = "file")
 sw_twin_of :: proc(b: ^Software_Backend, images: ^Image_Store, target: Render_Target, velocity: bool) -> Sw_Twin {
-	id, is_image := target.(Image_Id)
+	id, is_image := target.(Image)
 	if !velocity || !is_image {
 		return b.screen_twin if velocity else {}
 	}
-	i, info, ok := sw_image_index(images, len(images.frame), id)
+	i, info, ok := sw_image_index(b, images, len(images.frame), id)
 	if !ok || i >= len(b.twin_at) || b.twin_at[i] < 0 {
 		return {}
 	}
@@ -754,17 +832,41 @@ sw_twin_of :: proc(b: ^Software_Backend, images: ^Image_Store, target: Render_Ta
 // velocity.frag, over the part of its window inside the target: its twin and
 // its coverage read nearest at the pixel, as the GPU draws it.
 @(private = "file")
-sw_composite_velocity :: proc(b: ^Software_Backend, images: ^Image_Store, c: Cmd_Composite_Velocity) {
+sw_composite_velocity :: proc(b: ^Software_Backend, images: ^Image_Store, c: Cmd_Composite_Velocity) -> (stopped: bool) {
+	Stage :: struct {
+		using stage: Sw_Stage,
+		job:         Sw_Quad_Pass,
+	}
+	st: Stage
+	lane, _ := work.lane_here()
+	if lane == 0 {
+		st.stop = work.stopped()
+		if !st.stop {
+			st.job, st.go = sw_composite_velocity_pass(b, images, c)
+			b.band_next[0] = 0
+		}
+	}
+	work.lane_broadcast(&st)
+	if st.stop || !st.go {
+		return st.stop
+	}
+	sw_band_sweep(&b.band_next[0], int(st.job.raster.twin.height), lane, &st.job, sw_quad_band)
+	work.lane_sync()
+	return false
+}
+
+@(private = "file")
+sw_composite_velocity_pass :: proc(b: ^Software_Backend, images: ^Image_Store, c: Cmd_Composite_Velocity) -> (job: Sw_Quad_Pass, ok: bool) {
 	src := sw_twin_of(b, images, c.source, true)
-	alpha, ok := lookup_texture(images, c.alpha)
-	if b.twin.pixels == nil || src.pixels == nil || !ok || c.w <= 0 || c.h <= 0 {
+	alpha, found := lookup_texture(images, c.alpha)
+	if b.twin.pixels == nil || src.pixels == nil || !found || c.w <= 0 || c.h <= 0 {
 		return
 	}
 	sw_programs_need(b, {.Composite_Velocity}, 0)
 	// The window's corner on the target.
 	wx, wy := i32(c.x) - b.origin.x, i32(c.y) - b.origin.y
 	coverage := sw_channel(alpha, .Nearest, {})
-	job := Sw_Quad_Pass {
+	job = Sw_Quad_Pass {
 		b       = b,
 		unit    = b.programs[.Composite_Velocity][0],
 		raster  = {twin = b.twin, x0 = max(wx, 0), y0 = max(wy, 0), x1 = min(wx + i32(c.w), i32(b.twin.width)), y1 = min(wy + i32(c.h), i32(b.twin.height))},
@@ -773,7 +875,7 @@ sw_composite_velocity :: proc(b: ^Software_Backend, images: ^Image_Store, c: Cmd
 	}
 	// The opacity rides in the paint's first word.
 	job.paint[0] = {c.opacity, 0, 0, 0}
-	sw_bands(b, int(b.twin.height), &job, sw_quad_band)
+	return job, true
 }
 
 // The screen's twin as velocity and nearness (software_backend_velocity).
@@ -821,7 +923,7 @@ sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame
 			if .Generate_Mipmaps in desc.info.flags && chain > len(src_px) {
 				image_levels_build(desc.info, dst)
 			}
-			b.frame_entries[i] = {info = desc.info, image = {pixels = dst}}
+			b.frame_entries[i] = {info = desc.info, backing = {pixels = raw_data(dst), kind = .Pixels}}
 			upload_at += span
 		}
 	}
@@ -840,7 +942,7 @@ sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame
 	for desc, i in frame.frame_images {
 		if desc.kind == .Target && b.lend_use[i][0] >= 0 && len(b.transient) >= total {
 			size := int(desc.info.width * desc.info.height * bytes_per_pixel(desc.info.format))
-			b.frame_entries[i] = {info = desc.info, image = {pixels = b.transient[b.lend_at[i]:][:size]}}
+			b.frame_entries[i] = {info = desc.info, backing = {pixels = raw_data(b.transient[b.lend_at[i]:][:size]), kind = .Pixels}}
 		}
 	}
 }
@@ -956,19 +1058,54 @@ Sw_Run :: struct {
 
 // Draws a run's commands (clears and shape draws on the current target):
 // each instance (or clear) is binned once into the row bands it reaches,
-// then every band draws its own, in order, on the caller's pool. A pixel
+// then every band draws its own, in order, on the render's lanes. A pixel
 // gets the same draws in the same order as drawing the commands one after
 // another, so the result is the same.
 @(private = "file")
-sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, cmds: []Command) {
-	if len(cmds) == 0 || work.stopped() {
+sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, cmds: []Command) -> (stopped: bool) {
+	// Every lane sees the same commands: an empty run is no stage.
+	if len(cmds) == 0 {
+		return false
+	}
+	Stage :: struct {
+		using stage: Sw_Stage,
+		run:         Sw_Run,
+		glyphs:      Sw_Glyph_Fill,
+	}
+	st: Stage
+	lane, _ := work.lane_here()
+	if lane == 0 {
+		st.stop = work.stopped()
+		if !st.stop {
+			st.run, st.go = sw_run_bin(b, images, frame, cmds)
+			st.glyphs = sw_glyph_fill_begin(b, frame)
+			b.band_next[0], b.glyph_next = 0, 0
+			st.stop = work.stopped()
+		}
+	}
+	work.lane_broadcast(&st)
+	if st.stop || !st.go {
+		return st.stop
+	}
+	// The run's new glyphs, each into its own span, before the bands read
+	// them.
+	sw_glyph_fill_sweep(&st.glyphs)
+	work.lane_sync()
+	sw_band_sweep(&b.band_next[0], int(st.run.target.height), lane, &st.run, sw_run_band)
+	work.lane_sync()
+	return false
+}
+
+// Lane 0's part of a run: its instances and clears binned into the row
+// bands they reach, and the groups and pieces the bands read. False when
+// the run draws nothing.
+@(private = "file")
+sw_run_bin :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, cmds: []Command) -> (run: Sw_Run, ok: bool) {
+	target, found := sw_active_target(b, images)
+	if !found {
 		return
 	}
-	target, ok := sw_active_target(b, images)
-	if !ok {
-		return
-	}
-	run := Sw_Run{b, images, frame, cmds, target, b.origin, b.twin}
+	run = Sw_Run{b, images, frame, cmds, target, b.origin, b.twin}
 	rows := int(target.height)
 	bands := (rows + SW_BAND_ROWS - 1) / SW_BAND_ROWS
 	if bands == 0 {
@@ -1001,12 +1138,12 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_F
 			case Cmd_Clear_Rect:
 				sw_bin(&run, fill, {u32(k), SW_NO_INSTANCE}, max(r.y0, i32(c.y)), min(r.y1, i32(c.y + c.h)))
 			case Cmd_Draw_Shapes:
-				if image_id_valid(cmd.image) {
+				if image_valid(cmd.image) {
 					if _, tex_ok := lookup_texture(images, cmd.image); !tex_ok {
 						continue
 					}
 				}
-				if image_id_valid(cmd.clip_image) {
+				if image_valid(cmd.clip_image) {
 					if _, clip_ok := lookup_texture(images, cmd.clip_image); !clip_ok {
 						continue
 					}
@@ -1050,14 +1187,7 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_F
 	sw_programs_need(b, needs, int(run.twin.pixels != nil))
 	sw_build_groups(b, frame, cmds)
 	sw_build_pieces(&run, bands)
-	if work.stopped() {
-		return
-	}
-	sw_glyph_fill(b, frame)
-	if work.stopped() {
-		return
-	}
-	sw_bands(b, rows, &run, sw_run_band)
+	return run, true
 }
 
 // The run's groups as the group and marker shaders read them, before its
@@ -1343,20 +1473,17 @@ Sw_Texture :: struct {
 }
 
 @(private = "file")
-lookup_texture :: proc(images: ^Image_Store, id: Image_Id) -> (Sw_Texture, bool) {
-	if !image_id_valid(id) {
+lookup_texture :: proc(images: ^Image_Store, id: Image) -> (Sw_Texture, bool) {
+	if !image_valid(id) {
 		return {}, false
 	}
 	entry, ok := image_store_get(images, id)
-	if !ok || entry.image.pixels == nil {
+	if !ok || entry.backing.pixels == nil || entry.info.width == 0 || entry.info.height == 0 {
 		return {}, false
 	}
-	// Bound to oksl, and `fetch` reads it unchecked: every texel must be
-	// there.
-	if entry.info.width == 0 || entry.info.height == 0 || len(entry.image.pixels) < int(entry.info.width) * int(entry.info.height) * int(bytes_per_pixel(entry.info.format)) {
-		return {}, false
-	}
-	return {entry.image.pixels, entry.info.width, entry.info.height, entry.info.format, entry.info.flags}, true
+	// Bound to oksl, and `fetch` reads it unchecked: an image's pixels are
+	// all its levels (image_pixels).
+	return {image_pixels(entry), entry.info.width, entry.info.height, entry.info.format, entry.info.flags}, true
 }
 
 // `t` as a shader's texture (a channel oksl reads itself), filtered and
@@ -1561,10 +1688,50 @@ blend_texel :: #force_inline proc "contextless" (t: Sw_Target, x, y: u32, s: Com
 // output in row bands (sw_quad_band), a two-pass filter's second reading
 // the whole first from the intermediate.
 @(private = "file")
-sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, target: Image_Id, filter: Image_Filter) {
+sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, cmd: Command, fi: Cmd_Filter_Image) -> (stopped: bool) {
+	Stage :: struct {
+		using stage: Sw_Stage,
+		passes:      Sw_Filter_Passes,
+	}
+	st: Stage
+	lane, _ := work.lane_here()
+	if lane == 0 {
+		st.stop = work.stopped()
+		if !st.stop {
+			st.passes, st.go = sw_filter_passes(b, images, cmd, fi.target_image, frame.filters[fi.filter])
+			b.band_next = {}
+		}
+	}
+	work.lane_broadcast(&st)
+	if st.stop || !st.go {
+		return st.stop
+	}
+	// A two-pass filter's second pass reads the whole first.
+	for &job, k in st.passes.jobs[:st.passes.count] {
+		sw_band_sweep(&b.band_next[k], int(job.raster.target.height), lane, &job, sw_quad_band)
+		work.lane_sync()
+	}
+	if lane == 0 && st.passes.copy && !work.stopped() {
+		copy(st.passes.dst, st.passes.mid)
+	}
+	return false
+}
+
+// A filter's passes as lane 0 lays them out, and the copy that ends some
+// (filter_plan).
+@(private = "file")
+Sw_Filter_Passes :: struct {
+	jobs:     [2]Sw_Quad_Pass,
+	count:    int,
+	copy:     bool,
+	dst, mid: []u8,
+}
+
+@(private = "file")
+sw_filter_passes :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command, target: Image, filter: Image_Filter) -> (passes: Sw_Filter_Passes, ok: bool) {
 	src, src_ok := lookup_texture(images, cmd.image)
 	dst_entry, dst_ok := image_store_get(images, target)
-	if !src_ok || !dst_ok || dst_entry.image.pixels == nil {
+	if !src_ok || !dst_ok || dst_entry.backing.pixels == nil {
 		return
 	}
 	backdrop := filter_backdrop(filter)
@@ -1574,11 +1741,11 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command
 		back_info = Image_Info{back.flags, back.width, back.height, back.format}
 	}
 	src_info := Image_Info{src.flags, src.width, src.height, src.format}
-	plan, ok := filter_plan(filter, src_info, dst_entry.info, back_info, target == cmd.image || target == backdrop)
-	if !ok {
+	plan, planned := filter_plan(filter, src_info, dst_entry.info, back_info, target == cmd.image || target == backdrop)
+	if !planned {
 		return
 	}
-	dst := Sw_Target{dst_entry.image.pixels, dst_entry.info.width, dst_entry.info.height, dst_entry.info.format}
+	dst := Sw_Target{image_pixels(dst_entry), dst_entry.info.width, dst_entry.info.height, dst_entry.info.format}
 	mid: Sw_Texture
 	if plan.count == 2 || plan.copy {
 		info := src_info if plan.count == 2 else dst_entry.info
@@ -1587,13 +1754,10 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command
 	sw_programs_need(b, {.Filter}, 0)
 	_, is_prefilter := filter.(Pattern_Prefilter)
 	src_rep := Image_Repeat{.X, .Y} if is_prefilter else Image_Repeat{}
-	for pass in plan.passes[:plan.count] {
-		if work.stopped() {
-			return
-		}
+	for pass, k in plan.passes[:plan.count] {
 		from := mid if pass.from_mid else src
 		to := Sw_Target{mid.pixels, mid.width, mid.height, mid.format} if pass.to_mid else dst
-		job := Sw_Quad_Pass {
+		passes.jobs[k] = Sw_Quad_Pass {
 			b       = b,
 			unit    = b.programs[.Filter][0],
 			raster  = {target = to, x1 = i32(to.width), y1 = i32(to.height), blend = composite_state_from_op(.Copy)},
@@ -1601,11 +1765,9 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command
 			paint   = pass.paint,
 			images  = {sw_channel(from, .Linear, src_rep if !pass.from_mid else {}), sw_channel(back, .Linear, {}) if back_ok else {}},
 		}
-		sw_bands(b, int(to.height), &job, sw_quad_band)
 	}
-	if plan.copy && !work.stopped() {
-		copy(dst.pixels, mid.pixels)
-	}
+	passes.count, passes.copy, passes.dst, passes.mid = plan.count, plan.copy, dst.pixels, mid.pixels
+	return passes, true
 }
 
 // The intermediate of a filter's passes, `n` bytes.
@@ -1657,39 +1819,20 @@ sw_quad_band :: proc(data: rawptr, lane, y0, y1: int) {
 @(private = "file")
 SW_BAND_ROWS :: 16
 
+// A lane's share of `rows` rows in bands of SW_BAND_ROWS: it claims one
+// band at a time from the stage's counter, which lane 0 zeroed before
+// handing the stage on. Bands write disjoint rows; a band never starts
+// another sweep.
 @(private = "file")
-Sw_Bands :: struct {
-	data:  rawptr,
-	band:  proc(data: rawptr, lane, y0, y1: int),
-	rows:  int,
-	count: int,
-	next:  int,
-}
-
-// Runs `band` over `rows` rows in bands of SW_BAND_ROWS through `work.lanes`
-// on `b.pool` (nil runs all on the calling thread), claiming one band at a
-// time from an atomic counter. Bands write disjoint rows; a band never
-// starts another sweep.
-@(private = "file")
-sw_bands :: proc(b: ^Software_Backend, rows: int, data: rawptr, band: proc(data: rawptr, lane, y0, y1: int)) {
+sw_band_sweep :: proc(next: ^int, rows, lane: int, data: rawptr, band: proc(data: rawptr, lane, y0, y1: int)) {
 	count := (rows + SW_BAND_ROWS - 1) / SW_BAND_ROWS
-	if count == 0 {
-		return
-	}
-	job := Sw_Bands{data = data, band = band, rows = rows, count = count}
-	work.lanes(b.pool, count, sw_band_lane, &job)
-}
-
-@(private = "file")
-sw_band_lane :: proc(data: rawptr, lane, lanes: int) {
-	job := (^Sw_Bands)(data)
 	for !work.stopped() {
-		k := sync.atomic_add(&job.next, 1)
-		if k >= job.count {
+		k := sync.atomic_add(next, 1)
+		if k >= count {
 			return
 		}
 		y := k * SW_BAND_ROWS
-		job.band(job.data, lane, y, min(y + SW_BAND_ROWS, job.rows))
+		band(data, lane, y, min(y + SW_BAND_ROWS, rows))
 	}
 }
 
@@ -1697,8 +1840,7 @@ sw_band_lane :: proc(data: rawptr, lane, lanes: int) {
 
 @(private = "file")
 Sw_Program :: struct {
-	cpu:  Program_Cpu_Proc,
-	user: rawptr,
+	module: ^oksl.Module,
 }
 
 @(private = "file")
@@ -1708,7 +1850,7 @@ sw_create_program :: proc(data: rawptr, desc: Program_Desc) -> (Backend_Program,
 		return {}, .Unsupported_Operation
 	}
 	p := new(Sw_Program, b.allocator)
-	p^ = {desc.cpu, desc.cpu_user}
+	p^ = {desc.cpu}
 	return {user = p}, nil
 }
 
@@ -1718,45 +1860,134 @@ sw_delete_program :: proc(data: rawptr, program: Backend_Program) {
 	free(program.user, b.allocator)
 }
 
+// Rows per band of a program: oksl shades 8x8 batches of 2x2 quads laid
+// out from a run's origin, so a band starting on an even row pairs its
+// quads (and their derivatives) as a whole-image run does.
 @(private = "file")
-sw_run_program :: proc(images: ^Image_Store, frame: Backend_Frame, run: u32) {
+SW_PROGRAM_BAND_ROWS :: 16
+
+// A program's run as lane 0 sets it up: the target cleared, the channels
+// bound.
+@(private = "file")
+Sw_Program_Run :: struct {
+	module:   ^oksl.Module,
+	uniforms: []u8,
+	width:    int,
+	height:   int,
+	out:      []u8,
+	stride:   int,
+	format:   Pixel_Format,
+	// The channels as oksl binds them (oksl.fixed_push): channel k filtered
+	// and wrapped as the run says, its size the image's own, texels as
+	// stored; an unbound channel's entry is empty (a transparent texel).
+	images:   [PROGRAM_MAX_CHANNELS]oksl.Channel_Image,
+	opaque:   bool,
+}
+
+// Runs a program's module (oksl's CPU program) over its target, in bands
+// the lanes claim one at a time, each with its own oksl scratch.
+@(private = "file")
+sw_run_program :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, run: u32) -> (stopped: bool) {
+	Stage :: struct {
+		using stage: Sw_Stage,
+		run:         Sw_Program_Run,
+	}
+	st: Stage
+	lane, _ := work.lane_here()
+	if lane == 0 {
+		st.stop = work.stopped()
+		if !st.stop {
+			st.run, st.go = sw_program_begin(images, frame, run)
+			b.band_next[0] = 0
+		}
+	}
+	work.lane_broadcast(&st)
+	if st.stop || !st.go {
+		return st.stop
+	}
+	sw_program_sweep(b, &st.run, lane)
+	work.lane_sync()
+	if lane == 0 && st.run.opaque {
+		r := st.run
+		if r.format == .RGBA16F {
+			for &px in slice.reinterpret([][4]f16, r.out) {
+				px[3] = 1
+			}
+		} else {
+			for i := 3; i < len(r.out); i += 4 {
+				r.out[i] = 255
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+sw_program_begin :: proc(images: ^Image_Store, frame: Backend_Frame, run: u32) -> (r: Sw_Program_Run, ok: bool) {
 	cmd := frame.runs[run]
 	p := (^Sw_Program)(frame.programs[run].user)
 	entry, found := image_store_get(images, cmd.target)
-	if p == nil || !found || entry.image.pixels == nil || (entry.info.format != .RGBA8 && entry.info.format != .RGBA16F) {
+	if p == nil || !found || entry.backing.pixels == nil || (entry.info.format != .RGBA8 && entry.info.format != .RGBA16F) {
 		return
 	}
-	sampler: Program_Sampler
 	for id, i in cmd.channels {
-		if t, ok := lookup_texture(images, id); ok {
-			sampler.images[i] = sw_channel(t, cmd.channel_sampling[i], cmd.channel_repeat[i])
+		if t, bound := lookup_texture(images, id); bound {
+			r.images[i] = sw_channel(t, cmd.channel_sampling[i], cmd.channel_repeat[i])
 		}
 	}
 	w, h := int(entry.info.width), int(entry.info.height)
-	format := entry.info.format
-	if format == .RGBA16F {
-		out := slice.reinterpret([][4]f16, entry.image.pixels[:w * h * 8])
-		alpha: f16 = 1 if .Opaque in cmd.flags else 0
-		for &px in out {
+	r.module, r.uniforms, r.width, r.height = p.module, frame_bytes(frame, cmd.uniforms), w, h
+	r.format, r.opaque = entry.info.format, .Opaque in cmd.flags
+	// The target starts cleared; pixels the program discards stay that way.
+	if r.format == .RGBA16F {
+		r.out, r.stride = image_pixels(entry)[:w * h * 8], w * 8
+		alpha: f16 = 1 if r.opaque else 0
+		for &px in slice.reinterpret([][4]f16, r.out) {
 			px = {0, 0, 0, alpha}
 		}
-		p.cpu(p.user, frame_bytes(frame, cmd.uniforms), w, h, entry.image.pixels[:w * h * 8], w * 8, format, sampler)
-		if .Opaque in cmd.flags {
-			for &px in out {
-				px[3] = 1
-			}
+	} else {
+		r.out, r.stride = image_pixels(entry)[:w * h * 4], w * 4
+		clear_to: u8 = 255 if r.opaque else 0
+		for i := 0; i < len(r.out); i += 4 {
+			r.out[i], r.out[i + 1], r.out[i + 2], r.out[i + 3] = 0, 0, 0, clear_to
 		}
-		return
 	}
-	out := entry.image.pixels[:w * h * 4]
-	clear_to: u8 = 255 if .Opaque in cmd.flags else 0
-	for i := 0; i < len(out); i += 4 {
-		out[i], out[i + 1], out[i + 2], out[i + 3] = 0, 0, 0, clear_to
-	}
-	p.cpu(p.user, frame_bytes(frame, cmd.uniforms), w, h, out, w * 4, format, sampler)
-	if .Opaque in cmd.flags {
-		for i := 3; i < len(out); i += 4 {
-			out[i] = 255
+	return r, true
+}
+
+// A lane's share of a program's bands. An RGBA16F target is shaded as
+// floats into the lane's own band of them, then stored.
+@(private = "file")
+sw_program_sweep :: proc(b: ^Software_Backend, r: ^Sw_Program_Run, lane: int) {
+	// The lane's scratch is the heap's (sw_lanes_destroy), whatever the
+	// caller's allocator is.
+	context.allocator = runtime.heap_allocator()
+	L := &b.lanes[lane]
+	bands := (r.height + SW_PROGRAM_BAND_ROWS - 1) / SW_PROGRAM_BAND_ROWS
+	for !work.stopped() {
+		k := sync.atomic_add(&b.band_next[0], 1)
+		if k >= bands {
+			return
+		}
+		y := k * SW_PROGRAM_BAND_ROWS
+		h := min(SW_PROGRAM_BAND_ROWS, r.height - y)
+		// The push block (the uniform block's address and each channel's
+		// texture and sampler), on the stack.
+		fp: oksl.Fixed_Push
+		push, opts := oksl.fixed_push(&fp, r.module, r.uniforms, r.images[:], {y = y, w = r.width, h = h})
+		if r.format != .RGBA16F {
+			oksl.run(&r.module.program, push, r.width, r.height, r.out, r.stride, &L.scratch, opts)
+			continue
+		}
+		resize(&L.program, r.width * h)
+		rows := slice.reinterpret([][4]f16, r.out[y * r.stride:][:h * r.stride])
+		for px, i in rows {
+			L.program[i] = {f32(px[0]), f32(px[1]), f32(px[2]), f32(px[3])}
+		}
+		opts.region_targets = true
+		oksl.run_f32(&r.module.program, push, r.width, r.height, L.program[:], &L.scratch, opts)
+		for v, i in L.program {
+			rows[i] = {f16(v[0]), f16(v[1]), f16(v[2]), f16(v[3])}
 		}
 	}
 }
@@ -1771,6 +2002,8 @@ Sw_Lanes :: struct {
 	// The draw's image's levels above level 0 (sw_levels), bound with it.
 	levels:   [IMAGE_MAX_LEVELS - 1]oksl.Channel_Level,
 	scratch:  oksl.Scratch,
+	// A program's band as floats (an RGBA16F target).
+	program:  [dynamic][4]f32,
 	origins:  [dynamic][2]i32,
 	helpers:  [dynamic]oksl.Quad_Lanes,
 	shaded:   [dynamic]oksl.Quad_Lanes,
@@ -1782,8 +2015,8 @@ Sw_Lanes :: struct {
 	inside:   [dynamic][2]i32,
 }
 
-// Ensures `b.lanes` has at least `n` warm sets (`work.lane_count(b.pool)`),
-// called once per frame on the render thread outside the pool.
+// Ensures `b.lanes` has at least `n` warm sets (the render's lane count),
+// called once per frame by lane 0 before any stage runs.
 @(private = "file")
 sw_lanes_ensure :: proc(b: ^Software_Backend, n: int) {
 	if len(b.lanes) >= n {
@@ -1801,6 +2034,7 @@ sw_lanes_ensure :: proc(b: ^Software_Backend, n: int) {
 			motion  = make([dynamic][4]f32, heap),
 			cov     = make([dynamic]f32, heap),
 			edge    = make([dynamic][2]i32, heap),
+			program = make([dynamic][4]f32, heap),
 			inside  = make([dynamic][2]i32, heap),
 		}
 	}
@@ -1810,6 +2044,7 @@ sw_lanes_ensure :: proc(b: ^Software_Backend, n: int) {
 sw_lanes_destroy :: proc(L: ^Sw_Lanes) {
 	context.allocator = runtime.heap_allocator()
 	oksl.scratch_destroy(&L.scratch)
+	delete(L.program)
 	delete(L.origins)
 	delete(L.helpers)
 	delete(L.shaded)
@@ -3580,30 +3815,29 @@ Sw_Glyph_Fill :: struct {
 	frame: Backend_Frame,
 	first: int,
 	count: int,
-	next:  int,
 }
 
-// Accumulates the entries made since the last fill (a run's new glyphs),
-// each into its own span, claiming one entry at a time through `work.lanes`.
+// The entries made since the last fill (a run's new glyphs), for the lanes
+// to accumulate (sw_glyph_fill_sweep): lane 0's part.
 @(private = "file")
-sw_glyph_fill :: proc(b: ^Software_Backend, frame: Backend_Frame) {
+sw_glyph_fill_begin :: proc(b: ^Software_Backend, frame: Backend_Frame) -> Sw_Glyph_Fill {
 	n, first := len(b.glyph_rects), b.glyph_filled
 	b.glyph_filled = n
 	if n == first {
-		return
+		return {}
 	}
 	r := b.glyph_rects[n - 1]
 	sw_grow(&b.glyph_acc, int(b.glyph_at[n - 1]) + int(r[2] + 1) * int(r[3]))
-	job := Sw_Glyph_Fill{b = b, frame = frame, first = first, count = n - first}
-	work.lanes(b.pool, job.count, sw_glyph_fill_lane, &job)
+	return {b = b, frame = frame, first = first, count = n - first}
 }
 
+// A lane's share of the fill: each entry into its own span, one claimed at
+// a time.
 @(private = "file")
-sw_glyph_fill_lane :: proc(data: rawptr, lane, lanes: int) {
-	job := (^Sw_Glyph_Fill)(data)
+sw_glyph_fill_sweep :: proc(job: ^Sw_Glyph_Fill) {
 	b := job.b
-	for !work.stopped() {
-		i := sync.atomic_add(&job.next, 1)
+	for job.count > 0 && !work.stopped() {
+		i := sync.atomic_add(&b.glyph_next, 1)
 		if i >= job.count {
 			return
 		}

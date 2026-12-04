@@ -8,11 +8,11 @@ GRADIENT_RAMP_WIDTH :: 256
 // The 256x1 ramp textures of multi-stop gradients, deduplicated within one
 // frame by stop list (uploaded as per-frame `.Upload` images).
 Gradient_Store :: struct {
-	this_frame: map[u64]Image_Id,
+	this_frame: map[u64]Image,
 }
 
 gradient_store_init :: proc(s: ^Gradient_Store, allocator := context.allocator) {
-	s.this_frame = make(map[u64]Image_Id, allocator)
+	s.this_frame = make(map[u64]Image, allocator)
 }
 
 gradient_store_destroy :: proc(s: ^Gradient_Store) {
@@ -25,7 +25,7 @@ gradient_key :: proc(g: Multi_Stop_Gradient) -> u64 {
 	return hash.fnv64a(slice.to_bytes(stops))
 }
 
-gradient_store_lookup_or_add :: proc(s: ^Gradient_Store, g: Multi_Stop_Gradient, c: ^Canvas) -> (id: Image_Id, err: Error) {
+gradient_store_lookup_or_add :: proc(s: ^Gradient_Store, g: Multi_Stop_Gradient, c: ^Canvas) -> (id: Image, err: Error) {
 	key := gradient_key(g)
 	if cached, ok := s.this_frame[key]; ok {
 		return cached, nil

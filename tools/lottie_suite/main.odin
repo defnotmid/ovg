@@ -50,9 +50,8 @@ Renderer :: struct {
 	r:  lottie.Renderer,
 }
 
-renderer_init :: proc(rd: ^Renderer, pool: ^work.Pool = nil) {
+renderer_init :: proc(rd: ^Renderer) {
 	vg.software_backend_init(&rd.sw)
-	rd.sw.pool = pool
 	vg.renderer_init(&rd.vr, vg.software_backend(&rd.sw))
 	vg.canvas_init(&rd.c, vg.renderer_target(&rd.vr))
 }
@@ -75,7 +74,7 @@ draw :: proc(rd: ^Renderer, doc: ^lottie.Document, frame: f32) {
 
 render :: proc(rd: ^Renderer, doc: ^lottie.Document, frame: f32) -> []u8 {
 	draw(rd, doc, frame)
-	vg.renderer_flush(&rd.vr, &rd.c)
+	flush_lanes(&rd.vr, &rd.c)
 	return rd.sw.pixels
 }
 
@@ -128,11 +127,8 @@ main :: proc() {
 			append(&inputs, a)
 		}
 	}
-	pool: work.Pool
-	_ = work.pool_init(&pool, work.default_threads())
-	defer work.pool_destroy(&pool)
 	rd: Renderer
-	renderer_init(&rd, &pool)
+	renderer_init(&rd)
 	defer renderer_destroy(&rd)
 
 	if bench != "" {
@@ -309,4 +305,18 @@ run_bench :: proc(rd: ^Renderer, path: string, n: int) {
 	fmt.printfln("  parse   %v", parse)
 	fmt.printfln("  record  %v / frame", record)
 	fmt.printfln("  render  %v / frame (software, incl. record)", full)
+}
+
+// renderer_flush on as many lanes as work.default_threads, started for the
+// call: the software backend's bands and glyph fills run across them.
+flush_lanes :: proc(vr: ^vg.Renderer, c: ^vg.Canvas) {
+	Job :: struct {
+		vr: ^vg.Renderer,
+		c:  ^vg.Canvas,
+	}
+	job := Job{vr, c}
+	work.run_lanes(work.default_threads(), proc(data: rawptr) {
+		job := (^Job)(data)
+		vg.renderer_flush(job.vr, job.c)
+	}, &job)
 }

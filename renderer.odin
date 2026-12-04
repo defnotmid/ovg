@@ -2,6 +2,7 @@ package ovg
 
 import "base:runtime"
 import "core:mem"
+import work "deps:oplat/work"
 
 // A renderer draws canvases' frames through a backend, on the backend's
 // thread: it holds the device images (Image_Store) and backend programs its
@@ -54,7 +55,7 @@ Render_Failure :: struct {
 
 renderer_init :: proc(r: ^Renderer, backend: Backend, allocator := context.allocator) {
 	r^ = {allocator = allocator, backend = backend, owners = 1}
-	image_store_init(&r.images, backend, allocator)
+	r.images = {backend = backend}
 	r.programs = make([dynamic][dynamic]Program_Entry, allocator)
 	r.program_keys = make(map[u64]Backend_Program, allocator)
 	r.run_programs = make([dynamic]Backend_Program, allocator)
@@ -68,12 +69,6 @@ renderer_destroy :: proc(r: ^Renderer) {
 	for o in 0 ..< len(r.programs) {
 		renderer_free_owner(r, u32(o))
 	}
-	for &s in r.images.entries.slots {
-		if s.occupied && s.value.image.user == nil && r.backend.retire_image != nil {
-			r.backend.retire_image(r.backend.data, {s.value.info, s.value.image, s.value.ready}, true)
-		}
-	}
-	slot_map_destroy(&r.images.entries)
 	for _, p in r.program_keys {
 		if r.backend.delete_program != nil {
 			r.backend.delete_program(r.backend.data, p)
@@ -87,8 +82,9 @@ renderer_destroy :: proc(r: ^Renderer) {
 
 // ---- device images --------------------------------------------------------------------
 
-// Prepares `m` to make and upload device images on any thread (e.g. a
-// `work.Pool` worker) for `r`. One maker at a time per caller/worker thread.
+// Prepares `m` to make images for `r` on the calling thread, on any thread:
+// one maker per thread that makes images (on an Async's threads, a table
+// of them indexed by work.worker_idx).
 image_maker_init :: proc(m: ^Image_Maker, r: ^Renderer, allocator := context.allocator) -> Error {
 	m^ = {}
 	if r == nil || r.backend.maker_init == nil {
@@ -102,22 +98,23 @@ image_maker_init :: proc(m: ^Image_Maker, r: ^Renderer, allocator := context.all
 	return nil
 }
 
-// Makes a device image from `src` (and optional mip chain) on any thread
-// without taking a render-thread lock during pixel copy/upload. `make_image`
-// always takes ownership of `reuse`: when `reuse` is an owned image whose
-// width, height, format, and mip levels match `src` and `flags`, `make_image`
-// waits on `reuse.ready` on this thread and uploads into its existing backing
-// without allocating a new texture or buffer; otherwise (on mismatch or on
-// error), it waits on `reuse.ready` on this thread and frees `reuse`. A
-// borrowed host texture (`wrap_texture`) is never freed.
-make_image :: proc(m: ^Image_Maker, src: Image_Source, flags: Image_Flags = {}, reuse: Device_Image = {}) -> (Device_Image, Error) {
+// Makes an image from `src` (with its mip chain under .Generate_Mipmaps) on
+// any thread: any canvas of the renderer draws it, in frames recorded once
+// this returns. Nothing of the render thread's is taken or waited for.
+//
+// `make_image` takes `reuse`, an image no frame still draws (image_reusable):
+// when its size, format and levels match, the pixels go into its backing
+// (waited for on this thread) and the result is that image again; otherwise
+// it is freed.
+make_image :: proc(m: ^Image_Maker, src: Image_Source, flags: Image_Flags = {}, reuse: Image = {}) -> (Image, Error) {
 	if m == nil || m.backend.maker_make == nil {
 		return {}, .Unsupported_Operation
 	}
 	return m.backend.maker_make(m.backend.data, m.state, src, flags, reuse)
 }
 
-// Destroys `m`, waiting for any in-flight upload submitted through it.
+// Destroys `m`, waiting for any upload submitted through it. Its images
+// live on.
 image_maker_destroy :: proc(m: ^Image_Maker) {
 	if m == nil || m.backend.maker_destroy == nil {
 		return
@@ -126,79 +123,37 @@ image_maker_destroy :: proc(m: ^Image_Maker) {
 	m^ = {}
 }
 
-// Publishes a made `Device_Image` or `wrap_texture` onto `r` (render thread),
-// returning the `Image_Id` canvases draw with from frames recorded after
-// `img.ready`.
-image_publish :: proc(r: ^Renderer, img: Device_Image) -> Image_Id {
-	if r == nil || (img.backing.pixels == nil && img.backing.handle == 0 && img.backing.user == nil) {
-		return {}
-	}
-	key := slot_map_insert(&r.images.entries, Image_Entry {
-		info  = img.info,
-		image = img.backing,
-		ready = img.ready,
-	})
-	if r.backend.mark_published != nil {
-		r.backend.mark_published(r.backend.data)
-	}
-	return {key, img.info}
-}
-
-// Replaces published image `id`'s backing with `img` on the render thread
-// so a caller can cycle a small ring of reusable backings for video or dynamic
-// textures, returning the updated handle (carrying the new `img.info`) and the
-// previous `Device_Image` with `previous.ready` set to the latest submitted
-// GPU timeline point so a worker can wait and `reuse` it. If `id`'s size or
-// format changed, frames recorded against the old `id` skip drawing it.
-image_replace :: proc(r: ^Renderer, id: Image_Id, img: Device_Image) -> (updated: Image_Id, previous: Device_Image) {
-	if r == nil || !image_id_valid(id) || image_id_is_frame(id) {
-		return {}, img
-	}
-	e := slot_map_get(&r.images.entries, id.key)
-	if e == nil {
-		return {}, img
-	}
-	pt := r.backend.current_point(r.backend.data) if r.backend.current_point != nil else 0
-	previous = {info = e.info, backing = e.image, ready = max(e.ready, pt)}
-	e.info = img.info
-	e.image = img.backing
-	e.ready = img.ready
-	if r.backend.mark_published != nil {
-		r.backend.mark_published(r.backend.data)
-	}
-	return {id.key, img.info}, previous
-}
-
-// Frees either a published `Image_Id` or an unpublished/retired `Device_Image`
-// on the render thread (retiring GPU textures on the timeline and freeing CPU
-// memory at once).
-image_destroy :: proc {
-	image_destroy_id,
-	image_destroy_pending,
-}
-
-image_destroy_id :: proc(r: ^Renderer, id: Image_Id) {
-	if r == nil || !image_id_valid(id) || image_id_is_frame(id) {
+// Lets go of `img`, from any thread. Its owner calls this once the last
+// frame that draws it has been submitted (a cache: once the scope that
+// drew it has closed after that frame's submit); drawing it afterwards is
+// the caller's bug, as with any freed handle. The backend frees it when the
+// GPU is done with those frames (the software backend: when no render is
+// reading it), at its next frame or when it is destroyed. A host's texture
+// (wrap_texture) and the zero image are left alone.
+image_destroy :: proc(r: ^Renderer, img: Image) {
+	if r == nil || r.backend.retire_image == nil {
 		return
 	}
-	e, ok := slot_map_remove(&r.images.entries, id.key)
-	if ok && e.image.user == nil && r.backend.retire_image != nil {
-		r.backend.retire_image(r.backend.data, {e.info, e.image, e.ready}, true)
+	if img.backing.kind == .Pixels || img.backing.kind == .Texture {
+		r.backend.retire_image(r.backend.data, img)
 	}
 }
 
-image_destroy_pending :: proc(r: ^Renderer, img: Device_Image) {
-	if r == nil || img.backing.user != nil {
-		return
+// `img` as make_image's `reuse` takes it: marked with the point the frames
+// drawn so far finish at. Call on the render thread once the last frame
+// that draws `img` has been submitted, then hand it to the thread that
+// makes the next: a stream (a video's planes) cycles a few backings this
+// way without making a texture a frame.
+image_reusable :: proc(r: ^Renderer, img: Image) -> Image {
+	img := img
+	if r != nil && r.backend.current_point != nil {
+		img.ready = max(img.ready, r.backend.current_point(r.backend.data))
 	}
-	if (img.backing.pixels != nil || img.backing.handle != 0) && r.backend.retire_image != nil {
-		r.backend.retire_image(r.backend.data, img, false)
-	}
+	return img
 }
 
-// Convenience render-thread image creation using `r`'s warm `Image_Maker`
-// and `image_publish`.
-renderer_make_image :: proc(r: ^Renderer, src: Image_Source, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
+// make_image on the renderer's own maker, for the render thread.
+renderer_make_image :: proc(r: ^Renderer, src: Image_Source, flags: Image_Flags = {}, reuse: Image = {}) -> (img: Image, err: Error) {
 	if r == nil {
 		return {}, .Unsupported_Operation
 	}
@@ -206,23 +161,20 @@ renderer_make_image :: proc(r: ^Renderer, src: Image_Source, flags: Image_Flags 
 		image_maker_init(&r.maker, r, r.allocator) or_return
 		r.maker_ready = true
 	}
-	img := make_image(&r.maker, src, flags) or_return
-	return image_publish(r, img), nil
+	return make_image(&r.maker, src, flags, reuse)
 }
 
-// Creates a published render target (cleared to transparent before first read
-// or draw) on `r`'s thread, for `set_render_target`, `filter_image`, and
-// `run_program`. `.Generate_Mipmaps` is rejected.
-renderer_create_target :: proc(r: ^Renderer, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
+// An image to draw into (set_render_target, filter_image, run_program),
+// transparent until then. Call on the render thread. `.Generate_Mipmaps`
+// is rejected.
+renderer_create_target :: proc(r: ^Renderer, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (img: Image, err: Error) {
 	if r == nil || r.backend.create_target == nil || .Generate_Mipmaps in flags {
 		return {}, .Unsupported_Operation
 	}
 	if format == {} {
 		return {}, .Unsupported_Format
 	}
-	info := Image_Info{flags, width, height, format}
-	img := r.backend.create_target(r.backend.data, info) or_return
-	return image_publish(r, img), nil
+	return r.backend.create_target(r.backend.data, Image_Info{flags, width, height, format})
 }
 
 // A canvas's target on this renderer: a new owner index each call. Call on
@@ -317,13 +269,37 @@ renderer_apply :: proc(r: ^Renderer, f: ^Frame, failures: ^[dynamic]Render_Failu
 // Draws frame `f`, its work applied (renderer_apply). `output` is
 // backend-specific (for ovg/gpu an `Output`, whose recorder, when it has
 // one, the frame is recorded into and not submitted; 0 renders offscreen).
-renderer_draw :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0) {
-	r.backend.set_size(r.backend.data, f.width, f.height, f.dpi)
-	clear(&r.run_programs)
-	for run in f.runs {
-		append(&r.run_programs, renderer_program(r, run.program))
+//
+// Lane code, as renderer_render and renderer_flush are: on a plain thread
+// it draws alone; called by every lane of a lane program (oplat's
+// work.run_lanes, or a wide task of an Async) with the same arguments,
+// lane 0 does the frame's serial work, every lane takes its share of the
+// parallel stages (the software backend's bands), and all return
+// together. Lane 0's result is the one that counts.
+//
+// `slots` are the images the frame's slot images name for this draw
+// (slot_image).
+renderer_draw :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0, slots: []Image = nil) -> (err: Error) {
+	lane, _ := work.lane_here()
+	programs: []Backend_Program
+	if lane == 0 {
+		r.backend.set_size(r.backend.data, f.width, f.height, f.dpi)
+		clear(&r.run_programs)
+		for run in f.runs {
+			append(&r.run_programs, renderer_program(r, run.program))
+		}
+		programs = r.run_programs[:]
+		r.images.slots = slots
 	}
-	r.backend.render(r.backend.data, output, &r.images, frame_backend_view(f, r.run_programs[:]))
+	// Lane 0 alone reads the programs and the store; the others walk the
+	// frame's commands to the stages it hands them.
+	err = r.backend.render(r.backend.data, output, &r.images, frame_backend_view(f, programs))
+	// The frame is the lanes' until all have left it.
+	work.lane_sync()
+	if lane == 0 {
+		r.images.slots = nil
+	}
+	return
 }
 
 // The backend program behind `id`; zero when it isn't made.
@@ -353,10 +329,13 @@ renderer_apply_canvas :: proc(r: ^Renderer, c: ^Canvas, failures: ^[dynamic]Rend
 }
 
 // renderer_apply, then renderer_draw.
-renderer_render :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0, failures: ^[dynamic]Render_Failure = nil) -> Error {
-	err := renderer_apply(r, f, failures)
-	renderer_draw(r, f, output)
-	return err
+renderer_render :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0, failures: ^[dynamic]Render_Failure = nil, slots: []Image = nil) -> Error {
+	err: Error
+	if lane, _ := work.lane_here(); lane == 0 {
+		err = renderer_apply(r, f, failures)
+	}
+	draw_err := renderer_draw(r, f, output, slots)
+	return err if err != nil else draw_err
 }
 
 // Renders canvas `c`'s frame as it stands and starts its next: its work
@@ -365,9 +344,17 @@ renderer_render :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0, fail
 // thread; `c` was made with this renderer's target.
 renderer_flush :: proc(r: ^Renderer, c: ^Canvas, output: Render_Output = 0, failures: ^[dynamic]Render_Failure = nil) -> Error {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	f := canvas_lend(c)
+	// Lane 0 lends the canvas's frame, and every lane renders that one.
+	lane, _ := work.lane_here()
+	f: Frame
+	if lane == 0 {
+		f = canvas_lend(c)
+	}
+	work.lane_broadcast(&f)
 	err := renderer_render(r, &f, output, failures)
-	canvas_lent_done(c)
+	if lane == 0 {
+		canvas_lent_done(c)
+	}
 	return err
 }
 
@@ -381,31 +368,33 @@ renderer_screenshot :: proc(r: ^Renderer, allocator := context.allocator) -> (Sc
 
 // Image `id`'s texels as stored, tightly packed (RGBA16F: four f16 a
 // pixel), as of the last frame drawn.
-renderer_read_image :: proc(r: ^Renderer, id: Image_Id, allocator := context.allocator) -> ([]u8, Error) {
+renderer_read_image :: proc(r: ^Renderer, id: Image, allocator := context.allocator) -> ([]u8, Error) {
 	e, ok := image_store_get(&r.images, id)
 	if !ok {
-		return nil, .Image_Id_Not_Found
+		return nil, .Image_Not_Found
 	}
 	if r.backend.read_image == nil {
 		return nil, .Unsupported_Operation
 	}
-	return r.backend.read_image(r.backend.data, e.image, e.info, allocator)
+	return r.backend.read_image(r.backend.data, e, allocator)
 }
 
 // Image `id`'s texels as stored on a backend that reads images from
 // memory (Backend.memory_images: the software backend), tightly packed.
-// False on another backend, for no such image, or for a frame-scoped image.
-renderer_image_pixels :: proc(r: ^Renderer, id: Image_Id) -> (Image_Source, bool) {
-	if !r.backend.memory_images || image_id_is_frame(id) {
+// False on another backend, for no image, or for a frame's own image. The
+// slice is the image's memory: valid until its owner destroys it.
+renderer_image_pixels :: proc(r: ^Renderer, id: Image) -> (Image_Source, bool) {
+	if !r.backend.memory_images || image_is_frame(id) {
 		return {}, false
 	}
 	e, ok := image_store_get(&r.images, id)
 	if !ok {
 		return {}, false
 	}
+	px := image_pixels(e)
 	n := int(e.info.width) * int(e.info.height) * int(bytes_per_pixel(e.info.format))
-	if len(e.image.pixels) < n {
+	if len(px) < n {
 		return {}, false
 	}
-	return {e.info.format, e.image.pixels[:n], e.info.width, e.info.height, 0}, true
+	return {e.info.format, px[:n], e.info.width, e.info.height, 0}, true
 }

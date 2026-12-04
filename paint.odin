@@ -56,7 +56,7 @@ Paint_Color :: Color
 // Image paint: the image spans `width x height` with its top-left at
 // `(x, y)`, rotated by `angle` around that corner.
 Paint_Image :: struct {
-	id:            Image_Id,
+	id:            Image,
 	x, y:          f32,
 	width, height: f32,
 	angle:         f32,
@@ -168,11 +168,11 @@ paint_color :: proc "contextless" (c: Color) -> Paint {
 	return paint_from_flavor(c)
 }
 
-paint_image :: proc "contextless" (id: Image_Id, x, y, width, height, angle: f32, alpha: f32 = 1, sampling := Image_Sampling.Linear, repeat := Image_Repeat{}, flip_y := false) -> Paint {
+paint_image :: proc "contextless" (id: Image, x, y, width, height, angle: f32, alpha: f32 = 1, sampling := Image_Sampling.Linear, repeat := Image_Repeat{}, flip_y := false) -> Paint {
 	return paint_from_flavor(Paint_Image{id, x, y, width, height, angle, {1, 1, 1, alpha}, sampling, repeat, flip_y})
 }
 
-paint_image_tint :: proc "contextless" (id: Image_Id, x, y, width, height, angle: f32, tint: Color, sampling := Image_Sampling.Linear, repeat := Image_Repeat{}, flip_y := false) -> Paint {
+paint_image_tint :: proc "contextless" (id: Image, x, y, width, height, angle: f32, tint: Color, sampling := Image_Sampling.Linear, repeat := Image_Repeat{}, flip_y := false) -> Paint {
 	return paint_from_flavor(Paint_Image{id, x, y, width, height, angle, tint, sampling, repeat, flip_y})
 }
 

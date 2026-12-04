@@ -7,7 +7,6 @@ import "core:testing"
 import "core:thread"
 
 import gpu "deps:oplat/gpu"
-import work "deps:oplat/work"
 import vg ".."
 
 @(private = "file")
@@ -75,14 +74,14 @@ Gpu_Worker_Args :: struct {
 
 @(private = "file")
 Gpu_Made :: struct {
-	img:   vg.Device_Image,
+	img:   vg.Image,
 	color: [4]u8,
 	index: int,
 }
 
 @(private = "file")
-gpu_worker_job :: proc(raw: rawptr) {
-	args := (^Gpu_Worker_Args)(raw)
+gpu_worker_job :: proc(th: ^thread.Thread) {
+	args := (^Gpu_Worker_Args)(th.data)
 	W, H :: u32(32), u32(32)
 	px: [W * H * 4]u8
 	for i := args.worker_idx; i < args.total_tasks; i += args.worker_cnt {
@@ -101,7 +100,7 @@ gpu_worker_job :: proc(raw: rawptr) {
 }
 
 @(test)
-test_gpu_device_image_worker_pool :: proc(t: ^testing.T) {
+test_gpu_device_image_worker_threads :: proc(t: ^testing.T) {
 	sync.guard(&test_device_lock)
 	env: Gpu_Test_Env
 	gpu_test_open(t, &env)
@@ -120,15 +119,11 @@ test_gpu_device_image_worker_pool :: proc(t: ^testing.T) {
 		vg.image_maker_destroy(&m)
 	}
 
-	pool: work.Pool
-	_ = work.pool_init(&pool, N_MAKERS)
-	defer work.pool_destroy(&pool)
-
 	lock: sync.Mutex
 	ready := make([dynamic]Gpu_Made)
 	defer delete(ready)
 	args: [N_MAKERS]Gpu_Worker_Args
-	jobs: [N_MAKERS]work.Job
+	threads: [N_MAKERS]^thread.Thread
 	for w in 0 ..< N_MAKERS {
 		args[w] = {
 			maker       = &makers[w],
@@ -138,11 +133,12 @@ test_gpu_device_image_worker_pool :: proc(t: ^testing.T) {
 			worker_cnt  = N_MAKERS,
 			total_tasks = N_TASKS,
 		}
-		jobs[w] = {procedure = gpu_worker_job, data = &args[w]}
-		work.spawn(&pool, &jobs[w], .High)
+		threads[w] = thread.create(gpu_worker_job)
+		threads[w].data = &args[w]
+		thread.start(threads[w])
 	}
 
-	ids := make([dynamic]vg.Image_Id)
+	ids := make([dynamic]vg.Image)
 	defer delete(ids)
 	p: vg.Path
 	defer vg.path_destroy(&p)
@@ -164,8 +160,8 @@ test_gpu_device_image_worker_pool :: proc(t: ^testing.T) {
 			continue
 		}
 		for item in batch {
-			id := vg.image_publish(&env.r, item.img)
-			testing.expect(t, vg.image_id_valid(id))
+			id := item.img
+			testing.expect(t, vg.image_valid(id))
 			append(&ids, id)
 			vg.set_size(&env.c, 32, 32)
 			vg.clear_rect(&env.c, 0, 0, 32, 32, vg.TRANSPARENT)
@@ -175,8 +171,9 @@ test_gpu_device_image_worker_pool :: proc(t: ^testing.T) {
 			done += 1
 		}
 	}
-	for &j in jobs {
-		work.join(&j)
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
 	}
 	sc, serr := vg.renderer_screenshot(&env.r)
 	defer delete(sc.pixels)
@@ -208,18 +205,34 @@ test_gpu_device_image_destroy_in_flight :: proc(t: ^testing.T) {
 	vg.set_size(&env.c, 16, 16)
 	vg.fill_path(&env.c, &p, vg.paint_image(id, 0, 0, 16, 16, 0))
 	vg.renderer_flush(&env.r, &env.c)
-	vg.image_destroy(&env.r, id)
-	testing.expect(t, len(env.gb.retired) <= 1)
+	// From another thread, with the frame that drew it submitted and maybe
+	// still running: only noted there, retired by the next frame.
+	Destroy :: struct {
+		r:   ^vg.Renderer,
+		img: vg.Image,
+	}
+	d := Destroy{&env.r, id}
+	th := thread.create(proc(th: ^thread.Thread) {
+		d := (^Destroy)(th.data)
+		vg.image_destroy(d.r, d.img)
+	})
+	th.data = &d
+	thread.start(th)
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect_value(t, len(env.gb.let_go), 1)
 
 	for _ in 0 ..< 4 {
 		vg.set_size(&env.c, 16, 16)
 		vg.clear_rect(&env.c, 0, 0, 16, 16, vg.rgb(10, 20, 30))
 		vg.renderer_flush(&env.r, &env.c)
+		testing.expect_value(t, len(env.gb.let_go), 0)
 	}
+	testing.expect_value(t, len(env.gb.retired), 0)
 }
 
 @(test)
-test_gpu_device_image_destroy_unpublished :: proc(t: ^testing.T) {
+test_gpu_device_image_destroy_undrawn :: proc(t: ^testing.T) {
 	sync.guard(&test_device_lock)
 	env: Gpu_Test_Env
 	gpu_test_open(t, &env)
@@ -236,7 +249,7 @@ test_gpu_device_image_destroy_unpublished :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_gpu_device_image_video_ring_reuse :: proc(t: ^testing.T) {
+test_gpu_device_image_stream_reuse :: proc(t: ^testing.T) {
 	sync.guard(&test_device_lock)
 	env: Gpu_Test_Env
 	gpu_test_open(t, &env)
@@ -249,10 +262,10 @@ test_gpu_device_image_video_ring_reuse :: proc(t: ^testing.T) {
 
 	W, H :: u32(32), u32(32)
 	px: [W * H * 4]u8
-	// 3 resting in the FIFO ring + 1 currently published = 4 textures total.
-	ring: [3]vg.Device_Image
+	// Three resting in the ring and the one drawn: four textures in all.
+	ring: [3]vg.Image
 	handles: [4]u32
-	published: vg.Image_Id
+	current: vg.Image
 	p: vg.Path
 	defer vg.path_destroy(&p)
 	vg.path_rect(&p, 0, 0, 32, 32)
@@ -273,15 +286,11 @@ test_gpu_device_image_video_ring_reuse :: proc(t: ^testing.T) {
 		} else {
 			testing.expect_value(t, img.backing.handle, handles[frame % 4])
 		}
-		if frame == 0 {
-			published = vg.image_publish(&env.r, img)
-		} else {
-			prev: vg.Device_Image
-			published, prev = vg.image_replace(&env.r, published, img)
-			ring[2] = prev
-		}
+		// The frames so far drew `current`; the next draws `img`.
+		ring[2] = vg.image_reusable(&env.r, current)
+		current = img
 		vg.set_size(&env.c, 32, 32)
-		vg.fill_path(&env.c, &p, vg.paint_image(published, 0, 0, 32, 32, 0))
+		vg.fill_path(&env.c, &p, vg.paint_image(current, 0, 0, 32, 32, 0))
 		vg.renderer_flush(&env.r, &env.c)
 	}
 	sc, serr := vg.renderer_screenshot(&env.r)
@@ -289,59 +298,10 @@ test_gpu_device_image_video_ring_reuse :: proc(t: ^testing.T) {
 	testing.expect_value(t, serr, vg.Error.None)
 	testing.expect_value(t, sc.pixels[0], last_v)
 
-	vg.image_destroy(&env.r, published)
+	vg.image_destroy(&env.r, current)
 	for img in ring {
 		vg.image_destroy(&env.r, img)
 	}
-}
-
-@(test)
-test_gpu_device_image_stale_info_skipped :: proc(t: ^testing.T) {
-	sync.guard(&test_device_lock)
-	env: Gpu_Test_Env
-	gpu_test_open(t, &env)
-	defer gpu_test_close(t, &env)
-
-	m: vg.Image_Maker
-	testing.expect_value(t, vg.image_maker_init(&m, &env.r), vg.Error.None)
-	defer vg.image_maker_destroy(&m)
-
-	small: [8 * 8 * 4]u8
-	for i := 0; i < len(small); i += 4 {
-		small[i + 1], small[i + 3] = 255, 255 // green
-	}
-	big: [16 * 16 * 4]u8
-	for i := 0; i < len(big); i += 4 {
-		big[i + 2], big[i + 3] = 255, 255 // blue
-	}
-	img1, _ := vg.make_image(&m, vg.image_source_rgba(small[:], 8, 8), {.Premultiplied})
-	id1 := vg.image_publish(&env.r, img1)
-
-	vg.set_size(&env.c, 16, 16)
-	vg.clear_rect(&env.c, 0, 0, 16, 16, vg.rgb(255, 0, 0))
-	p: vg.Path
-	defer vg.path_destroy(&p)
-	vg.path_rect(&p, 0, 0, 16, 16)
-	vg.fill_path(&env.c, &p, vg.paint_image(id1, 0, 0, 16, 16, 0))
-	f_old: vg.Frame
-	vg.canvas_take(&env.c, &f_old)
-	defer vg.frame_destroy(&f_old)
-
-	img2, _ := vg.make_image(&m, vg.image_source_rgba(big[:], 16, 16), {.Premultiplied})
-	id2, prev := vg.image_replace(&env.r, id1, img2)
-	vg.image_destroy(&env.r, prev)
-
-	vg.renderer_render(&env.r, &f_old)
-	sc1, _ := vg.renderer_screenshot(&env.r)
-	defer delete(sc1.pixels)
-	testing.expect_value(t, [4]u8{sc1.pixels[0], sc1.pixels[1], sc1.pixels[2], sc1.pixels[3]}, [4]u8{255, 0, 0, 255})
-
-	vg.clear_rect(&env.c, 0, 0, 16, 16, vg.rgb(255, 0, 0))
-	vg.fill_path(&env.c, &p, vg.paint_image(id2, 0, 0, 16, 16, 0))
-	vg.renderer_flush(&env.r, &env.c)
-	sc2, _ := vg.renderer_screenshot(&env.r)
-	defer delete(sc2.pixels)
-	testing.expect_value(t, [4]u8{sc2.pixels[0], sc2.pixels[1], sc2.pixels[2], sc2.pixels[3]}, [4]u8{0, 0, 255, 255})
 }
 
 @(test)
@@ -366,11 +326,12 @@ test_gpu_device_image_filter_target :: proc(t: ^testing.T) {
 	vg.filter_image(&env.c, dst_id, vg.Gaussian_Blur{2}, src_id)
 	vg.renderer_flush(&env.r, &env.c)
 
-	testing.expect(t, image_store_texture(&env.r.images, dst_id) != 0)
-	wrapped := wrap_texture(image_store_texture(&env.r.images, dst_id), {flags = {.Premultiplied}, width = W, height = W, format = .RGBA8})
-	wid := vg.image_publish(&env.r, wrapped)
-	testing.expect(t, image_store_texture(&env.r.images, wid) == image_store_texture(&env.r.images, dst_id))
-	vg.image_destroy(&env.r, wid)
+	testing.expect(t, dst_id.backing.handle != 0)
+	wrapped := wrap_texture(gpu.Texture(dst_id.backing.handle), {flags = {.Premultiplied}, width = W, height = W, format = .RGBA8})
+	testing.expect_value(t, wrapped.backing.handle, dst_id.backing.handle)
+	// A host's texture is the host's to free.
+	vg.image_destroy(&env.r, wrapped)
+	testing.expect_value(t, len(env.gb.let_go), 0)
 
 	out, rerr := vg.renderer_read_image(&env.r, dst_id)
 	defer delete(out)
