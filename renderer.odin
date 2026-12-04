@@ -113,6 +113,18 @@ make_image :: proc(m: ^Image_Maker, src: Image_Source, flags: Image_Flags = {}, 
 	return m.backend.maker_make(m.backend.data, m.state, src, flags, reuse)
 }
 
+// Frees the staging memory `m` keeps warm between makes (on a GPU backend,
+// the size of the largest image it made with its mip chain, and a third
+// of that again for building the chain), waiting for its last upload: for
+// a maker gone idle. On the maker's thread. The next make allocates what
+// it needs again.
+image_maker_release :: proc(m: ^Image_Maker) {
+	if m == nil || m.backend.maker_release == nil {
+		return
+	}
+	m.backend.maker_release(m.backend.data, m.state)
+}
+
 // Destroys `m`, waiting for any upload submitted through it. Its images
 // live on.
 image_maker_destroy :: proc(m: ^Image_Maker) {

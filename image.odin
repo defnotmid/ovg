@@ -751,7 +751,8 @@ turbulence_uniforms :: proc "contextless" (t: Turbulence, half: bool) -> (frag: 
 // Makes images on any thread (`image_maker_init`, `make_image`,
 // `image_maker_destroy`): its own staging and recorder on a GPU backend, so
 // an upload takes nothing from the render thread. One maker per thread that
-// makes images.
+// makes images. The staging stays warm at its largest image's size until
+// `image_maker_release`.
 Image_Maker :: struct {
 	backend:   Backend,
 	allocator: mem.Allocator,

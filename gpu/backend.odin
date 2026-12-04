@@ -417,6 +417,7 @@ backend :: proc(b: ^Gpu_Backend) -> vg.Backend {
 		maker_init     = gpu_maker_init,
 		maker_make     = gpu_maker_make,
 		maker_destroy  = gpu_maker_destroy,
+		maker_release  = gpu_maker_release,
 		create_target  = gpu_create_target,
 		retire_image   = gpu_retire_image,
 		current_point  = gpu_current_point,
@@ -998,8 +999,10 @@ gpu_maker_make :: proc(data: rawptr, state: rawptr, src: vg.Image_Source, flags:
 	return {info = info, backing = {handle = u32(tex), kind = .Texture}, ready = u64(pt)}, nil
 }
 
+// Frees the maker's staging slab and mip scratch once its last upload,
+// which reads the slab, is done.
 @(private = "file")
-gpu_maker_destroy :: proc(data: rawptr, state: rawptr) {
+gpu_maker_release :: proc(data: rawptr, state: rawptr) {
 	b := (^Gpu_Backend)(data)
 	m := (^Maker)(state)
 	if m == nil {
@@ -1008,11 +1011,22 @@ gpu_maker_destroy :: proc(data: rawptr, state: rawptr) {
 	if m.recorder.point != 0 {
 		_ = gpu.wait(b.device, m.recorder.point)
 	}
-	gpu.recorder_destroy(&m.recorder)
 	if m.slab != 0 {
 		gpu.slab_destroy(b.device, m.slab)
+		m.slab, m.slab_size = 0, 0
 	}
 	delete(m.mip_scratch, m.allocator)
+	m.mip_scratch = nil
+}
+
+@(private = "file")
+gpu_maker_destroy :: proc(data: rawptr, state: rawptr) {
+	m := (^Maker)(state)
+	if m == nil {
+		return
+	}
+	gpu_maker_release(data, state)
+	gpu.recorder_destroy(&m.recorder)
 	free(m, m.allocator)
 }
 

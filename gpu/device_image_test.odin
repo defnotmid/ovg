@@ -304,6 +304,49 @@ test_gpu_device_image_stream_reuse :: proc(t: ^testing.T) {
 	}
 }
 
+// image_maker_release frees a maker's staging once its upload is done:
+// the image it made draws as before, and the maker makes again after it.
+@(test)
+test_gpu_image_maker_release :: proc(t: ^testing.T) {
+	sync.guard(&test_device_lock)
+	env: Gpu_Test_Env
+	gpu_test_open(t, &env)
+	defer gpu_test_close(t, &env)
+
+	m: vg.Image_Maker
+	testing.expect_value(t, vg.image_maker_init(&m, &env.r), vg.Error.None)
+	defer vg.image_maker_destroy(&m)
+	state := (^Maker)(m.state)
+
+	W, H :: u32(32), u32(32)
+	px: [W * H * 4]u8
+	p: vg.Path
+	defer vg.path_destroy(&p)
+	vg.path_rect(&p, 0, 0, 32, 32)
+	for round in 0 ..< 2 {
+		v := u8(40 + round * 100)
+		for i := 0; i < len(px); i += 4 {
+			px[i], px[i + 1], px[i + 2], px[i + 3] = v, 60, 120, 255
+		}
+		img, err := vg.make_image(&m, vg.image_source_rgba(px[:], W, H), {.Premultiplied, .Generate_Mipmaps})
+		testing.expect_value(t, err, vg.Error.None)
+		testing.expect(t, state.slab != 0 && len(state.mip_scratch) > 0, "a make keeps its staging warm")
+		vg.image_maker_release(&m)
+		testing.expect(t, state.slab == 0 && state.slab_size == 0 && state.mip_scratch == nil, "release frees the staging")
+		// Twice is nothing.
+		vg.image_maker_release(&m)
+
+		vg.set_size(&env.c, 32, 32)
+		vg.fill_path(&env.c, &p, vg.paint_image(img, 0, 0, 32, 32, 0))
+		vg.renderer_flush(&env.r, &env.c)
+		sc, serr := vg.renderer_screenshot(&env.r)
+		testing.expect_value(t, serr, vg.Error.None)
+		testing.expect_value(t, sc.pixels[0], v)
+		delete(sc.pixels)
+		vg.image_destroy(&env.r, img)
+	}
+}
+
 @(test)
 test_gpu_device_image_filter_target :: proc(t: ^testing.T) {
 	sync.guard(&test_device_lock)

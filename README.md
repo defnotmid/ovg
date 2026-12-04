@@ -166,6 +166,8 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
 - `Image_Maker` (`make_image`, initialized on any thread via `image_maker_init`)
   stages texels into the maker's own staging slab and copies them on the
   maker's `gpu.Recorder`, building mip levels with `image_levels_build_from_src`.
+  The slab and the mip scratch stay warm at the largest image's size;
+  `image_maker_release` frees them for a maker gone idle.
   With `reuse` of matching size, format, and mip count, `make_image` waits on
   `reuse.ready` and uploads in place into the existing texture without
   allocating. When a maker on another thread has uploaded since the last

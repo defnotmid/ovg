@@ -591,6 +591,9 @@ Backend :: struct {
 	maker_init:     proc(data: rawptr, allocator: mem.Allocator) -> (rawptr, Error),
 	maker_make:     proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Image) -> (Image, Error),
 	maker_destroy:  proc(data: rawptr, state: rawptr),
+	// Frees what the maker keeps warm between makes (image_maker_release);
+	// nil when it keeps nothing.
+	maker_release:  proc(data: rawptr, state: rawptr),
 	create_target:  proc(data: rawptr, info: Image_Info) -> (Image, Error),
 	retire_image:   proc(data: rawptr, img: Image),
 	// The point the frames submitted so far finish at (image_reusable).

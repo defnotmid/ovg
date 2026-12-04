@@ -1,5 +1,6 @@
 package ovg
 
+import "base:runtime"
 import "core:log"
 import "core:math"
 import "core:mem"
@@ -3215,4 +3216,31 @@ test_decode_image_on_one_lane :: proc(t: ^testing.T) {
 	testing.expect(t, job.ok)
 	testing.expect_value(t, job.size, [2]u32{1, 1})
 	testing.expect_value(t, job.pixel, [4]u8{10, 20, 30, 255})
+}
+
+// decode_image leaves nothing in the thread's temp allocator: a GIF's
+// index buffer and frame list are oicut's temp scratch.
+@(test)
+test_decode_image_leaves_no_temp :: proc(t: ^testing.T) {
+	// A 2 x 2 GIF: one global colour (red, then black), LZW of four zeros.
+	gif := [?]u8 {
+		'G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0x80, 0, 0,
+		255, 0, 0, 0, 0, 0,
+		0x2c, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+		2, 2, 0x84, 0x51, 0,
+		0x3b,
+	}
+	// The thread's temp block exists before the measure.
+	_ = make([]u8, 1, context.temp_allocator)
+	free_all(context.temp_allocator)
+	arena := &(^runtime.Default_Temp_Allocator)(context.temp_allocator.data).arena
+	used := arena.total_used
+	pixels, w, h, ok := decode_image(gif[:], context.allocator)
+	defer delete(pixels)
+	testing.expect(t, ok)
+	testing.expect_value(t, [2]u32{w, h}, [2]u32{2, 2})
+	if ok {
+		testing.expect_value(t, (^[4]u8)(&pixels[0])^, [4]u8{255, 0, 0, 255})
+	}
+	testing.expect_value(t, arena.total_used, used)
 }

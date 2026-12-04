@@ -1,5 +1,6 @@
 package ovg
 
+import "base:runtime"
 import "core:mem"
 import image "deps:oicut/image"
 import work "deps:oplat/work"
@@ -18,6 +19,9 @@ Bitmap :: struct {
 // call), as the SVG and Lottie parsers that call this do.
 decode_image :: proc(data: []u8, allocator: mem.Allocator, budget: ^Budget = nil) -> (pixels: []u8, width, height: u32, ok: bool) {
 	work.lane_alone()
+	// The decoders' temp scratch (core's PNG, oicut's GIF) goes with the
+	// call.
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(ignore = allocator == context.temp_allocator)
 	info, ierr := image.info(data)
 	if ierr != nil {
 		return
