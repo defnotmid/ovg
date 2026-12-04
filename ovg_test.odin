@@ -411,7 +411,7 @@ test_sw_image_paint :: proc(t: ^testing.T) {
 	defer sw_close(&s)
 	clear_rect(&s.canvas, 0, 0, 32, 32, WHITE)
 	pix := [?]u8{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255}
-	id, err := create_image(&s.canvas, image_source_rgba(pix[:], 2, 2))
+	id, err := renderer_make_image(&s.renderer, image_source_rgba(pix[:], 2, 2))
 	testing.expect_value(t, err, Error.None)
 	p: Path
 	defer path_destroy(&p)
@@ -953,7 +953,7 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	s: Sw
 	sw_open(&s, 32, 32)
 	defer sw_close(&s)
-	img, err := create_image_empty(&s.canvas, 16, 16, .RGBA8, {.Premultiplied})
+	img, err := renderer_create_target(&s.renderer, 16, 16, .RGBA8, {.Premultiplied})
 	testing.expect_value(t, err, Error.None)
 	set_render_target(&s.canvas, img)
 	clear_rect(&s.canvas, 0, 0, 16, 16, BLACK)
@@ -1018,7 +1018,7 @@ test_backdrop_blur_in_render_target :: proc(t: ^testing.T) {
 	sw_open(&s, 32, 32)
 	defer sw_close(&s)
 	c := &s.canvas
-	img, err := create_image_empty(c, 32, 32, .RGBA8, {.Premultiplied})
+	img, err := renderer_create_target(&s.renderer, 32, 32, .RGBA8, {.Premultiplied})
 	testing.expect_value(t, err, Error.None)
 	clear_rect(c, 0, 0, 32, 32, BLACK)
 	set_render_target(c, img)
@@ -1182,8 +1182,8 @@ test_sw_blur :: proc(t: ^testing.T) {
 	src: [W * W * 4]u8
 	c := (16 * W + 16) * 4
 	src[c], src[c + 1], src[c + 2], src[c + 3] = 255, 255, 255, 255
-	src_id, _ := create_image(&s.canvas, image_source_rgba(src[:], W, W), {.Premultiplied})
-	dst_id, _ := create_image_empty(&s.canvas, W, W, .RGBA8, {.Premultiplied})
+	src_id, _ := renderer_make_image(&s.renderer, image_source_rgba(src[:], W, W), {.Premultiplied})
+	dst_id, _ := renderer_create_target(&s.renderer, W, W, .RGBA8, {.Premultiplied})
 	filter_image(&s.canvas, dst_id, Gaussian_Blur{2}, src_id)
 	renderer_flush(&s.renderer, &s.canvas)
 	d_src, _ := renderer_image_pixels(&s.renderer, dst_id)
@@ -1514,7 +1514,7 @@ test_rgba16f_target_levels :: proc(t: ^testing.T) {
 	sw_open(&s, 64, 4)
 	defer sw_close(&s)
 	c := &s.canvas
-	img, err := create_image_empty(c, 64, 4, .RGBA16F, {.Premultiplied})
+	img, err := renderer_create_target(&s.renderer, 64, 4, .RGBA16F, {.Premultiplied})
 	testing.expect_value(t, err, nil)
 	p: Path
 	defer path_destroy(&p)
@@ -1542,7 +1542,7 @@ test_rgba16f_target_levels :: proc(t: ^testing.T) {
 	edge := f32(texels[2 * 64 + 10][3])
 	testing.expectf(t, abs(edge - 0.3 * 0.12) < 0.0005, "edge alpha %v, want %v", edge, 0.3 * 0.12)
 
-	noise, nerr := create_image_empty(c, 64, 4, .RGBA16F, {.Premultiplied})
+	noise, nerr := renderer_create_target(&s.renderer, 64, 4, .RGBA16F, {.Premultiplied})
 	testing.expect_value(t, nerr, nil)
 	turbulence := Turbulence{{{0.05, 0.05}, 2, true, false}, {}, {1, 1}, {0, 0, 64, 4}}
 	filter_image(c, noise, turbulence, layer_turbulence_lattice(&c.build.layers, c, 3))
@@ -1797,14 +1797,17 @@ test_canvas_uses_its_allocator :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&other, context.allocator)
 	defer mem.tracking_allocator_destroy(&other)
 	{
-		// No renderer: its frames are taken and dropped.
+		// Void backend: frames are taken and dropped.
+		vb: Void_Backend
+		r: Renderer
+		renderer_init(&r, void_backend(&vb), mem.tracking_allocator(&own))
 		c: Canvas
-		canvas_init(&c, Target{owner = 1, programs = true}, mem.tracking_allocator(&own))
+		canvas_init(&c, renderer_target(&r), mem.tracking_allocator(&own))
 		rec: Frame
 		red := [4]u8{255, 0, 0, 255}
 		prog, _ := create_program(&c, {cpu = test_program_fill, cpu_user = &red})
-		src, _ := create_image_empty(&c, 4, 4, .RGBA8, {.Premultiplied})
-		dst, _ := create_image_empty(&c, 4, 4, .RGBA8, {.Premultiplied})
+		src, _ := renderer_create_target(&r, 4, 4, .RGBA8, {.Premultiplied})
+		dst, _ := renderer_create_target(&r, 4, 4, .RGBA8, {.Premultiplied})
 		p: Path
 		path_circle(&p, 16, 16, 8)
 		stroke := paint_color(BLACK)
@@ -1824,6 +1827,7 @@ test_canvas_uses_its_allocator :: proc(t: ^testing.T) {
 		path_destroy(&p)
 		frame_destroy(&rec)
 		canvas_destroy(&c)
+		renderer_destroy(&r)
 	}
 	testing.expect_value(t, len(own.allocation_map), 0)
 }
@@ -1930,8 +1934,8 @@ test_morphology_erode_outside_valid :: proc(t: ^testing.T) {
 	for &b in src_px {
 		b = 255
 	}
-	src_id, _ := create_image(c, image_source_rgba(src_px[:], 16, 16), {.Premultiplied})
-	dst_id, _ := create_image_empty(c, 16, 16, .RGBA8, {.Premultiplied})
+	src_id, _ := renderer_make_image(&s.renderer, image_source_rgba(src_px[:], 16, 16), {.Premultiplied})
+	dst_id, _ := renderer_create_target(&s.renderer, 16, 16, .RGBA8, {.Premultiplied})
 	filter_image(c, dst_id, Morphology{radius = {1, 1}, dilate = false, valid = {4, 4, 8, 8}}, src_id)
 	renderer_flush(&s.renderer, c)
 	d_src, _ := renderer_image_pixels(&s.renderer, dst_id)
@@ -1975,10 +1979,9 @@ test_software_pixels_aligned :: proc(t: ^testing.T) {
 		h = {1, 0.5, 0.25, 1}
 	}
 	odd_next(odd)
-	src, _ := create_image_empty(&c, 8, 8, .RGBA16F)
-	update_image(&c, src, {.RGBA16F, slice.to_bytes(half[:]), 8, 8, 0}, 0, 0)
+	src, _ := renderer_make_image(&r, {.RGBA16F, slice.to_bytes(half[:]), 8, 8, 0})
 	odd_next(odd)
-	dst, _ := create_image_empty(&c, 8, 8, .RGBA16F)
+	dst, _ := renderer_create_target(&r, 8, 8, .RGBA16F)
 	filter_image(&c, dst, Gaussian_Blur{sigma = 1}, src)
 	renderer_flush(&r, &c)
 	for id in ([?]Image_Id{src, dst}) {
@@ -2300,8 +2303,8 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 				src_pre[i + 3] = a
 			}
 		}
-		img_pre, _ := create_image(c, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied})
-		img_raw, _ := create_image(c, image_source_rgba(src_raw[:], 16, 16), {})
+		img_pre, _ := renderer_make_image(&s.renderer, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied})
+		img_raw, _ := renderer_make_image(&s.renderer, image_source_rgba(src_raw[:], 16, 16), {})
 
 		for op, k in ([4]Composite_Operation{.Source_Over, .Copy, .Source_In, .Destination_Out}) {
 			save(c)
@@ -2321,8 +2324,8 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 		// (anti-aliased) edges on whole pixels, each with and without the
 		// others, under the four blits' operations, over a translucent ground.
 		clear_rect(c, 0, 64, W, 64, rgba(200, 40, 90, 140))
-		img_raw_flip, _ := create_image(c, image_source_rgba(src_raw[:], 16, 16))
-		img_pre_flip, _ := create_image(c, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied})
+		img_raw_flip, _ := renderer_make_image(&s.renderer, image_source_rgba(src_raw[:], 16, 16))
+		img_pre_flip, _ := renderer_make_image(&s.renderer, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied})
 		for op, k in ([4]Composite_Operation{.Source_Over, .Copy, .Source_In, .Destination_Out}) {
 			for img, j in ([3]Image_Id{img_raw, img_raw_flip, img_pre_flip}) {
 				save(c)
@@ -2467,7 +2470,7 @@ test_sw_blit_straight_flipped :: proc(t: ^testing.T) {
 			src[i + 3] = u8(30 + 37 * y + 3 * x)
 		}
 	}
-	img, _ := create_image(c, image_source_rgba(src[:], IW, IH))
+	img, _ := renderer_make_image(&s.renderer, image_source_rgba(src[:], IW, IH))
 	ground := [4]f32{30, 90, 160, 255}
 	clear_rect(c, 0, 0, W, H, rgb(30, 90, 160))
 	p: Path
@@ -2517,7 +2520,7 @@ test_sw_image_mipmaps :: proc(t: ^testing.T) {
 		sw_open(&s, 16, 16)
 		defer sw_close(&s)
 		c := &s.canvas
-		id, err := create_image(c, image_source_rgba(pix, N, N), flags)
+		id, err := renderer_make_image(&s.renderer, image_source_rgba(pix, N, N), flags)
 		testing.expect_value(t, err, nil)
 		p: Path
 		defer path_destroy(&p)
@@ -2564,16 +2567,6 @@ test_sw_image_mipmaps :: proc(t: ^testing.T) {
 	// (0 + 100 + 0.5 * 200) / 2.5 = 80; (0.5 * 200 + 50 + 250) / 2.5 = 160.
 	testing.expect_value(t, [2]u8{g[5], g[6]}, [2]u8{80, 160})
 	testing.expect_value(t, image_level_count(odd), 3)
-
-	// Levels come from the whole image: a partial update is refused, a
-	// whole one taken.
-	s: Sw
-	sw_open(&s, 4, 4)
-	defer sw_close(&s)
-	id, err := create_image(&s.canvas, image_source_rgba(pix[:4 * 4 * 4], 4, 4), {.Generate_Mipmaps})
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, update_image(&s.canvas, id, image_source_rgba(pix[:2 * 2 * 4], 2, 2), 1, 1), Error.Unsupported_Operation)
-	testing.expect_value(t, update_image(&s.canvas, id, image_source_rgba(pix[:4 * 4 * 4], 4, 4), 0, 0), nil)
 }
 
 // The layer pool keeps images two frames: a layer that moves and resizes

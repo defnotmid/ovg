@@ -42,51 +42,37 @@ Renderer :: struct {
 	clip:        vg.Path,
 	// Per document id: the override index, or -1.
 	override_of: [dynamic]i32,
-	// Canvas images of the bound document's bitmaps, one per bitmap.
+	// Device images of the bound document's bitmaps, one per bitmap.
 	images:      [dynamic]vg.Image_Id,
 	// The limits the last `draw` reached.
 	limited:     bit_set[vg.Limit],
 }
 
-// The keys of shared bitmaps (renderer_bind with `shared`): the top bit
-// set, apart from a caller's own keys (counters), then the document's
-// serial and the bitmap's index. Lottie's set the next bit too.
-SVG_BITMAP_KEYS :: u64(1) << 63
-
-// Makes the canvas images of `doc`'s bitmaps for drawing it on `c`,
-// releasing those of the document bound before. They are the canvas's own
-// images, which renderer_unbind frees, unless `shared`: then they are keyed
-// images (vg.create_image_shared) that every canvas of a vg.Renderer
-// naming the document shares, one backing each, freed with that renderer
-// (vg.renderer_destroy). Share only where the document lives as long as
-// the renderer (one renderer per render, its documents loaded first): a
-// backend that reads images from memory draws the document's own pixels.
-renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document, shared := false) {
-	renderer_unbind(r, c)
+// Publishes device images of `doc`'s bitmaps onto `vr`, releasing any
+// previously bound document's images.
+renderer_bind :: proc(r: ^Renderer, vr: ^vg.Renderer, doc: ^Document) {
+	renderer_unbind(r, vr)
 	resize(&r.images, len(doc.bitmaps))
 	for &b, i in doc.bitmaps {
 		src := vg.image_source_rgba(b.pixels, b.width, b.height)
-		if !shared {
-			r.images[i], _ = vg.create_image(c, src)
-			continue
-		}
-		key := SVG_BITMAP_KEYS | doc.serial << 24 | u64(i)
-		r.images[i], _ = vg.create_image_shared(c, src, key, stable = true)
+		r.images[i], _ = vg.renderer_make_image(vr, src)
 	}
 }
 
 // Releases the bound document's images (before destroying the document).
-renderer_unbind :: proc(r: ^Renderer, c: ^vg.Canvas) {
-	for id in r.images {
-		if vg.image_id_valid(id) {
-			vg.delete_image(c, id)
+renderer_unbind :: proc(r: ^Renderer, vr: ^vg.Renderer) {
+	if vr != nil {
+		for id in r.images {
+			if vg.image_id_valid(id) {
+				vg.image_destroy(vr, id)
+			}
 		}
 	}
 	clear(&r.images)
 }
 
-renderer_destroy :: proc(r: ^Renderer, c: ^vg.Canvas) {
-	renderer_unbind(r, c)
+renderer_destroy :: proc(r: ^Renderer, vr: ^vg.Renderer) {
+	renderer_unbind(r, vr)
 	vg.path_destroy(&r.path)
 	vg.path_destroy(&r.clip)
 	delete(r.override_of)

@@ -36,17 +36,19 @@ Result :: struct {
 	commands:    int,
 	command_kib: f64,
 	shapes:      int,
-	image_ops:   int, // image allocations, uploads and frees handed to the backend
+	image_ops:   int, // per-frame image targets and uploads handed to the backend
 }
 
 Bench :: struct {
-	frames:  int,
-	canvas:  vg.Canvas,
+	frames:   int,
+	void_be:  vg.Void_Backend,
+	renderer: vg.Renderer,
+	canvas:   vg.Canvas,
 	// The glyph outlines' scratch path.
-	scratch: vg.Path,
-	frame:   vg.Frame,
-	fonts:   vg.Font_Collection,
-	results: [dynamic]Result,
+	scratch:  vg.Path,
+	frame:    vg.Frame,
+	fonts:    vg.Font_Collection,
+	results:  [dynamic]Result,
 }
 
 // The state a workload draws with; `draw` records frame `i`.
@@ -72,8 +74,9 @@ main :: proc() {
 			os.exit(2)
 		}
 	}
-	// No renderer: frames are taken and dropped (record cost only).
-	vg.canvas_init(&b.canvas, vg.Target{owner = 1})
+	// No GPU/SW work: frames are taken and dropped (record cost only).
+	vg.renderer_init(&b.renderer, vg.void_backend(&b.void_be))
+	vg.canvas_init(&b.canvas, vg.renderer_target(&b.renderer))
 	vg.path_init(&b.scratch)
 	vg.font_collection_init(&b.fonts)
 
@@ -105,7 +108,7 @@ main :: proc() {
 		parse := f(r.parse_ms, 2) if r.parse_ms > 0 else "-"
 		fmt.printfln("%-14s %9s %9s %9s %9s %9s %9s %9s %9s %8s %8s", r.name, parse, f(r.frame_ms, 3), f(r.allocs), f(r.alloc_kib), f(r.temp_allocs), f(r.temp_kib), fmt.tprint(r.commands), f(r.command_kib), fmt.tprint(r.shapes), fmt.tprint(r.image_ops))
 	}
-	fmt.printfln("\nallocs / KiB: heap allocations per warm frame; temp: context.temp_allocator's; img ops: the last frame's image work for the backend (uploads). Command size: %d bytes.", size_of(vg.Command))
+	fmt.printfln("\nallocs / KiB: heap allocations per warm frame; temp: context.temp_allocator's; img ops: the last frame's per-frame targets and uploads. Command size: %d bytes.", size_of(vg.Command))
 }
 
 run :: proc(b: ^Bench, w: ^Workload) {
@@ -151,7 +154,7 @@ run :: proc(b: ^Bench, w: ^Workload) {
 	r.commands = len(b.frame.commands)
 	r.command_kib = f64(len(b.frame.commands) * size_of(vg.Command)) / 1024
 	r.shapes = len(b.frame.shapes)
-	r.image_ops = len(b.frame.image_ops)
+	r.image_ops = len(b.frame.frame_images)
 	append(&b.results, r)
 }
 
@@ -189,7 +192,7 @@ svg_scene_open :: proc(b: ^Bench, markup: string) -> Svg_Work {
 	}
 	w.doc = doc
 	svg.layout(&w.doc, &b.fonts, &w.text)
-	svg.renderer_bind(&w.renderer, &b.canvas, &w.doc)
+	svg.renderer_bind(&w.renderer, &b.renderer, &w.doc)
 	return w
 }
 
@@ -292,7 +295,7 @@ lottie_open :: proc(b: ^Bench, json: string) -> Lottie_Work {
 		os.exit(1)
 	}
 	w.doc = doc
-	lottie.renderer_bind(&w.renderer, &b.canvas, &w.doc)
+	lottie.renderer_bind(&w.renderer, &b.renderer, &w.doc)
 	return w
 }
 

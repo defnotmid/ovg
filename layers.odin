@@ -34,9 +34,9 @@ import "core:slice"
 // freed. Commands run in order when the frame renders, so a layer released
 // mid-frame can be reused by later commands of the same frame. Layers, tiles
 // and offscreen images are cleared as they become targets and hold nothing
-// from one frame to the next, so they are `.Transient`; uploads (filled
-// before the frame's commands run) and turbulence lattices (kept across
-// frames) are not.
+// frame to the next, so they are allocated as per-frame targets; uploads
+// (gradient ramps and turbulence lattices, filled before commands run) are
+// per-frame uploads.
 //
 // With motion blur (canvas_motion_blur) a layer's content keeps a velocity
 // twin as the target it composites onto does, and the pop composites the

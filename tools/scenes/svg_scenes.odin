@@ -48,7 +48,7 @@ scene_svg :: proc(c: ^vg.Canvas, r: ^Resources) {
 	if !r.svg_ready {
 		r.svg_doc, _ = svg.parse(transmute([]u8)string(SVG_SCENE), {fonts = &r.svg_fonts})
 		svg.layout(&r.svg_doc, &r.svg_fonts, &r.svg_text)
-		svg.renderer_bind(&r.svg_r, c, &r.svg_doc)
+		svg.renderer_bind(&r.svg_r, r.vr, &r.svg_doc)
 		r.svg_ready = true
 	}
 	svg.draw(c, &r.svg_r, &r.svg_doc, &r.svg_text, vg.TRANSFORM_IDENTITY, svg_overrides[:])

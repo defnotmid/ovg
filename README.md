@@ -163,16 +163,19 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
   from by nothing): `vg.renderer_screenshot` after such a frame is
   `Unsupported_Operation`, and a caller whose texture can be read uses
   `vgg.read_texture`.
-- `update_image` stages the texels in the current slot when its frame's
-  work is applied; they are copied at the next frame's head, or before a
-  `renderer_read_image` or screenshot, so a read right after an update
-  sees it. New images are cleared there too, so a
-  partly updated image samples transparent texels where it was never
-  written.
+- `Image_Maker` (`make_image`, initialized on any thread via `image_maker_init`)
+  stages texels into the maker's own staging slab and copies them on the
+  maker's `gpu.Recorder`, building mip levels with `image_levels_build_from_src`.
+  With `reuse` of matching size, format, and mip count, `make_image` waits on
+  `reuse.ready` and uploads in place into the existing texture without
+  allocating. When any worker-uploaded device image is published or replaced,
+  the next frame emits one frame-head upload barrier making all published
+  uploads visible to draws.
 - Gray8 images are stored as R8, Gray16 as R16, RGBA16F as
   `RGBA16_Float`. An image with `Generate_Mipmaps` gets a texture of that
   many levels, uploaded from the same CPU builder as the software
-  backend's (`image_levels_build`), and samplers blend between levels.
+  backend's (`image_levels_build_from_src`), and draws pick nearest/linear/area
+  sampling and repeat/clamp wrap per draw or program channel.
 - Shapes a caller keeps (`Shape`, found by its id) upload once into the
   backend's shape store, a GPU-only slab, and are drawn from it every
   frame; a frame's new words (new shapes, paths filled this frame, group
@@ -189,21 +192,17 @@ shot, _ := vg.renderer_screenshot(&r)   // RGBA8, top-down
   (quads, filters, shapes, box shapes, groups, groups of markers, and
   motion blur's composite and resolve) and second target (a velocity
   twin's, or the resolve's nearness). There is no depth or stencil buffer.
-  Filter intermediates and velocity twins are kept per image shape and
-  released after 2 frames unused.
-- `vgg.image_texture(&r, id)` is the `gpu.Texture` behind an image of
-  renderer `r`, ready for the host's own work once ovg has recorded a
-  frame or a read since the image was made (gpu/ initialises each texture
-  it makes, `gpu.texture_init`, right before its first use: an image's
-  first clear or upload at the next frame's head);
-  `vgg.borrow_texture(&r, key, texture, info)` binds a
-  texture the caller keeps (and initialises) under a key, which a canvas draws through an
-  empty keyed image of that key and info (`vg.create_image_shared_empty`)
-  and the renderer follows when bound again; `vgg.velocity_textures` is
-  motion blur's velocity and nearness, written
-  at `Color_Output` (a reader follows a barrier from it). Textures and slabs
-  the backend lets go of wait for its frames and for the device's newest
-  submit when let go of, so a device shared between threads needs no table.
+  Filter intermediates, per-frame targets, per-frame uploads, and velocity
+  twins are kept in pooled GPU textures and released after 2 frames unused.
+- `vgg.wrap_texture(tex, info)` wraps a caller-owned `gpu.Texture` (which
+  the caller initialises and destroys) as a `Device_Image` to publish with
+  `vg.image_publish` or swap with `vg.image_replace`.
+  `vgg.image_store_texture(&r.images, id)` returns the `gpu.Texture` behind
+  an image inside `run_external`; `vgg.velocity_textures` returns motion
+  blur's velocity and nearness, written at `Color_Output` (a reader follows
+  a barrier from it). Retired textures and slabs sit on a single `retired`
+  list swept at frame start and inside `vg.image_destroy` once their GPU
+  timeline point completes.
 - Custom programs take a fragment shader compiled by oksl, in oplat's
   layout (`Program_Desc.spirv`, `msl`; program.odin), drawn with the
   backend's own vertex shader. A `run_external` callback gets the frame's
@@ -240,19 +239,24 @@ without a GPU.
 ### Renderers and canvases
 
 A canvas records; a renderer draws. Drawing on a canvas never touches a
-backend: its image and program work (creations, uploads, deletions) is
-logged into its frame with the draws, so a canvas can record on any thread.
-A `Renderer` lives on the backend's thread, holds the backings of every
-image and program its canvases name, and draws their frames through a
-`vg.Backend` the caller made and still owns:
+backend: per-frame targets and per-frame uploads live on the `Frame`
+itself (`frame_images`, `frame_pixels`), and only custom program creations
+and deletions are logged into `program_ops`. Retained images are created
+and uploaded directly on the backend as `Device_Image`s (on any thread via
+`Image_Maker`, or on the render thread via `renderer_make_image` /
+`renderer_create_target`) and published onto a `Renderer`:
 
 ```odin
 r: vg.Renderer
 vg.renderer_init(&r, vgg.backend(&g))   // on the backend's thread
-t := vg.renderer_target(&r)             // a new owner for each canvas
+
+m: vg.Image_Maker
+vg.image_maker_init(&m, &r)             // on any worker or render thread
+dev, _ := vg.make_image(&m, src)        // CPU copy/mips + GPU upload off render thread
+img := vg.image_publish(&r, dev)        // O(1) slot publish on the render thread
 
 c: vg.Canvas
-vg.canvas_init(&c, t)                   // on any thread
+vg.canvas_init(&c, vg.renderer_target(&r))  // on any thread
 // ... draw on c ...
 f: vg.Frame
 vg.canvas_take(&c, &f)                  // the frame moves into f
@@ -261,56 +265,38 @@ vg.renderer_render(&r, &f)              // back on the backend's thread:
                                         // renderer_apply, then renderer_draw
 ```
 
+- `Image_Id` is a plain value carrying both its slot key and its
+  `Image_Info` (`width`, `height`, `format`, `flags`), so canvases read
+  `image_info(id)` without touching `Renderer`. If an `Image_Id` is replaced
+  with a different size or format (`image_replace`), frames recorded
+  against the previous handle carry the old `Image_Info` and skip drawing
+  that image cleanly.
 - `renderer_flush(&r, &c)` renders a canvas's frame where it stands, from
   the canvas's own arrays, for a caller that renders at once. `canvas_take`
   swaps the arrays instead, so both keep their capacity. One canvas's
   frames render in the order taken; several canvases may feed one
   renderer, and several renderers may share a backend on its thread.
-- `renderer_apply` makes the frame's images and programs and
-  `renderer_draw` draws it, so a frame applied once can be drawn again, and
-  the render thread can write between them what a recording only names
-  (`renderer_update_image`: decoded video, copied before it returns).
-  Creations the backend couldn't make come back as the first error and,
-  given a `^[dynamic]Render_Failure`, one entry each; such an id draws
-  nothing.
-- An image id carries its canvas's owner and slot (8 bytes); a canvas keeps
-  fewer than 65,536 images alive, and a renderer hands out at most 65,535
-  owners, never reused, so a dead canvas's ids name nothing later.
-  `renderer_release_canvas(&r, t.owner)` frees what a canvas made and
-  didn't delete; `renderer_destroy` frees everything.
-- `create_image_shared(c, src, key, stable)` names a keyed image: one
-  backing per key in the renderer, made by the first frame that names it
-  (a `stable` source is borrowed on the software backend, copied
-  otherwise; `create_image_shared_empty` makes it empty, for what the
-  render writes). Each canvas samples it by its own flags. Deleting a keyed
-  id drops only that canvas's name for it; `renderer_release(&r, key)`
-  frees the backing at once, when no frame still to render names it. A key
-  named at another size or format fails; a keyed id can't be reallocated.
-- `create_program_shared(c, desc, key)` does the same for programs: one
-  backend program per key, made by the first frame naming it and kept for
-  the renderer's life, so the first registration's code and `cpu_user`
-  stay (for programs whose CPU side lives as long as the renderer).
-- A canvas's non-stable uploads (`create_image`, `update_image`) are copied
-  into its frame and uploaded from there when it renders, so a frame's
-  uploads are held twice until it draws, and the frame keeps that much
-  capacity for the canvas's life. A direct caller makes such an image with
-  `renderer_create_image(&r, &c, src, flags)` on the render thread
-  instead: created on the canvas, made by the renderer at once and
-  written once, the frame holding none of it. `renderer_apply_canvas(&r,
-  &c)`, which it calls, applies a canvas's logged work early: then an
-  image can be written in place through `renderer_image_pixels` on the
-  software backend (whole images, outside `Generate_Mipmaps`, whose levels
-  an update builds), and its texture or a failed creation is known before
-  the frame draws. Deletes apply with the next work too, so a caller that frees a
-  page's images after its render applies again to let them go then.
+- `image_replace(&r, id, new_dev)` swaps a published image's backing on
+  the render thread for video or dynamic textures and returns the
+  updated `Image_Id` plus the previous `Device_Image` stamped with
+  `ready` so a worker can wait on it and pass it as `reuse` to
+  `make_image` (cycling a small ring of reusable backings).
+- `image_destroy(&r, id_or_dev)` destroys either a published `Image_Id` or
+  an unpublished/retired `Device_Image` on the render thread, retiring GPU
+  textures on the device timeline. `renderer_destroy(&r)` frees everything.
+- `renderer_apply` applies the frame's program work (`program_ops`) and
+  `renderer_draw` draws it; `renderer_apply_canvas(&r, &c)` applies a direct
+  canvas's logged program work ahead of drawing. `create_program_shared(c,
+  desc, key)` shares one backend program per key for the renderer's life.
+- `renderer_release_canvas(&r, t.owner)` frees programs a canvas made and
+  didn't delete (`renderer_target` owners are never reused).
 - `renderer_screenshot`, `renderer_read_image` (texels as stored, RGBA16F
   four f16 a pixel) and, on the software backend, `renderer_image_pixels`
   read what the last frame drew.
-- `vgsvg.renderer_bind` and `vglottie.renderer_bind` make a document's
-  bitmaps plain images of the canvas, which `renderer_unbind` frees; with
-  `shared = true` they are keyed by the document's serial, shared by every
-  canvas of the renderer and freed with it, for a document that lives as
-  long as its renderer.
+- `vgsvg.renderer_bind(&sr, &r, &doc)` and
+  `vglottie.renderer_bind(&lr, &r, &doc)` publish a document's bitmaps as
+  device images on `vg.Renderer`, released by `renderer_unbind` /
+  `renderer_destroy`.
 
 The pixels are the same as rendering at once (`renderer_test.odin`).
 
@@ -803,17 +789,17 @@ vg.fill_path(&c, &p, vg.paint_image(target, x, y, w, h, 0))  // target flagged P
   channels are its push block: a pointer to the uniform block (Odin's struct
   layout), then each channel's texture and sampler handles. It reads uv
   (0..1 from the top-left) at location 0. Sampler filtering and wrap
-  follow each channel image's `Nearest` / `Repeat_X` / `Repeat_Y` flags.
+  follow each channel's `channel_sampling` and `channel_repeat`.
 - `renderer_read_image` copies an image's texels back as stored (RGBA16F:
-  four f16 per pixel), as of the last frame drawn; `update_image` takes the
-  same layout.
+  four f16 per pixel), as of the last frame drawn.
 - Software: calls `cpu(user, uniforms, w, h, out, stride, format, sampler)`
   (`out` holds `format` texels: RGBA8, or RGBA16F as `[4]f16`).
   `sampler.images` holds the channel images as oksl's bound images
-  (`oksl.Channel_Image`): nearest or linear, clamp or repeat by each image's
-  flags as the GPU's samplers are, texels as stored, an unbound channel's
-  entry empty (oksl reads a transparent black texel there); each image's
-  size is its own (GLSL `textureSize`). An oksl CPU program, compiled as
+  (`oksl.Channel_Image`): nearest or linear, clamp or repeat by the
+  run's channel settings as the GPU's samplers are, texels as stored, an
+  unbound channel's entry empty (oksl reads a transparent black texel
+  there); each image's size is its own (GLSL `textureSize`). An oksl CPU
+  program, compiled as
   for the GPU, runs as `push, opts := oksl.fixed_push(&fp,
   module, uniforms, sampler.images[:])` then `oksl.run(..., push, ...,
   opts)` (`tools/scenes`' `program_cpu`). It may split the image across
@@ -1257,7 +1243,6 @@ every part follows:
 - `clear_rect` clears only its rectangle (∩ scissor) with premultiplied color.
 - Second blur pass reads the intermediate as premultiplied (straight-alpha
   sources were premultiplied twice).
-- `realloc_image` frees the old backend image.
 - Gradient ramps pad past the last stop.
 - Paths are plain data, read-only while drawn: a `Path` is ocurves'
   contour table (every contour's points, each segment's kind, a row per

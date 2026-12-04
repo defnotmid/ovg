@@ -71,9 +71,9 @@ test_program_channel_sizes :: proc(t: ^testing.T) {
 	set_size(&c, 4, 4)
 	sizes: [PROGRAM_MAX_CHANNELS][2]int
 	prog, _ := create_program(&c, {num_samplers = 2, cpu = test_program_sizes, cpu_user = &sizes})
-	wide, _ := create_image_empty(&c, 3, 2, .RGBA8, {.Premultiplied})
-	tall, _ := create_image_empty(&c, 1, 5, .RGBA16F)
-	dst, _ := create_image_empty(&c, 2, 2, .RGBA8, {.Premultiplied})
+	wide, _ := renderer_create_target(&r, 3, 2, .RGBA8, {.Premultiplied})
+	tall, _ := renderer_create_target(&r, 1, 5, .RGBA16F)
+	dst, _ := renderer_create_target(&r, 2, 2, .RGBA8, {.Premultiplied})
 	run_program(&c, prog, dst, nil, {wide, {}, tall})
 	renderer_flush(&r, &c)
 	testing.expect_value(t, sizes, [PROGRAM_MAX_CHANNELS][2]int{{3, 2}, {}, {1, 5}, {}})
@@ -96,8 +96,8 @@ test_run_program_software :: proc(t: ^testing.T) {
 	prog, err := create_program(&c, {uniform_size = 16, num_samplers = 1, cpu = test_program_cpu, cpu_user = &marker})
 	testing.expect_value(t, err, Error.None)
 	green := [4]u8{0, 200, 0, 255}
-	src, _ := create_image(&c, image_source_rgba(green[:], 1, 1))
-	dst, _ := create_image_empty(&c, 2, 2, .RGBA8, {.Premultiplied})
+	src, _ := renderer_make_image(&r, image_source_rgba(green[:], 1, 1))
+	dst, _ := renderer_create_target(&r, 2, 2, .RGBA8, {.Premultiplied})
 
 	block := [4]f32{0.5, 0, 0, 0}
 	testing.expect_value(t, run_program(&c, prog, dst, mem.ptr_to_bytes(&block), {src}), Error.None)
@@ -120,8 +120,8 @@ test_run_program_software :: proc(t: ^testing.T) {
 
 	// Half-float targets keep values above 1, and read back as stored;
 	// sampled as a channel they come back unclamped.
-	hdr, _ := create_image_empty(&c, 2, 2, .RGBA16F)
-	hdr2, _ := create_image_empty(&c, 2, 2, .RGBA16F)
+	hdr, _ := renderer_create_target(&r, 2, 2, .RGBA16F)
+	hdr2, _ := renderer_create_target(&r, 2, 2, .RGBA16F)
 	block[0] = 3
 	testing.expect_value(t, run_program(&c, prog, hdr, mem.ptr_to_bytes(&block), {src}), Error.None)
 	testing.expect_value(t, run_program(&c, prog, hdr2, mem.ptr_to_bytes(&block), {hdr}), Error.None)
@@ -198,7 +198,7 @@ test_program_taken :: proc(t: ^testing.T) {
 	red, green := [4]u8{255, 0, 0, 255}, [4]u8{0, 255, 0, 255}
 	a, _ := create_program(&rc, {cpu = test_program_fill, cpu_user = &red})
 	g, _ := create_program(&rc, {cpu = test_program_fill, cpu_user = &green})
-	dst, _ := create_image_empty(&rc, 2, 2, .RGBA8, {.Premultiplied})
+	dst, _ := renderer_create_target(&r, 2, 2, .RGBA8, {.Premultiplied})
 	run_program(&rc, g, dst, nil)
 	canvas_take(&rc, &rec)
 	renderer_apply(&r, &rec)
@@ -254,10 +254,10 @@ test_run_external :: proc(t: ^testing.T) {
 	software_backend_init(&b)
 	defer software_backend_destroy(&b)
 	red, blue := [4]u8{255, 0, 0, 255}, [4]u8{0, 0, 255, 255}
-	record :: proc(c: ^Canvas, probe: ^External_Probe, red: ^[4]u8) {
+	record :: proc(r: ^Renderer, c: ^Canvas, probe: ^External_Probe, red: ^[4]u8) {
 		set_size(c, 4, 4)
 		fill, _ := create_program(c, {cpu = test_program_fill, cpu_user = red})
-		probe.image, _ = create_image_empty(c, 2, 2, .RGBA8, {.Premultiplied})
+		probe.image, _ = renderer_create_target(r, 2, 2, .RGBA8, {.Premultiplied})
 		run_program(c, fill, probe.image, nil)
 		run_external(c, test_external_probe, probe)
 		p: Path
@@ -273,7 +273,7 @@ test_run_external :: proc(t: ^testing.T) {
 	canvas_init(&c, renderer_target(&r))
 	defer canvas_destroy(&c)
 	live := External_Probe{gpu = &b}
-	record(&c, &live, &red)
+	record(&r, &c, &live, &red)
 	renderer_flush(&r, &c)
 	testing.expect_value(t, live.calls, 1)
 	testing.expect_value(t, live.seen, red)
@@ -288,7 +288,7 @@ test_run_external :: proc(t: ^testing.T) {
 	rec: Frame
 	defer frame_destroy(&rec)
 	played: External_Probe
-	record(&rc, &played, &red)
+	record(&r, &rc, &played, &red)
 	canvas_take(&rc, &rec)
 	renderer_apply(&r, &rec)
 	for i in 1 ..= 2 {

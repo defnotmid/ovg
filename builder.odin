@@ -1164,7 +1164,7 @@ b_format :: proc(c: ^Canvas) -> Pixel_Format {
 
 layer_image_begin :: proc(c: ^Canvas, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
 	assert(format == .RGBA8 || format == .RGBA16F, "an offscreen image is RGBA8 or RGBA16F")
-	id, row := b_frame_image(c, w, h, format, {.Premultiplied, .Transient})
+	id, row := b_frame_image(c, w, h, format, {.Premultiplied})
 	b_bracket_begin(c, row, .Bracket, format, {w, h})
 	return id
 }
@@ -1213,7 +1213,7 @@ pattern_begin :: proc(c: ^Canvas, cell_to_user: Transform2D, step: Vec2, clip: R
 	plan := pattern_tile_plan(t, 1, abs_step, {clip.x, clip.y}, {clip.w, clip.h}, dev_reach, true)
 	to_image, _ := pattern_tile_transforms(plan, t, {clip.x, clip.y})
 	format := b_format(c)
-	id, row := b_frame_image(c, plan.size.x, plan.size.y, format, {.Premultiplied, .Transient})
+	id, row := b_frame_image(c, plan.size.x, plan.size.y, format, {.Premultiplied})
 	b_bracket_begin(c, row, .Bracket, format, plan.size)
 	save(c)
 	reset_transform(c)

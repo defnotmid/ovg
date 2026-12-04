@@ -1019,24 +1019,18 @@ run_program :: proc(rec: ^Recording, row: Row) {
 @(private = "file")
 lookup_image :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> (Image, bool) {
 	entry, ok := vg.image_store_get(images, id)
-	if !ok {
+	if !ok || entry.image.handle == 0 {
 		return {}, false
 	}
-	if entry.image.handle != 0 {
-		return {
-			texture  = gpu.Texture(entry.image.handle),
-			format   = texture_format(entry.info.format),
-			width    = entry.info.width,
-			height   = entry.info.height,
-			flags    = entry.info.flags,
-			levels   = u32(vg.image_level_count(entry.info)),
-			borrowed = entry.image.user != nil,
-		}, true
-	}
-	if entry.image.user != nil {
-		return (^Image)(entry.image.user)^, true
-	}
-	return {}, false
+	return {
+		texture  = gpu.Texture(entry.image.handle),
+		format   = texture_format(entry.info.format),
+		width    = entry.info.width,
+		height   = entry.info.height,
+		flags    = entry.info.flags,
+		levels   = u32(vg.image_level_count(entry.info)),
+		borrowed = entry.image.user != nil,
+	}, true
 }
 
 // The pipeline drawing program `p` into `format`; opaque runs keep the

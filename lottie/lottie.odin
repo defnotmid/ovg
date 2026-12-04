@@ -7,7 +7,6 @@ import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
-import "core:sync"
 
 import vg ".."
 
@@ -439,9 +438,6 @@ Marker :: struct {
 
 Document :: struct {
 	width, height: f32,
-	// Taken from a counter when parsed, never again in the process: what
-	// shared image assets are keyed by (renderer_bind with `shared`).
-	serial:        u64,
 	// Frames per second; the animation runs from `in_frame` to `out_frame`.
 	fps:           f32,
 	in_frame:      f32,
@@ -554,13 +550,9 @@ duration :: proc "contextless" (doc: ^Document) -> f32 {
 	return (doc.out_frame - doc.in_frame) / doc.fps if doc.fps > 0 else 0
 }
 
-@(private)
-document_serials: u64
-
 parse :: proc(data: []u8, opts: Parse_Options = {}, allocator := context.allocator) -> (doc: Document, err: Error) {
 	context.allocator = allocator
 	doc.allocator = allocator
-	doc.serial = sync.atomic_add(&document_serials, 1) + 1
 	doc.arena = new(virtual.Arena)
 	if virtual.arena_init_growing(doc.arena) != nil {
 		free(doc.arena)

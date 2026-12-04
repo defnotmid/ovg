@@ -65,7 +65,7 @@ Renderer :: struct {
 	values:   [dynamic]f32,
 	stops:    [dynamic]vg.Gradient_Stop,
 	dashes:   [dynamic]f32,
-	// Canvas images of the bound document's bitmaps (renderer_bind).
+	// Device images of the bound document's bitmaps (renderer_bind).
 	images:   [dynamic]vg.Image_Id,
 	// Per document layer: the override index, or -1.
 	override_of: [dynamic]i32,
@@ -81,7 +81,7 @@ Renderer :: struct {
 	text:        Text_Scratch,
 }
 
-renderer_destroy :: proc(r: ^Renderer, c: ^vg.Canvas) {
+renderer_destroy :: proc(r: ^Renderer, vr: ^vg.Renderer) {
 	vg.path_destroy(&r.path)
 	cv.contours_destroy(&r.geo)
 	cv.contours_destroy(&r.merge_in)
@@ -100,44 +100,30 @@ renderer_destroy :: proc(r: ^Renderer, c: ^vg.Canvas) {
 	delete(r.shapes)
 	delete(r.shaped)
 	vg.shape_scratch_destroy(&r.scratch)
-	renderer_unbind(r, c)
+	renderer_unbind(r, vr)
 	delete(r.images)
 	r^ = {}
 }
 
-// The keys of shared image assets (renderer_bind with `shared`): the top
-// two bits set, apart from a caller's own keys and SVG's, then the
-// document's serial and the asset's index.
-LOTTIE_BITMAP_KEYS :: u64(3) << 62
-
-// Makes the canvas images of `doc`'s image assets for drawing it on `c`,
-// releasing those of the document bound before and the shapes its paints
-// kept (render the frames that drew them first). A host drawing several
-// documents keeps a renderer for each. The images are the canvas's own,
-// which renderer_unbind frees, unless `shared`: then they are keyed images
-// (vg.create_image_shared) every canvas of a vg.Renderer naming the
-// document shares, freed with that renderer (vg.renderer_destroy). Share
-// only where the document lives as long as the renderer: a backend that
-// reads images from memory draws the document's own pixels.
-renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document, shared := false) {
-	renderer_unbind(r, c)
+// Publishes device images of `doc`'s image assets onto `vr`, releasing
+// those of the document bound before and the shapes its paints kept.
+renderer_bind :: proc(r: ^Renderer, vr: ^vg.Renderer, doc: ^Document) {
+	renderer_unbind(r, vr)
 	drop_shapes(r)
 	resize(&r.images, len(doc.bitmaps))
 	for &b, i in doc.bitmaps {
 		src := vg.image_source_rgba(b.pixels, b.width, b.height)
-		if shared {
-			r.images[i], _ = vg.create_image_shared(c, src, LOTTIE_BITMAP_KEYS | doc.serial << 24 | u64(i), stable = true)
-		} else {
-			r.images[i], _ = vg.create_image(c, src)
-		}
+		r.images[i], _ = vg.renderer_make_image(vr, src)
 	}
 }
 
 // Releases the bound document's images (before destroying the document).
-renderer_unbind :: proc(r: ^Renderer, c: ^vg.Canvas) {
-	for id in r.images {
-		if vg.image_id_valid(id) {
-			vg.delete_image(c, id)
+renderer_unbind :: proc(r: ^Renderer, vr: ^vg.Renderer) {
+	if vr != nil {
+		for id in r.images {
+			if vg.image_id_valid(id) {
+				vg.image_destroy(vr, id)
+			}
 		}
 	}
 	clear(&r.images)

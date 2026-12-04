@@ -130,7 +130,7 @@ main :: proc() {
 	vg.canvas_init(&c, vg.renderer_target(&vr))
 	defer vg.canvas_destroy(&c)
 	r: svg.Renderer
-	defer svg.renderer_destroy(&r, &c)
+	defer svg.renderer_destroy(&r, &vr)
 
 	results := make([dynamic]Result)
 	root := ""
@@ -247,7 +247,7 @@ run_one :: proc(svg_path: string, vr: ^vg.Renderer, c: ^vg.Canvas, sw: ^vg.Softw
 	text: svg.Layout
 	svg.layout(&doc, fonts, &text)
 	defer svg.layout_destroy(&text)
-	svg.renderer_bind(r, c, &doc)
+	svg.renderer_bind(r, vr, &doc)
 
 	vg.set_size(c, w, h)
 	vg.reset(c)
@@ -256,7 +256,7 @@ run_one :: proc(svg_path: string, vr: ^vg.Renderer, c: ^vg.Canvas, sw: ^vg.Softw
 		svg.draw(c, r, &doc, &text, vg.transform_scaling(f32(w) / doc.width, f32(h) / doc.height))
 	}
 	vg.renderer_flush(vr, c)
-	svg.renderer_unbind(r, c)
+	svg.renderer_unbind(r, vr)
 	px := sw.pixels
 	refpx := ref[:w * h * 4]
 	off := 0
@@ -337,8 +337,8 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	vg.canvas_init(&rc, vg.renderer_target(&vr))
 	defer vg.canvas_destroy(&rc)
 	rr: svg.Renderer
-	defer svg.renderer_destroy(&rr, &rc)
-	svg.renderer_bind(&rr, &rc, &doc)
+	defer svg.renderer_destroy(&rr, &vr)
+	svg.renderer_bind(&rr, &vr, &doc)
 	text: svg.Layout
 	svg.layout(&doc, fonts, &text)
 	defer svg.layout_destroy(&text)
@@ -357,8 +357,8 @@ run_bench :: proc(path: string, n: int, fonts: ^vg.Font_Collection) {
 	vg.canvas_init(&c, vg.renderer_target(&vr))
 	defer vg.canvas_destroy(&c)
 	r: svg.Renderer
-	defer svg.renderer_destroy(&r, &c)
-	svg.renderer_bind(&r, &c, &doc)
+	defer svg.renderer_destroy(&r, &vr)
+	svg.renderer_bind(&r, &vr, &doc)
 	sw_best := max(f64)
 	for _ in 0 ..< max(n / 4, 1) {
 		t0 := time.tick_now()

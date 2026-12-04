@@ -600,7 +600,9 @@ test_scene_record_rejects_unsupported :: proc(t: ^testing.T) {
 	scene_clear(&s)
 	id = scene_add_transform(&s, TRANSFORM_IDENTITY)
 	px := [8]u8{255, 0, 0, 255, 0, 0, 255, 255}
-	img := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 2, height = 1})
+	id_img, _ := renderer_make_image(&tg.renderer, image_source_rgba(px[:], 2, 1), {.Premultiplied})
+	defer image_destroy(&tg.renderer, id_img)
+	img := scene_add_image(&s, id_img)
 	near_p := scene_add_paint(&s, Scene_Image_Paint{image = img, transform = scene_add_transform(&s, transform_scaling(4, 1)), sampling = .Nearest, tint = {1, 1, 1, 1}})
 	lin_p := scene_add_paint(&s, Scene_Image_Paint{image = img, transform = scene_add_transform(&s, transform_multiply(transform_scaling(4, 1), transform_translation(0, 1))), sampling = .Linear, tint = {1, 1, 1, 1}})
 	scene_draw(&s, Scene_Clear{{0, 0, 8, 2}, {0, 0, 0, 1}})
@@ -1422,7 +1424,9 @@ test_scene_image_linear_repeat_stays_bilinear :: proc(t: ^testing.T) {
 	scene_init(&s)
 	defer scene_destroy(&s)
 	id := scene_add_transform(&s, TRANSFORM_IDENTITY)
-	img := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = (cast([^]u8)&tex[0][0])[:16], width = 4, height = 1})
+	id_img, _ := renderer_make_image(&tg.renderer, image_source_rgba((cast([^]u8)&tex[0][0])[:16], 4, 1), {.Premultiplied})
+	defer image_destroy(&tg.renderer, id_img)
+	img := scene_add_image(&s, id_img)
 	paint := scene_add_paint(&s, Scene_Image_Paint {
 		image     = img,
 		transform = scene_add_transform(&s, transform_scaling(0.25, 1)),

@@ -36,13 +36,13 @@ fx_open :: proc(s: ^Fx, markup: string) -> Error {
 	err: Error
 	s.doc, err = parse(transmute([]u8)markup, {fonts = &s.fonts})
 	layout(&s.doc, &s.fonts, &s.text)
-	renderer_bind(&s.r, &s.canvas, &s.doc)
+	renderer_bind(&s.r, &s.renderer, &s.doc)
 	return err
 }
 
 @(private = "file")
 fx_close :: proc(s: ^Fx) {
-	renderer_destroy(&s.r, &s.canvas)
+	renderer_destroy(&s.r, &s.renderer)
 	layout_destroy(&s.text)
 	destroy(&s.doc)
 	vg.canvas_destroy(&s.canvas)
@@ -1054,11 +1054,11 @@ hostile :: proc(t: ^testing.T, s: ^Limits_Fx, markup: string, limited: ^bit_set[
 	defer destroy(&doc)
 	testing.expect_value(t, err, Error.None, loc = loc)
 	r: Renderer
-	defer renderer_destroy(&r, &s.canvas)
+	defer renderer_destroy(&r, &s.renderer)
 	text: Layout
 	layout(&doc, &fonts, &text)
 	defer layout_destroy(&text)
-	renderer_bind(&r, &s.canvas, &doc)
+	renderer_bind(&r, &s.renderer, &doc)
 	vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.WHITE)
 	draw(&s.canvas, &r, &doc, &text)
 	vg.renderer_flush(&s.renderer, &s.canvas)
@@ -2390,7 +2390,7 @@ test_svg_viewport_option :: proc(t: ^testing.T) {
 		s.doc, err = parse(transmute([]u8)markup, {fonts = &s.fonts, viewport = vp})
 		testing.expect_value(t, err, Error.None)
 		layout(&s.doc, &s.fonts, &s.text)
-		renderer_bind(&s.r, &s.canvas, &s.doc)
+		renderer_bind(&s.r, &s.renderer, &s.doc)
 		fx_draw(&s)
 		// Embedded SVG without width/height/viewBox uses intrinsic 100x100 scaled to 50x50 -> 50x50 rect occupies (0,0)-(25,25).
 		testing.expect_value(t, px(&s, 12, 12), [4]u8{0, 255, 0, 255})

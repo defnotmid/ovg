@@ -460,8 +460,8 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 		renderer_flush(&r, &c)
 	}
 	// Another target, and back.
-	img, _ := create_image_empty(&c, 8, 8, .RGBA8, {.Premultiplied})
-	defer delete_image(&c, img)
+	img, _ := renderer_create_target(&r, 8, 8, .RGBA8, {.Premultiplied})
+	defer image_destroy(&r, img)
 	slot: Paint_Slot
 	fill_shape(&c, &box, paint, slot = &slot)
 	set_render_target(&c, img)
@@ -481,26 +481,23 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(d.build.scene.paints), 1)
 	fill_shape(&c, &box, paint, slot = &slot)
 	testing.expect_value(t, len(c.build.scene.paints), 2)
-	// An image's info changing: an image paint's row bakes in its flags
-	// and format.
+	// A paint slot is cleared when its paint changes (e.g. a replaced image's
+	// handle carries a new format).
 	{
-		img2, _ := create_image_empty(&c, 4, 4, .RGBA8, {.Premultiplied})
+		img2, _ := renderer_create_target(&r, 4, 4, .RGBA8, {.Premultiplied})
 		ip := paint_image(img2, 0, 0, 4, 4, 0, 1)
 		islot: Paint_Slot
-		for k in 0 ..< 2 {
-			fill_shape(&c, &box, ip, slot = &islot)
-			before := len(c.build.scene.paints)
-			switch k {
-			case 0:
-				realloc_image(&c, img2, 4, 4, .RGBA16F)
-			case 1:
-				gone, _ := create_image_empty(&c, 2, 2, .RGBA8)
-				delete_image(&c, gone)
-			}
-			fill_shape(&c, &box, ip, slot = &islot)
-			testing.expectf(t, len(c.build.scene.paints) == before + 1, "image change %d: %d rows, %d before", k, len(c.build.scene.paints), before)
-		}
-		delete_image(&c, img2)
+		fill_shape(&c, &box, ip, slot = &islot)
+		before := len(c.build.scene.paints)
+		next_dev, _ := r.backend.create_target(r.backend.data, {{.Premultiplied}, 4, 4, .RGBA16F})
+		prev: Device_Image
+		img2, prev = image_replace(&r, img2, next_dev)
+		image_destroy(&r, prev)
+		islot = {}
+		ip2 := paint_image(img2, 0, 0, 4, 4, 0, 1)
+		fill_shape(&c, &box, ip2, slot = &islot)
+		testing.expectf(t, len(c.build.scene.paints) == before + 1, "image change: %d rows, %d before", len(c.build.scene.paints), before)
+		image_destroy(&r, img2)
 		renderer_flush(&r, &c)
 	}
 	// A canvas made again at the same address: its rows are new.

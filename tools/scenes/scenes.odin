@@ -21,6 +21,7 @@ Scene :: struct {
 }
 
 Resources :: struct {
+	vr:       ^vg.Renderer,
 	checker:  vg.Image_Id,
 	// Odd-sized, straight-alpha images with mip levels (scene_mipmaps).
 	mipped:   [2]vg.Image_Id,
@@ -130,12 +131,12 @@ draw_frame :: proc(c: ^vg.Canvas, s: Scene, r: ^Resources) {
 	s.draw(c, r)
 }
 
-resources_destroy :: proc(c: ^vg.Canvas, r: ^Resources) {
-	svg.renderer_destroy(&r.svg_r, c)
+resources_destroy :: proc(vr: ^vg.Renderer, r: ^Resources) {
+	svg.renderer_destroy(&r.svg_r, vr)
 	svg.layout_destroy(&r.svg_text)
 	svg.destroy(&r.svg_doc)
-	lottie.renderer_destroy(&r.lottie_r, c)
-	lottie.renderer_destroy(&r.lottie_fx, c)
+	lottie.renderer_destroy(&r.lottie_r, vr)
+	lottie.renderer_destroy(&r.lottie_fx, vr)
 	lottie.destroy(&r.lottie_doc)
 	lottie.destroy(&r.lottie_fx_doc)
 	vg.font_collection_destroy(&r.svg_fonts)
@@ -143,6 +144,20 @@ resources_destroy :: proc(c: ^vg.Canvas, r: ^Resources) {
 	vg.text_layout_destroy(&r.emoji_layout)
 	vg.font_collection_destroy(&r.fonts)
 	vg.text_layout_destroy(&r.layout)
+	vg.image_destroy(vr, r.checker)
+	vg.image_destroy(vr, r.mipped[0])
+	vg.image_destroy(vr, r.mipped[1])
+	vg.image_destroy(vr, r.updated[0])
+	vg.image_destroy(vr, r.updated[1])
+	vg.image_destroy(vr, r.target)
+	vg.image_destroy(vr, r.blurred)
+	vg.image_destroy(vr, r.tile_a)
+	vg.image_destroy(vr, r.tile_b)
+	vg.image_destroy(vr, r.tile_out)
+	vg.image_destroy(vr, r.panel)
+	vg.image_destroy(vr, r.panel_out)
+	vg.image_destroy(vr, r.prog_out)
+	vg.image_destroy(vr, r.prog_opaque)
 	for shape in r.frame_shapes {
 		vg.shape_destroy(shape)
 		free(shape)
@@ -155,7 +170,8 @@ resources_destroy :: proc(c: ^vg.Canvas, r: ^Resources) {
 	oksl.scratch_destroy(&r.program_cpu.scratch)
 }
 
-setup :: proc(c: ^vg.Canvas, r: ^Resources) {
+setup :: proc(vr: ^vg.Renderer, c: ^vg.Canvas, r: ^Resources) {
+	r.vr = vr
 	// 8x8 checker with colored quadrants.
 	pix: [8 * 8 * 4]u8
 	for y in 0 ..< 8 {
@@ -168,7 +184,7 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 			pix[i + 3] = 255 if (x != 7 || y != 0) else 64
 		}
 	}
-	r.checker, _ = vg.create_image(c, vg.image_source_rgba(pix[:], 8, 8))
+	r.checker, _ = vg.renderer_make_image(vr, vg.image_source_rgba(pix[:], 8, 8))
 	// A one-texel checker of opaque blue and transparent red, 77 x 99, and a
 	// Gray8 one of stripes: odd at every level, and straight alpha, whose
 	// levels must not take the red in.
@@ -184,22 +200,24 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 				gray[y * MW + x] = 250 if x % 3 == 0 else 10
 			}
 		}
-		r.mipped[0], _ = vg.create_image(c, vg.image_source_rgba(rgba, MW, MH), {.Generate_Mipmaps})
-		r.mipped[1], _ = vg.create_image(c, {format = .Gray8, data = gray, width = MW, height = MH}, {.Generate_Mipmaps})
+		r.mipped[0], _ = vg.renderer_make_image(vr, vg.image_source_rgba(rgba, MW, MH), {.Generate_Mipmaps})
+		r.mipped[1], _ = vg.renderer_make_image(vr, {format = .Gray8, data = gray, width = MW, height = MH}, {.Generate_Mipmaps})
 	}
-	r.updated[0], _ = vg.create_image_empty(c, 64, 64, .RGBA8)
-	r.updated[1], _ = vg.create_image_empty(c, 32, 32, .Gray8)
+	rgba_zero: [64 * 64 * 4]u8
+	gray_zero: [32 * 32]u8
+	r.updated[0], _ = vg.renderer_make_image(vr, vg.image_source_rgba(rgba_zero[:], 64, 64))
+	r.updated[1], _ = vg.renderer_make_image(vr, {format = .Gray8, data = gray_zero[:], width = 32, height = 32})
 	vg.font_collection_init(&r.fonts, FONT_DATA)
 	vg.font_collection_init(&r.svg_fonts, FONT_DATA)
 	vg.font_collection_init(&r.emoji_fonts, FONT_DATA)
 	vg.font_collection_set_emoji(&r.emoji_fonts, vg.EMOJI_FONT_DATA)
-	r.target, _ = vg.create_image_empty(c, 96, 96, .RGBA8, {.Premultiplied})
-	r.blurred, _ = vg.create_image_empty(c, 96, 96, .RGBA8, {.Premultiplied})
-	r.tile_a, _ = vg.create_image_empty(c, 32, 32, .RGBA8, {.Premultiplied})
-	r.tile_b, _ = vg.create_image_empty(c, 32, 32, .RGBA8, {.Premultiplied})
-	r.tile_out, _ = vg.create_image_empty(c, 32, 32, .RGBA8, {.Premultiplied})
-	r.panel, _ = vg.create_image_empty(c, 80, 80, .RGBA8, {.Premultiplied})
-	r.panel_out, _ = vg.create_image_empty(c, 80, 80, .RGBA8, {.Premultiplied})
+	r.target, _ = vg.renderer_create_target(vr, 96, 96, .RGBA8, {.Premultiplied})
+	r.blurred, _ = vg.renderer_create_target(vr, 96, 96, .RGBA8, {.Premultiplied})
+	r.tile_a, _ = vg.renderer_create_target(vr, 32, 32, .RGBA8, {.Premultiplied})
+	r.tile_b, _ = vg.renderer_create_target(vr, 32, 32, .RGBA8, {.Premultiplied})
+	r.tile_out, _ = vg.renderer_create_target(vr, 32, 32, .RGBA8, {.Premultiplied})
+	r.panel, _ = vg.renderer_create_target(vr, 80, 80, .RGBA8, {.Premultiplied})
+	r.panel_out, _ = vg.renderer_create_target(vr, 80, 80, .RGBA8, {.Premultiplied})
 	// One compile in oplat's layout, its uniforms behind a pointer: the gpu
 	// backend's shader and the software backend's CPU program.
 	frag, _, frag_ok := oksl.compile(PROGRAM_FRAG, {profile = .Glsl})
@@ -218,8 +236,8 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 			cpu_user = &r.program_cpu,
 		},
 	)
-	r.prog_out, _ = vg.create_image_empty(c, 100, 80, .RGBA8, {.Premultiplied})
-	r.prog_opaque, _ = vg.create_image_empty(c, 100, 80, .RGBA8, {.Premultiplied})
+	r.prog_out, _ = vg.renderer_create_target(vr, 100, 80, .RGBA8, {.Premultiplied})
+	r.prog_opaque, _ = vg.renderer_create_target(vr, 100, 80, .RGBA8, {.Premultiplied})
 }
 
 scene_shapes :: proc(c: ^vg.Canvas, r: ^Resources) {
@@ -460,27 +478,37 @@ scene_mipmaps :: proc(c: ^vg.Canvas, r: ^Resources) {
 	}
 }
 
-// Images written many times before their frame draws them, so the copies find
-// each other in flight: a size repeated, smaller, larger, the same bytes in
-// another shape, packed and with a stride. Each texel shows its last write.
+// Images replaced many times before their frame draws them by whole-image
+// `make_image(..., reuse)` + `image_replace`. Each texel shows its last
+// write.
 scene_image_updates :: proc(c: ^vg.Canvas, r: ^Resources) {
 	Write :: struct {
 		x, y, w, h, stride, seed: u32,
 	}
-	write :: proc(c: ^vg.Canvas, id: vg.Image_Id, format: vg.Pixel_Format, writes: []Write) {
+	write :: proc(vr: ^vg.Renderer, id: ^vg.Image_Id, format: vg.Pixel_Format, img_w, img_h: u32, writes: []Write) {
 		channels := vg.bytes_per_pixel(format)
+		dst: [64 * 64 * 4]u8
+		dst_stride := img_w * channels
+		maker: vg.Image_Maker
+		_ = vg.image_maker_init(&maker, vr)
+		defer vg.image_maker_destroy(&maker)
+		prev: vg.Device_Image
 		for w in writes {
 			px: [64 * 72 * 4]u8
 			stride := w.stride if w.stride != 0 else w.w * channels
+			row_bytes := w.w * channels
 			for y in 0 ..< w.h {
 				for x in 0 ..< w.w {
 					for k in 0 ..< channels {
 						px[y * stride + x * channels + k] = u8(((x + k * 3) * 7 + y * 11) * w.seed) if k < 3 else 255
 					}
 				}
+				copy(dst[(w.y + y) * dst_stride + w.x * channels:][:row_bytes], px[y * stride:][:row_bytes])
 			}
-			vg.update_image(c, id, {format, px[:], w.w, w.h, w.stride}, w.x, w.y)
+			dev, _ := vg.make_image(&maker, {format, dst[:dst_stride * img_h], img_w, img_h, 0}, reuse = prev)
+			id^, prev = vg.image_replace(vr, id^, dev)
 		}
+		vg.image_destroy(vr, prev)
 	}
 	rgba := [?]Write {
 		{0, 0, 64, 64, 0, 1},
@@ -494,8 +522,8 @@ scene_image_updates :: proc(c: ^vg.Canvas, r: ^Resources) {
 		{20, 28, 24, 24, 0, 9},
 	}
 	gray := [?]Write{{0, 0, 32, 32, 0, 14}, {0, 0, 32, 32, 32 + 7, 15}, {4, 4, 16, 16, 0, 16}, {12, 12, 16, 16, 0, 17}}
-	write(c, r.updated[0], .RGBA8, rgba[:])
-	write(c, r.updated[1], .Gray8, gray[:])
+	write(r.vr, &r.updated[0], .RGBA8, 64, 64, rgba[:])
+	write(r.vr, &r.updated[1], .Gray8, 32, 32, gray[:])
 	p := &r.path
 	for id, i in r.updated {
 		x := f32(8 + 72 * i)

@@ -190,7 +190,7 @@ program_log :: proc(c: ^Canvas, desc: Program_Desc, shared_key: u64, shared: boo
 	}
 	slot := slot_map_insert(&c.programs, Program_Record{num_samplers = desc.num_samplers})
 	key := Key{c.target.owner << 16 | slot.idx, slot.gen}
-	ensure(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS programs alive")
+	ensure(slot.idx < PROGRAM_SLOTS, "a canvas keeps fewer than PROGRAM_SLOTS programs alive")
 	op := Program_Op{key = key, desc = desc, shared = shared, shared_key = shared_key}
 	op.desc.spirv, op.desc.msl, op.desc.spirv_entry, op.desc.msl_entry = nil, nil, nil, nil
 	op.spirv, op.msl = keep(c, desc.spirv), keep(c, desc.msl)
@@ -199,23 +199,36 @@ program_log :: proc(c: ^Canvas, desc: Program_Desc, shared_key: u64, shared: boo
 	return {key}, nil
 }
 
+@(private)
+PROGRAM_SLOTS :: 1 << 16
+
+@(private)
+program_id_owner :: #force_inline proc "contextless" (key: Key) -> u32 {
+	return key.idx >> 16
+}
+
+@(private)
+program_id_slot :: #force_inline proc "contextless" (key: Key) -> Key {
+	return {key.idx & (PROGRAM_SLOTS - 1), key.gen}
+}
+
 // The program's record on this canvas, nil for another canvas's or a
 // deleted one.
 @(private)
 program_record :: proc(c: ^Canvas, id: Program_Id) -> ^Program_Record {
-	if id.key.idx >> 16 != c.target.owner {
+	if program_id_owner(id.key) != c.target.owner {
 		return nil
 	}
-	return slot_map_get(&c.programs, {id.key.idx & (IMAGE_SLOTS - 1), id.key.gen})
+	return slot_map_get(&c.programs, program_id_slot(id.key))
 }
 
 // Frees a program once the frames recorded with it have rendered: the
 // renderer frees its backend program when this frame is applied.
 delete_program :: proc(c: ^Canvas, id: Program_Id) {
-	if id.key.idx >> 16 != c.target.owner {
+	if program_id_owner(id.key) != c.target.owner {
 		return
 	}
-	if _, ok := slot_map_remove(&c.programs, {id.key.idx & (IMAGE_SLOTS - 1), id.key.gen}); !ok {
+	if _, ok := slot_map_remove(&c.programs, program_id_slot(id.key)); !ok {
 		return
 	}
 	append(&c.program_ops, Program_Op{key = id.key, delete = true})

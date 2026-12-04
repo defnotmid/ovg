@@ -156,7 +156,6 @@ test_clip_path_lifetimes :: proc(t: ^testing.T) {
 	clip_open(&tg, W, H)
 	defer clip_close(&tg)
 	c := &tg.canvas
-	c.target.transient_by_lifetime = false
 	p: Path
 	path_init(&p)
 	defer path_destroy(&p)
@@ -307,7 +306,7 @@ test_clip_path_image :: proc(t: ^testing.T) {
 	for i in 0 ..< W * H * 4 {
 		px[i] = 255
 	}
-	img, err := create_image(c, {.RGBA8, px, W, H, 0}, {.Premultiplied})
+	img, err := renderer_make_image(&tg.renderer, {.RGBA8, px, W, H, 0}, {.Premultiplied})
 	testing.expect_value(t, err, Error.None)
 	p: Path
 	path_init(&p)
@@ -381,7 +380,7 @@ test_clip_path_image_scaled :: proc(t: ^testing.T) {
 	for i in 0 ..< len(px) {
 		px[i] = 255
 	}
-	img, err := create_image(c, {.RGBA8, px, 7, 5, 0}, {.Premultiplied})
+	img, err := renderer_make_image(&tg.renderer, {.RGBA8, px, 7, 5, 0}, {.Premultiplied})
 	testing.expect_value(t, err, Error.None)
 	p: Path
 	path_init(&p)

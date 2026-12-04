@@ -748,11 +748,10 @@ worst_clip_group :: proc(px: []u8, w: int) -> f32 {
 @(private = "file")
 build_clip_image :: proc(s: ^vg.Scene) {
 	id := ground(s, {0, 0, 0, 1})
-	@(static) white: [SIZE * SIZE * 4]u8
-	for &b in white {
-		b = 255
-	}
-	img := vg.scene_add_image(s, vg.Pixel_View{.RGBA8_Premul, white[:], SIZE, SIZE, SIZE * 4})
+	img := vg.scene_add_image(s, vg.Frame_Image{SIZE, SIZE, .RGBA8_Premul})
+	vg.scene_draw(s, vg.Target_Push{image = img})
+	vg.scene_draw(s, vg.Scene_Clear{rect = {0, 0, SIZE, SIZE}, color = {1, 1, 1, 1}})
+	vg.scene_draw(s, vg.Target_Pop{})
 	clip_push_tri(s, id)
 	paint := vg.scene_add_paint(s, vg.Scene_Image_Paint{image = img, transform = id, sampling = .Nearest, tint = {1, 1, 1, 1}})
 	vg.scene_draw(s, vg.Scene_Fill{path = polygon(s, {{0, 0}, {SIZE, 0}, {SIZE, SIZE}, {0, SIZE}}), transform = id, look = vg.scene_look(paint)})

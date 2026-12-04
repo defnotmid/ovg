@@ -28,13 +28,13 @@ fx_open :: proc(s: ^Fx, json: string) -> Error {
 	vg.canvas_init(&s.canvas, vg.renderer_target(&s.renderer))
 	err: Error
 	s.doc, err = parse(transmute([]u8)json)
-	renderer_bind(&s.r, &s.canvas, &s.doc)
+	renderer_bind(&s.r, &s.renderer, &s.doc)
 	return err
 }
 
 @(private = "file")
 fx_close :: proc(s: ^Fx) {
-	renderer_destroy(&s.r, &s.canvas)
+	renderer_destroy(&s.r, &s.renderer)
 	destroy(&s.doc)
 	vg.canvas_destroy(&s.canvas)
 	vg.renderer_destroy(&s.renderer)
@@ -979,8 +979,8 @@ hostile :: proc(t: ^testing.T, s: ^Limits_Fx, json: string, loc := #caller_locat
 	defer destroy(&doc)
 	testing.expect_value(t, err, Error.None, loc = loc)
 	r: Renderer
-	defer renderer_destroy(&r, &s.canvas)
-	renderer_bind(&r, &s.canvas, &doc)
+	defer renderer_destroy(&r, &s.renderer)
+	renderer_bind(&r, &s.renderer, &doc)
 	for frame in ([]f32{0, 5}) {
 		vg.clear_rect(&s.canvas, 0, 0, 64, 64, vg.WHITE)
 		draw(&s.canvas, &r, &doc, frame)

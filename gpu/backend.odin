@@ -47,7 +47,7 @@ Image :: struct {
 	flags:    vg.Image_Flags,
 	// Its mip levels, level 0 included (vg.image_level_count).
 	levels:   u32,
-	// The caller's texture (borrow_texture), never destroyed here.
+	// The caller's texture (`wrap_texture`), never destroyed here.
 	borrowed: bool,
 }
 
@@ -100,10 +100,8 @@ Frame_Slot :: struct {
 	slab:     gpu.Slab,
 	size:     int,
 	staged:   int,
-	// Uploads staged into the slab, and new textures to clear, recorded at
-	// the next frame's head (or a read's).
+	// Uploads staged into the slab, recorded at the next frame's head.
 	uploads:  [dynamic]Upload,
-	clears:   [dynamic]Clear,
 }
 
 // A staged copy into a texture level, from the slot's slab at `from`.
@@ -111,11 +109,6 @@ Upload :: struct {
 	from:    int,
 	texture: gpu.Texture,
 	region:  gpu.Texture_Region,
-}
-
-Clear :: struct {
-	texture: gpu.Texture,
-	levels:  u32,
 }
 
 // A texture or a slab let go of, freed when its slot comes round again and
@@ -294,7 +287,6 @@ init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.al
 	store_init(b)
 	for &s in b.slots {
 		s.uploads = make([dynamic]Upload, allocator)
-		s.clears = make([dynamic]Clear, allocator)
 	}
 	b.slot_count = 2
 	return nil
@@ -349,7 +341,6 @@ destroy :: proc(b: ^Gpu_Backend) {
 	}
 	for &s in b.slots {
 		delete(s.uploads)
-		delete(s.clears)
 	}
 	delete(b.retired)
 	delete(b.pending_clears)
@@ -396,14 +387,11 @@ destroy :: proc(b: ^Gpu_Backend) {
 
 backend :: proc(b: ^Gpu_Backend) -> vg.Backend {
 	return {
-		data = b,
-		set_size = gpu_set_size,
-		render = gpu_render,
-		alloc_image = gpu_alloc_image,
-		update_image = gpu_update_image,
-		delete_image = gpu_delete_image,
-		screenshot = gpu_screenshot,
-		read_image = gpu_read_image,
+		data           = b,
+		set_size       = gpu_set_size,
+		render         = gpu_render,
+		screenshot     = gpu_screenshot,
+		read_image     = gpu_read_image,
 		create_program = gpu_create_program,
 		delete_program = gpu_delete_program,
 		maker_init     = gpu_maker_init,
@@ -489,53 +477,7 @@ image_store_texture :: proc(images: ^vg.Image_Store, id: vg.Image_Id) -> gpu.Tex
 	if !ok {
 		return 0
 	}
-	if entry.image.handle != 0 {
-		return gpu.Texture(entry.image.handle)
-	}
-	if entry.image.user != nil {
-		return (^Image)(entry.image.user).texture
-	}
-	return 0
-}
-
-// Binds `texture`, which stays the caller's, as renderer `r`'s keyed image
-// under `key` (on the renderer's thread): a canvas draws it through an
-// empty keyed image of that key and info (vg.create_image_shared_empty).
-// Bound again, the key follows a texture that changes from frame to frame
-// (another renderer's output) with no allocation; a backing the renderer
-// made for the key before is freed. vg.renderer_release(r, key) unbinds
-// it, leaving the texture, which must outlive the frames that draw it.
-// Bind before the frame that draws it is applied, or that frame makes an
-// empty texture for the key instead. The texture is sampled by each
-// canvas's own flags for the image.
-borrow_texture :: proc(r: ^vg.Renderer, key: u64, texture: gpu.Texture, info: vg.Image_Info) {
-	b := (^Gpu_Backend)(r.backend.data)
-	img := Image {
-		texture  = texture,
-		format   = texture_format(info.format),
-		width    = info.width,
-		height   = info.height,
-		flags    = info.flags,
-		levels   = 1,
-		borrowed = true,
-	}
-	if at, found := r.images.keys[key]; found {
-		if e := vg.slot_map_get(&r.images.keyed, at); e != nil {
-			if own := (^Image)(e.image.user); own != nil && own.borrowed {
-				own^ = img
-				e.info = info
-				return
-			}
-			r.backend.delete_image(r.backend.data, e.image, {})
-			p := new(Image, b.allocator)
-			p^ = img
-			e^ = {info = info, image = {user = p}, key = key}
-			return
-		}
-	}
-	p := new(Image, b.allocator)
-	p^ = img
-	r.images.keys[key] = vg.slot_map_insert(&r.images.keyed, vg.Image_Entry{info = info, image = {user = p}, key = key})
+	return gpu.Texture(entry.image.handle)
 }
 
 // The default screen texture of the last frame flushed without an output.
@@ -615,7 +557,6 @@ slot_done :: proc(b: ^Gpu_Backend, s: ^Frame_Slot) {
 	_ = gpu.wait(b.device, s.point)
 	s.staged = 0
 	clear(&s.uploads)
-	clear(&s.clears)
 }
 
 @(private = "file")
@@ -713,14 +654,14 @@ stage :: proc(b: ^Gpu_Backend, size: int) -> int {
 	return at
 }
 
-// Records the current slot's clears, new target clears, and staged uploads
-// into `r`, plus one barrier per frame when any device image was published or
+// Records the current slot's pending target clears and staged uploads into
+// `r`, plus one barrier per frame when any device image was published or
 // replaced on workers since the last frame.
 @(private)
 record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
 	ALL :: gpu.Stages{.Color_Output, .Vertex, .Fragment, .Copy}
 	has_pending := len(b.pending_clears) > 0
-	if len(s.clears) > 0 || len(s.uploads) > 0 || has_pending {
+	if len(s.uploads) > 0 || has_pending {
 		gpu.barrier(r, ALL, ALL)
 		b.stats.barriers += 1
 	} else if b.needs_upload_barrier {
@@ -736,17 +677,10 @@ record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
 		gpu.pass_end(r)
 	}
 	clear(&b.pending_clears)
-	for c in s.clears {
-		init_fresh(b, r, c.texture)
-		for l in 0 ..< c.levels {
-			gpu.pass_begin(r, {colors = {0 = {texture = c.texture, level = l, load = .Clear, store = .Store}}})
-			gpu.pass_end(r)
-		}
-	}
 	if len(s.uploads) == 0 {
 		return
 	}
-	if len(s.clears) > 0 || has_pending {
+	if has_pending {
 		gpu.barrier(r, ALL, ALL)
 		b.stats.barriers += 1
 	}
@@ -826,119 +760,6 @@ texture_format :: proc "contextless" (f: vg.Pixel_Format) -> gpu.Format {
 	return .RGBA8_Unorm
 }
 
-@(private = "file")
-gpu_alloc_image :: proc(data: rawptr, info: vg.Image_Info) -> (vg.Backend_Image, vg.Error) {
-	b := (^Gpu_Backend)(data)
-	format, levels := texture_format(info.format), u32(vg.image_level_count(info))
-	img, err := create_texture(b, info.width, info.height, format, levels)
-	drawn := err == nil
-	if err == .Unsupported_Format {
-		img, err = create_texture(b, info.width, info.height, format, levels, sampled_only = true)
-	}
-	if err != nil {
-		return {}, err
-	}
-	img.flags = info.flags
-	// New textures are undefined, and partly updated images sample their
-	// untouched texels: every level is cleared at the next frame's head,
-	// or written with zeros where the format isn't drawn into.
-	s := slot_current(b)
-	if s == nil {
-		image_destroy(b, img)
-		return {}, .General
-	}
-	if drawn {
-		append(&s.clears, Clear{img.texture, img.levels})
-		return {user = img}, nil
-	}
-	size := vg.image_chain_bytes({info.flags, max(info.width, 1), max(info.height, 1), info.format})
-	at := stage(b, size)
-	if at < 0 {
-		image_destroy(b, img)
-		return {}, .Out_Of_Memory
-	}
-	mem.zero_slice(gpu.slab_cpu(b.device, s.slab)[at:][:size])
-	lw, lh := max(info.width, 1), max(info.height, 1)
-	for l in 0 ..< img.levels {
-		append(&s.uploads, Upload{at, img.texture, {level = l, width = lw, height = lh}})
-		at += int(lw * lh * gpu.FORMAT_SIZE[format])
-		lw, lh = max(lw >> 1, 1), max(lh >> 1, 1)
-	}
-	return {user = img}, nil
-}
-
-@(private = "file")
-gpu_update_image :: proc(data: rawptr, image: ^vg.Backend_Image, info: vg.Image_Info, src: vg.Image_Source, x, y: u32) -> vg.Error {
-	b := (^Gpu_Backend)(data)
-	img := (^Image)(image.user)
-	bpp := vg.bytes_per_pixel(info.format)
-	stride := vg.image_source_stride(src)
-	row := src.width * bpp
-	if img.levels > 1 {
-		// The whole image (update_image and renderer_update_image allow no
-		// less): its levels built as the software backend builds them, in
-		// heap memory (they read the level before; the slab is
-		// write-combined), then staged.
-		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-		chain := make([]u8, vg.image_chain_bytes(info), context.temp_allocator)
-		for r in 0 ..< src.height {
-			copy(chain[r * row:][:row], src.data[r * stride:][:row])
-		}
-		vg.image_levels_build(info, chain)
-		at := stage(b, len(chain))
-		if at < 0 {
-			return .Out_Of_Memory
-		}
-		s := &b.slots[b.slot]
-		copy(gpu.slab_cpu(b.device, s.slab)[at:][:len(chain)], chain)
-		offset := at
-		lw, lh := src.width, src.height
-		for l in 0 ..< img.levels {
-			append(&s.uploads, Upload{offset, img.texture, {level = l, width = lw, height = lh}})
-			offset += int(lw * lh * gpu.FORMAT_SIZE[img.format])
-			lw, lh = max(lw >> 1, 1), max(lh >> 1, 1)
-		}
-		return nil
-	}
-	at := stage(b, int(row * src.height))
-	if at < 0 {
-		return .Out_Of_Memory
-	}
-	s := &b.slots[b.slot]
-	out := gpu.slab_cpu(b.device, s.slab)[at:]
-	for r in 0 ..< src.height {
-		copy(out[r * row:][:row], src.data[r * stride:][:row])
-	}
-	append(&s.uploads, Upload{at, img.texture, {x = x, y = y, width = src.width, height = src.height}})
-	return nil
-}
-
-@(private = "file")
-gpu_delete_image :: proc(data: rawptr, image: vg.Backend_Image, id: vg.Image_Id) {
-	b := (^Gpu_Backend)(data)
-	img := (^Image)(image.user)
-	if img == nil {
-		return
-	}
-	// A clear or upload staged for it goes with it.
-	s := slot_settle(b)
-	for i := 0; i < len(s.clears); {
-		if s.clears[i].texture == img.texture {
-			ordered_remove(&s.clears, i)
-			continue
-		}
-		i += 1
-	}
-	for i := 0; i < len(s.uploads); {
-		if s.uploads[i].texture == img.texture {
-			ordered_remove(&s.uploads, i)
-			continue
-		}
-		i += 1
-	}
-	image_destroy(b, img)
-}
-
 // Copies a texture back to the CPU as RGBA8, top-down (half-float
 // textures: as stored), after the uploads staged so far: one submit of the
 // current slot's recorder, waited for.
@@ -976,7 +797,6 @@ read_texture :: proc(b: ^Gpu_Backend, img: Image, allocator := context.allocator
 	_ = gpu.wait(b.device, s.point)
 	s.staged = 0
 	clear(&s.uploads)
-	clear(&s.clears)
 
 	mapped := gpu.slab_cpu(b.device, b.readback)
 	alloc_err: mem.Allocator_Error
@@ -1048,8 +868,7 @@ gpu_maker_make :: proc(data: rawptr, state: rawptr, src: vg.Image_Source, flags:
 		retire_maker_reuse(b, reuse)
 		return {}, .Unsupported_Format if src.format == {} else .General
 	}
-	clean_flags := flags - {.Transient}
-	info := vg.Image_Info{clean_flags, src.width, src.height, src.format}
+	info := vg.Image_Info{flags, src.width, src.height, src.format}
 	bpp := int(vg.bytes_per_pixel(info.format))
 	row_bytes := int(src.width) * bpp
 	src_stride := int(vg.image_source_stride(src))
@@ -1231,27 +1050,20 @@ gpu_current_point :: proc(data: rawptr) -> u64 {
 @(private = "file")
 gpu_read_image :: proc(data: rawptr, image: vg.Backend_Image, info: vg.Image_Info, allocator: mem.Allocator) -> ([]u8, vg.Error) {
 	b := (^Gpu_Backend)(data)
-	if .Transient in info.flags {
-		return nil, .Unsupported_Operation
-	}
 	if info.format != .RGBA8 && info.format != .RGBA16F {
 		return nil, .Unsupported_Format
 	}
-	img: Image
-	if image.handle != 0 {
-		img = {
-			texture  = gpu.Texture(image.handle),
-			format   = texture_format(info.format),
-			width    = info.width,
-			height   = info.height,
-			flags    = info.flags,
-			levels   = u32(vg.image_level_count(info)),
-			borrowed = image.user != nil,
-		}
-	} else if image.user != nil {
-		img = (^Image)(image.user)^
-	} else {
+	if image.handle == 0 {
 		return nil, .Unsupported_Format
+	}
+	img := Image {
+		texture  = gpu.Texture(image.handle),
+		format   = texture_format(info.format),
+		width    = info.width,
+		height   = info.height,
+		flags    = info.flags,
+		levels   = u32(vg.image_level_count(info)),
+		borrowed = image.user != nil,
 	}
 	return read_texture(b, img, allocator)
 }

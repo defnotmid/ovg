@@ -20,13 +20,6 @@ void_backend :: proc(b: ^Void_Backend) -> Backend {
 			b := (^Void_Backend)(data)
 			b.last_frame_commands = len(frame.commands)
 		},
-		alloc_image = proc(data: rawptr, info: Image_Info) -> (Backend_Image, Error) {
-			return {}, nil
-		},
-		update_image = proc(data: rawptr, image: ^Backend_Image, info: Image_Info, src: Image_Source, x, y: u32) -> Error {
-			return nil
-		},
-		delete_image = proc(data: rawptr, image: Backend_Image, id: Image_Id) {},
 		screenshot = proc(data: rawptr, allocator: mem.Allocator) -> (Screenshot, Error) {
 			return {}, .Unsupported_Operation
 		},
@@ -38,7 +31,7 @@ void_backend :: proc(b: ^Void_Backend) -> Backend {
 			return nil, nil
 		},
 		maker_make = proc(data: rawptr, state: rawptr, src: Image_Source, flags: Image_Flags, reuse: Device_Image) -> (Device_Image, Error) {
-			info := Image_Info{flags - {.Transient}, src.width, src.height, src.format}
+			info := Image_Info{flags, src.width, src.height, src.format}
 			return {info = info}, nil
 		},
 		maker_destroy = proc(data: rawptr, state: rawptr) {},

@@ -585,26 +585,16 @@ Screenshot :: struct {
 }
 
 Backend :: struct {
-	data:         rawptr,
-	set_size:     proc(data: rawptr, width, height: u32, dpi: f32),
-	render:       proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame),
-	alloc_image:  proc(data: rawptr, info: Image_Info) -> (Backend_Image, Error),
-	update_image: proc(data: rawptr, image: ^Backend_Image, info: Image_Info, src: Image_Source, x, y: u32) -> Error,
-	delete_image: proc(data: rawptr, image: Backend_Image, id: Image_Id),
-	screenshot:   proc(data: rawptr, allocator: mem.Allocator) -> (Screenshot, Error),
+	data:       rawptr,
+	set_size:   proc(data: rawptr, width, height: u32, dpi: f32),
+	render:     proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame),
+	screenshot: proc(data: rawptr, allocator: mem.Allocator) -> (Screenshot, Error),
 	// An image's texels as stored, tightly packed (`read_image`); nil when
 	// unsupported.
-	read_image:   proc(data: rawptr, image: Backend_Image, info: Image_Info, allocator: mem.Allocator) -> ([]u8, Error),
-	// Images are read from memory as stored (`Backend_Image.pixels`): a
-	// renderer borrows a keyed image's stable pixels instead of copying them.
+	read_image: proc(data: rawptr, image: Backend_Image, info: Image_Info, allocator: mem.Allocator) -> ([]u8, Error),
+	// Images are read from memory as stored (`Backend_Image.pixels`,
+	// `renderer_image_pixels`).
 	memory_images: bool,
-	// `.Transient` images whose uses in a render don't overlap share
-	// memory (the software backend lends each its bytes by lifetime), so
-	// a pool of them (the layer stack's) holds a fresh image for each use
-	// in a frame rather than handing one back out, which would join its
-	// uses into one lifetime. Without it each image is its own memory (a
-	// GPU texture), and reusing one within the frame is what shares it.
-	transient_by_lifetime: bool,
 	// Custom programs (program.odin); nil when unsupported.
 	create_program: proc(data: rawptr, desc: Program_Desc) -> (Backend_Program, Error),
 	delete_program: proc(data: rawptr, program: Backend_Program),

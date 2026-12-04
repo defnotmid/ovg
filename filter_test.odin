@@ -33,7 +33,7 @@ fx_close :: proc(s: ^Fx) {
 @(private = "file")
 pixel_image :: proc(s: ^Fx, px: [4]u8) -> Image_Id {
 	px := px
-	id, _ := create_image(&s.canvas, image_source_rgba(px[:], 1, 1), {.Premultiplied})
+	id, _ := renderer_make_image(&s.renderer, image_source_rgba(px[:], 1, 1), {.Premultiplied})
 	return id
 }
 
@@ -189,14 +189,14 @@ test_filter_blur :: proc(t: ^testing.T) {
 	px: [W * W * 4]u8
 	at :: proc(x, y: int) -> int {return (y * W + x) * 4}
 	for k in 0 ..< 4 {px[at(8, 8) + k] = 255}
-	src, _ := create_image(&s.canvas, image_source_rgba(px[:], W, W), {.Premultiplied})
+	src, _ := renderer_make_image(&s.renderer, image_source_rgba(px[:], W, W), {.Premultiplied})
 	read :: proc(s: ^Fx, id: Image_Id, x, y: int) -> u8 {
 		src, _ := renderer_image_pixels(&s.renderer, id)
 		return src.data[at(x, y) + 3]
 	}
 
 	// Sigma 0 copies.
-	dst, _ := create_image_empty(&s.canvas, W, W, .RGBA8, {.Premultiplied})
+	dst, _ := renderer_create_target(&s.renderer, W, W, .RGBA8, {.Premultiplied})
 	filter_image(&s.canvas, dst, Gaussian_Blur{0}, src)
 	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, read(&s, dst, 8, 8), 255)
@@ -225,7 +225,7 @@ test_filter_blur :: proc(t: ^testing.T) {
 	// Edges: a full-alpha image blurred stays opaque with clamped edges and
 	// loses alpha at the border with transparent ones.
 	full: [W * W * 4]u8 = 255
-	solid, _ := create_image(&s.canvas, image_source_rgba(full[:], W, W), {.Premultiplied})
+	solid, _ := renderer_make_image(&s.renderer, image_source_rgba(full[:], W, W), {.Premultiplied})
 	filter_image(&s.canvas, dst, Blur_XY{2, 2, .Clamp}, solid)
 	renderer_flush(&s.renderer, &s.canvas)
 	testing.expect_value(t, read(&s, dst, 0, 0), 255)
@@ -307,7 +307,7 @@ test_paint_transform :: proc(t: ^testing.T) {
 
 	// Image paints: the transform moves the image in paint space.
 	img_px := [?]u8{255, 0, 0, 255, 0, 0, 255, 255}
-	img, _ := create_image(&s.canvas, image_source_rgba(img_px[:], 2, 1))
+	img, _ := renderer_make_image(&s.renderer, image_source_rgba(img_px[:], 2, 1))
 	ip := paint_image(img, 0, 0, 20, 1, 0, sampling = .Nearest)
 	ip.transform = transform_translation(20, 0)
 	ip.anti_alias = false
@@ -499,11 +499,9 @@ test_blend_pixel_matches_filter :: proc(t: ^testing.T) {
 	fx_open(&s)
 	defer fx_close(&s)
 	c := &s.canvas
-	src, _ := create_image_empty(c, N, N, .RGBA16F)
-	update_image(c, src, {.RGBA16F, slice.to_bytes(src_px), N, N, 0}, 0, 0)
-	back, _ := create_image_empty(c, N, N, .RGBA16F)
-	update_image(c, back, {.RGBA16F, slice.to_bytes(back_px), N, N, 0}, 0, 0)
-	dst, _ := create_image_empty(c, N, N, .RGBA16F)
+	src, _ := renderer_make_image(&s.renderer, {.RGBA16F, slice.to_bytes(src_px), N, N, 0})
+	back, _ := renderer_make_image(&s.renderer, {.RGBA16F, slice.to_bytes(back_px), N, N, 0})
+	dst, _ := renderer_create_target(&s.renderer, N, N, .RGBA16F)
 	for mode in Blend_Mode {
 		filter_image(c, dst, Blend{mode, back}, src)
 		renderer_flush(&s.renderer, c)

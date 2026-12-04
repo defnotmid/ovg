@@ -732,7 +732,7 @@ cache_get_pixels :: proc(rc: ^Renderer_Ctx, path: string) -> ([]u8, bool) {
 	text: svg.Layout
 	svg.layout(&doc, rc.fonts, &text)
 	defer svg.layout_destroy(&text)
-	svg.renderer_bind(rc.r, rc.c, &doc)
+	svg.renderer_bind(rc.r, rc.vr, &doc)
 
 	vg.set_size(rc.c, WPT_WIDTH, WPT_HEIGHT)
 	vg.reset(rc.c)
@@ -741,7 +741,7 @@ cache_get_pixels :: proc(rc: ^Renderer_Ctx, path: string) -> ([]u8, bool) {
 		svg.draw(rc.c, rc.r, &doc, &text, vg.TRANSFORM_IDENTITY)
 	}
 	vg.renderer_flush(rc.vr, rc.c)
-	svg.renderer_unbind(rc.r, rc.c)
+	svg.renderer_unbind(rc.r, rc.vr)
 
 	expected := WPT_PIXEL_COUNT * 4
 	copied := make([]u8, expected)
@@ -1128,7 +1128,7 @@ run_suite :: proc(inputs: []string, opts: Options, fonts: ^vg.Font_Collection) -
 	vg.canvas_init(&c, vg.renderer_target(&vr))
 	defer vg.canvas_destroy(&c)
 	sr: svg.Renderer
-	defer svg.renderer_destroy(&sr, &c)
+	defer svg.renderer_destroy(&sr, &vr)
 
 	rc := Renderer_Ctx {
 		vr = &vr,

@@ -146,16 +146,6 @@ Scene_Pixel_Format :: enum u8 {
 	RGBA16F,
 }
 
-// Pixels borrowed for one render: valid, and not written, until the
-// render that reads them returns.
-Pixel_View :: struct {
-	format:        Scene_Pixel_Format,
-	data:          []u8,
-	width, height: u32,
-	// Bytes from one row to the next; 0 means tightly packed.
-	stride:        u32,
-}
-
 // An image made for this render only, transparent until a Target_Push
 // draws into it and read only after that bracket's Target_Pop: the backend
 // allocates it and shares its memory by lifetime. RGBA8_Premul or RGBA16F.
@@ -164,11 +154,9 @@ Frame_Image :: struct {
 	format:        Scene_Pixel_Format,
 }
 
-// A persistent image in the backend's store, a view borrowed for this
-// render, or an image made for it.
+// A persistent published image or a frame-scoped render target.
 Scene_Image :: union {
 	Image_Id,
-	Pixel_View,
 	Frame_Image,
 }
 
@@ -934,11 +922,7 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 	// An image a program or filter writes: a store or frame image (a
 	// frame image is drawn once written).
 	writes :: proc(s: ^Scene, id: Scene_Image_Id) -> Scene_Error {
-		if e := handle(u32(id), len(s.images), true); e != .None {
-			return e
-		}
-		_, view := s.images[id - 1].(Pixel_View)
-		return .Misplaced if view else .None
+		return handle(u32(id), len(s.images), true)
 	}
 	// The pushes open, innermost last: a pop must close the last one.
 	Open :: enum u8 {Clip, Layer, Target}
@@ -1104,10 +1088,8 @@ scene_check_draws :: proc(s: ^Scene, r: Range, is_main: bool) -> Scene_Problem {
 			}
 		case Target_Push:
 			e = .Misplaced if !is_main else handle(u32(d.image), len(s.images), true)
-			if e == .None {
-				if _, view := s.images[d.image - 1].(Pixel_View); view || state[d.image - 1] == 1 {
-					e = .Misplaced
-				}
+			if e == .None && state[d.image - 1] == 1 {
+				e = .Misplaced
 			}
 			if e == .None {
 				append(&open, Open.Target)

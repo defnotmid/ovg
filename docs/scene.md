@@ -209,36 +209,30 @@ hint PDF carries maps to it.
 
 ```odin
 Scene_Image :: union {
-	Image_Id,          // persistent: in the backend's store, for UI assets and GPU textures
-	Pixel_View,        // borrowed for this render: format, data, width, height, stride
+	Image_Id,          // persistent: published device image or render target
 	Frame_Image,       // made for this render: width, height, RGBA8_Premul or RGBA16F
 }
 ```
 
 An image paint says how it reads its image: sampled (`Linear`, `Nearest`,
-`Area`) and repeated along X, Y or both (clamped otherwise). Every paint of
-one image reads it the same way, and a store image's flags must say it.
+`Area`), repeated along X, Y or both (clamped otherwise), and optionally
+flipped vertically (`flip_y`). Sampling and repeat live on draws, filters,
+and program channels rather than on image flags; a stored `Image_Id`
+sampled with `Area` must be created with `.Generate_Mipmaps`.
 
 A frame image is drawn by `Target_Push` / `Target_Pop` brackets in `main`
 (see Drawing into images) and read only after one: the backend allocates it
 and shares its memory by lifetime, and nothing of it outlives the render.
 
-Formats say what they mean (today's Gray8 samples as an alpha mask, and a
-caller with an opaque grey scan stores it as RGBA, 4 times larger):
+Formats of a `Frame_Image` (and published images with `Pixel_Format`):
 
 | format | samples as |
 | --- | --- |
-| `RGBA8_Premul` | as stored |
-| `RGBA8_Straight` | premultiplied after sampling. Level 0 is filtered as stored, as a GPU sampler does; mip levels are built with colour weighted by alpha, so minified edges have no fringes |
-| `Luma8` | (g, g, g, 1): a texture-type branch, as Gray8's mask is today |
-| `Alpha8` | (1, 1, 1, a), so a stencil takes the paint's colour, as Gray8 does today |
-| `RGBA16F` | as stored (layers, HDR) |
-
-A `Pixel_View` is valid until the render that reads it returns. The caller
-doesn't write it in between, and nothing is copied into a store. The GPU
-backend uploads what a scene's views refer to as part of compiling it; the
-CPU reads them in place. That is the frame-scoped borrow onimite didn't need
-and odpdf does: its images are decoded per page, drawn, then dropped.
+| `RGBA8_Premul` | `RGBA8` with `.Premultiplied` |
+| `RGBA8_Straight` | `RGBA8` premultiplied after sampling (mip levels weight colour by alpha) |
+| `Luma8` | `(g, g, g, 1)` |
+| `Alpha8` | `(1, 1, 1, a)` (a stencil, matching `Gray8`) |
+| `RGBA16F` | `RGBA16F` as stored (layers, HDR) |
 
 ### Draws
 
@@ -1625,3 +1619,25 @@ both backends, svg, lottie and the tools.
    - `filter_image`, `layer_backdrop_blur` and hairlines of kept shapes:
      done, as `Scene_Image_Filter`, `Scene_Backdrop_Blur` and a hairline
      `Scene_Stroke` of a kept path; markers as `Scene_Markers`.
+
+## Device images (removal ledger)
+
+Canvas-owned image tables, per-frame pixel-op replay, keyed image
+aliases, `Pixel_View`, and `Image_Flag.Transient` are replaced by
+backend-allocated device images (`Image_Maker`, `image_publish`,
+`image_replace`, `image_destroy`) and internal per-frame targets/uploads in
+`Backend_Frame`:
+
+| removed API | replacement |
+| --- | --- |
+| `create_image`, `create_image_shared` | `Image_Maker` (`image_maker_init` / `make_image` / `image_maker_destroy`) + `image_publish` on workers, or `renderer_make_image` on the render thread |
+| `create_image_empty`, `create_image_shared_empty` | `renderer_create_target` (or `Frame_Image` in a `Scene`) |
+| `update_image`, `renderer_update_image`, `realloc_image` | whole-image `make_image(&m, src, flags, reuse)` + `image_replace` (cycling a small ring of reusable backings; frames carrying stale `Image_Info` skip drawing) |
+| `delete_image`, `renderer_release` | `image_destroy` (published `Image_Id` or unpublished/retired `Device_Image`) |
+| `renderer_create_image` | `renderer_make_image` |
+| `vgg.image_texture` | `vgg.image_store_texture` (inside `run_external`) or track caller-owned `gpu.Texture` directly |
+| `vgg.borrow_texture` | `vgg.wrap_texture` + `image_publish` / `image_replace` |
+| `Pixel_View` | `Image_Id` (published device image) or `Frame_Image` (per-frame render target) |
+| `Image_Flag.Transient` | internal per-frame targets (`Backend_Frame.frame_images`) / `Scene`'s `Frame_Image` |
+| `Image_Flag.Nearest`, `.Repeat_X`, `.Repeat_Y`, `.Flip_Y`, `image_set_flags` | per-draw `Image_Sampling` / `Image_Repeat` / `flip_y` on `paint_image*`, `run_program` (`channel_sampling`, `channel_repeat`), and `Scene_Image_Paint` |
+| `svg.renderer_bind(..., ^vg.Canvas, ...)` / `lottie.renderer_bind(..., ^vg.Canvas, ...)` | `svg.renderer_bind(..., ^vg.Renderer, ...)` / `lottie.renderer_bind(..., ^vg.Renderer, ...)` (and matching `renderer_unbind` / `renderer_destroy`) |

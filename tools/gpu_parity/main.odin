@@ -72,10 +72,10 @@ main :: proc() {
 	defer side_destroy(&sw_side)
 	defer side_destroy(&gpu_side)
 	sw_res, gpu_res: scenes.Resources
-	scenes.setup(&sw_side.c, &sw_res)
-	scenes.setup(&gpu_side.c, &gpu_res)
-	defer scenes.resources_destroy(&sw_side.c, &sw_res)
-	defer scenes.resources_destroy(&gpu_side.c, &gpu_res)
+	scenes.setup(&sw_side.r, &sw_side.c, &sw_res)
+	scenes.setup(&gpu_side.r, &gpu_side.c, &gpu_res)
+	defer scenes.resources_destroy(&sw_side.r, &sw_res)
+	defer scenes.resources_destroy(&gpu_side.r, &gpu_res)
 
 	failed := truth_check(&sw_side, &gpu_side)
 	for scene in scenes.ALL {
@@ -211,8 +211,8 @@ in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, side: ^Side, res: 
 	side_init(&fs, vgg.backend(&fresh))
 	defer side_destroy(&fs)
 	fres: scenes.Resources
-	scenes.setup(&fs.c, &fres)
-	defer scenes.resources_destroy(&fs.c, &fres)
+	scenes.setup(&fs.r, &fs.c, &fres)
+	defer scenes.resources_destroy(&fs.r, &fres)
 	fresh.frames_in_flight = 3
 	for _ in 0 ..< 2 {
 		scenes.draw_frame(&fs.c, scenes.ALL[0], &fres)
@@ -225,21 +225,13 @@ in_flight_check :: proc(out_dir: string, g: ^vgg.Gpu_Backend, side: ^Side, res: 
 	return scenes.report(out_dir, "in_flight_fresh", "sw", "gpu", want, shot.pixels, fd) && ok
 }
 
-// An update waits for the next frame's head, so an image read back right
-// after its frame's work is applied, with no frame drawn between, still
-// reads what was updated: whole, then a part over it.
+// A device image published and replaced via backing reuse reads back
+// immediately on the render thread with no frame rendered between.
 update_check :: proc(g: ^vgg.Gpu_Backend, side: ^Side) -> bool {
-	c := &side.c
-	px, part: [16 * 16 * 4]u8
+	px: [16 * 16 * 4]u8
 	for &v, i in px {
 		v = u8(i * 7)
 	}
-	for &v in part {
-		v = 200
-	}
-	id, _ := vg.create_image(c, vg.image_source_rgba(px[:], 16, 16))
-	defer vg.delete_image(c, id)
-	vg.update_image(c, id, vg.image_source_rgba(part[:], 8, 8), 4, 4)
 	want := px
 	for y in 4 ..< 12 {
 		for x in 4 ..< 12 {
@@ -248,10 +240,27 @@ update_check :: proc(g: ^vgg.Gpu_Backend, side: ^Side) -> bool {
 			}
 		}
 	}
-	f: vg.Frame
-	defer vg.frame_destroy(&f)
-	vg.canvas_take(c, &f)
-	vg.renderer_apply(&side.r, &f)
+	maker: vg.Image_Maker
+	if merr := vg.image_maker_init(&maker, &side.r); merr != nil {
+		fmt.println("FAIL update_check maker:", merr)
+		return false
+	}
+	defer vg.image_maker_destroy(&maker)
+	dev1, err1 := vg.make_image(&maker, vg.image_source_rgba(px[:], 16, 16))
+	if err1 != nil {
+		fmt.println("FAIL update_check make 1:", err1)
+		return false
+	}
+	id := vg.image_publish(&side.r, dev1)
+	defer vg.image_destroy(&side.r, id)
+	dev2, err2 := vg.make_image(&maker, vg.image_source_rgba(want[:], 16, 16))
+	if err2 != nil {
+		fmt.println("FAIL update_check make 2:", err2)
+		return false
+	}
+	var_id, prev := vg.image_replace(&side.r, id, dev2)
+	id = var_id
+	vg.image_destroy(&side.r, prev)
 	got, err := vg.renderer_read_image(&side.r, id)
 	defer delete(got)
 	if err != nil || !slice.equal(got, want[:]) {

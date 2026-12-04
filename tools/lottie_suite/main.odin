@@ -58,7 +58,7 @@ renderer_init :: proc(rd: ^Renderer, pool: ^work.Pool = nil) {
 }
 
 renderer_destroy :: proc(rd: ^Renderer) {
-	lottie.renderer_destroy(&rd.r, &rd.c)
+	lottie.renderer_destroy(&rd.r, &rd.vr)
 	vg.canvas_destroy(&rd.c)
 	vg.renderer_destroy(&rd.vr)
 	vg.software_backend_destroy(&rd.sw)
@@ -145,8 +145,8 @@ main :: proc() {
 			os.exit(1)
 		}
 		defer lottie.destroy(&doc)
-		lottie.renderer_bind(&rd.r, &rd.c, &doc)
-		defer lottie.renderer_unbind(&rd.r, &rd.c)
+		lottie.renderer_bind(&rd.r, &rd.vr, &doc)
+		defer lottie.renderer_unbind(&rd.r, &rd.vr)
 		for w in doc.warnings {
 			fmt.println("warning:", w)
 		}
@@ -182,7 +182,7 @@ main :: proc() {
 			fmt.printfln("FAIL %s (does not parse)", filepath.base(f))
 			continue
 		}
-		lottie.renderer_bind(&rd.r, &rd.c, &doc)
+		lottie.renderer_bind(&rd.r, &rd.vr, &doc)
 		stem := filepath.stem(f)
 		dir := filepath.dir(f)
 		infos, _ := os.read_all_directory_by_path(dir, context.temp_allocator)
@@ -248,7 +248,7 @@ main :: proc() {
 				fmt.printfln("     %s: %s", stem, w)
 			}
 		}
-		lottie.renderer_unbind(&rd.r, &rd.c)
+		lottie.renderer_unbind(&rd.r, &rd.vr)
 		lottie.destroy(&doc)
 		free_all(context.temp_allocator)
 	}
@@ -285,8 +285,8 @@ run_bench :: proc(rd: ^Renderer, path: string, n: int) {
 	vg.canvas_init(&rec, vg.renderer_target(&rd.vr))
 	defer vg.canvas_destroy(&rec)
 	rr: lottie.Renderer
-	defer lottie.renderer_destroy(&rr, &rec)
-	lottie.renderer_bind(&rr, &rec, &doc)
+	defer lottie.renderer_destroy(&rr, &rd.vr)
+	lottie.renderer_bind(&rr, &rd.vr, &doc)
 	w, h := u32(doc.width), u32(doc.height)
 	frame_at :: proc(doc: ^lottie.Document, i, n: int, span: f32) -> f32 {
 		return doc.in_frame + span * f32(i) / f32(max(n, 1))

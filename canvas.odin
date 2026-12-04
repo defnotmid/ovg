@@ -62,9 +62,6 @@ Recorder :: struct {
 	shape_words:           [dynamic]u32,
 	// Building the shapes of paths filled and stroked.
 	scratch:               Shape_Scratch,
-	// The canvas's images and their work since the last frame went
-	// (image.odin).
-	images:                Image_Table,
 	// Per-frame internal targets and uploads handed to the backend on submit.
 	frame_images:          [dynamic]Frame_Image_Desc,
 	frame_pixels:          [dynamic]u8,
@@ -134,7 +131,6 @@ canvas_init :: proc(c: ^Canvas, target: Target, allocator := context.allocator) 
 	}
 	shape_scratch_init(&c.scratch, allocator)
 	path_init(&c.clip_contours, allocator)
-	image_table_init(&c.images, target.owner, allocator)
 	gradient_store_init(&c.gradients, allocator)
 	slot_map_init(&c.programs, allocator)
 	append(&c.states, default_state())
@@ -163,7 +159,6 @@ canvas_destroy :: proc(c: ^Canvas) {
 	slot_map_destroy(&c.programs)
 	delete(c.program_ops)
 	delete(c.program_bytes)
-	image_table_destroy(&c.images)
 	gradient_store_destroy(&c.gradients)
 	c^ = {}
 }
@@ -251,14 +246,14 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 @(private)
 canvas_frame_target :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags = {.Premultiplied}) -> Image_Id {
 	idx := u32(len(c.frame_images))
-	info := Image_Info{flags - {.Transient}, w, h, format}
+	info := Image_Info{flags, w, h, format}
 	append(&c.frame_images, Frame_Image_Desc{kind = .Target, info = info})
 	return frame_image_id(idx, info)
 }
 
 @(private)
 canvas_frame_upload :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> Image_Id {
-	info := Image_Info{flags - {.Transient}, src.width, src.height, src.format}
+	info := Image_Info{flags, src.width, src.height, src.format}
 	row := int(src.width * bytes_per_pixel(src.format))
 	stride := int(image_source_stride(src))
 	start := len(c.frame_pixels)
@@ -449,67 +444,11 @@ rec_clear_rect :: proc(c: ^Canvas, x, y, width, height: u32, color: Color) {
 	)
 }
 
-// ---- images -------------------------------------------------------------------
-
-// An image of `width x height` texels of `format`, its contents undefined
-// until written. Its backing is made when the frame naming it is applied
-// (renderer_apply); a failure there leaves the id unbacked, reported by
-// the render.
-create_image_empty :: proc(c: ^Canvas, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (Image_Id, Error) {
-	return image_table_alloc(&c.images, {flags, width, height, format}), nil
-}
-
-// A keyed image: the renderer backs `key` once for every canvas that names
-// it, from `src` (whichever canvas's frame applies first). `stable`:
-// `src.data` stays valid and unchanged until every frame naming the key has
-// rendered, so it is borrowed, not copied (unless the image builds mips or
-// its rows have a stride). The renderer frees the backing on
-// renderer_release; delete_image drops only this canvas's id for it, and
-// realloc_image on it is .Unsupported_Operation (a new size or format is a
-// new key).
-create_image_shared :: proc(c: ^Canvas, src: Image_Source, key: u64, stable := false, flags: Image_Flags = {}) -> (Image_Id, Error) {
-	return image_table_keyed(&c.images, {flags, src.width, src.height, src.format}, src, key, stable)
-}
-
-// An empty keyed image (create_image_shared without a source): state
-// canvases share and the render writes, such as a feedback buffer or a
-// caller's texture (vgg.borrow_texture binds one under its key).
-create_image_shared_empty :: proc(c: ^Canvas, key: u64, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> (Image_Id, Error) {
-	return image_table_keyed(&c.images, {flags, width, height, format}, nil, key, false)
-}
-
-create_image :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> (id: Image_Id, err: Error) {
-	id = create_image_empty(c, src.width, src.height, src.format, flags) or_return
-	if update_err := image_table_update(&c.images, id, src, 0, 0); update_err != nil {
-		image_table_remove(&c.images, id)
-		return {}, update_err
-	}
-	return id, nil
-}
-
-// Writes `src` into image `id` at (x, y) when the frame is applied; the
-// pixels are copied now. A renderer's thread may write at once instead
-// (renderer_update_image).
-update_image :: proc(c: ^Canvas, id: Image_Id, src: Image_Source, x, y: u32) -> Error {
-	return image_table_update(&c.images, id, src, x, y)
-}
-
-delete_image :: proc(c: ^Canvas, id: Image_Id) {
-	image_table_remove(&c.images, id)
-	paint_rows_stale(c)
-}
-
 image_info :: proc "contextless" (id: Image_Id) -> (Image_Info, bool) {
 	if !image_id_valid(id) {
 		return {}, false
 	}
 	return id.info, true
-}
-
-realloc_image :: proc(c: ^Canvas, id: Image_Id, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> Error {
-	// An image paint's row bakes in its flags and format.
-	paint_rows_stale(c)
-	return image_table_realloc(&c.images, id, {flags, width, height, format})
 }
 
 // Writes `filter(source)` into `target` when the frame is flushed. Both
@@ -1025,29 +964,26 @@ rec_truncate :: proc(c: ^Canvas, m: Recorder_Mark) {
 // ---- frames ---------------------------------------------------------------------
 
 // A canvas's frame, as a renderer draws it (renderer_render): the tables a
-// backend reads, and the image and program work logged since the last
-// frame, which the renderer applies first. Flat arrays, reused frame after
-// frame: canvas_take swaps a canvas's into one, so both keep their
-// capacity.
+// backend reads, and the program work logged since the last frame, which the
+// renderer applies first. Flat arrays, reused frame after frame: canvas_take
+// swaps a canvas's into one, so both keep their capacity.
 Frame :: struct {
-	width:       u32,
-	height:      u32,
-	dpi:         f32,
-	paints:      [dynamic][5][4]f32,
-	draw_states: [dynamic]Draw_State,
-	commands:    [dynamic]Command,
-	bytes:       [dynamic]u8,
-	filters:     [dynamic]Image_Filter,
-	runs:        [dynamic]Program_Run,
-	shapes:      [dynamic]Shape_Instance,
-	shape_words: [dynamic]u32,
-	motion:      bool,
-	motions:     [dynamic]Shape_Motion,
-	image_ops    : [dynamic]Image_Op,
-	pixels       : [dynamic]u8,
-	frame_images : [dynamic]Frame_Image_Desc,
-	frame_pixels : [dynamic]u8,
-	program_ops  : [dynamic]Program_Op,
+	width:         u32,
+	height:        u32,
+	dpi:           f32,
+	paints:        [dynamic][5][4]f32,
+	draw_states:   [dynamic]Draw_State,
+	commands:      [dynamic]Command,
+	bytes:         [dynamic]u8,
+	filters:       [dynamic]Image_Filter,
+	runs:          [dynamic]Program_Run,
+	shapes:        [dynamic]Shape_Instance,
+	shape_words:   [dynamic]u32,
+	motion:        bool,
+	motions:       [dynamic]Shape_Motion,
+	frame_images:  [dynamic]Frame_Image_Desc,
+	frame_pixels:  [dynamic]u8,
+	program_ops:   [dynamic]Program_Op,
 	// The code program_ops carry (Program_Op's ranges).
 	program_bytes: [dynamic]u8,
 }
@@ -1062,8 +998,6 @@ frame_destroy :: proc(f: ^Frame) {
 	delete(f.shapes)
 	delete(f.shape_words)
 	delete(f.motions)
-	delete(f.image_ops)
-	delete(f.pixels)
 	delete(f.frame_images)
 	delete(f.frame_pixels)
 	delete(f.program_ops)
@@ -1104,7 +1038,6 @@ canvas_lend :: proc(c: ^Canvas) -> Frame {
 		paints = c.paints, draw_states = c.draw_states, commands = c.commands, bytes = c.bytes,
 		filters = c.filters, runs = c.runs, shapes = c.shapes, shape_words = c.shape_words,
 		motion = c.motion_blur, motions = c.motions,
-		image_ops = c.images.ops, pixels = c.images.pixels,
 		frame_images = c.frame_images, frame_pixels = c.frame_pixels,
 		program_ops = c.program_ops, program_bytes = c.program_bytes,
 	}
@@ -1126,8 +1059,6 @@ canvas_lent_done :: proc(c: ^Canvas) {
 	append(&c.shape_words, ..carried)
 	path_reset(&c.clip_contours)
 	clear(&c.motions)
-	clear(&c.images.ops)
-	clear(&c.images.pixels)
 	clear(&c.frame_images)
 	clear(&c.frame_pixels)
 	clear(&c.program_ops)
@@ -1169,8 +1100,6 @@ canvas_take :: proc(c: ^Canvas, out: ^Frame) {
 	swap_clear(&c.motions, &out.motions)
 	out.motion = c.motion_blur
 	frame_end(c)
-	swap_clear(&c.images.ops, &out.image_ops)
-	swap_clear(&c.images.pixels, &out.pixels)
 	swap_clear(&c.frame_images, &out.frame_images)
 	swap_clear(&c.frame_pixels, &out.frame_pixels)
 	swap_clear(&c.program_ops, &out.program_ops)

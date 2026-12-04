@@ -69,7 +69,6 @@ Scene_Renderer :: struct {
 	pre_images:    []Pre_Frame_Image,
 	// Each image's size in pixels, which its paints' transforms map from.
 	sizes:         [dynamic][2]u32,
-	rgba:          [dynamic]u8,
 	// Per open Layer_Push, the mask its pop draws (0: none), as
 	// scene_mask_ready made it ready.
 	layer_masks: [dynamic]Scene_Layer_Mask,
@@ -394,7 +393,6 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 	r.images = make([dynamic]Image_Id, allocator)
 	r.image_started = make([dynamic]bool, allocator)
 	r.sizes = make([dynamic][2]u32, allocator)
-	r.rgba = make([dynamic]u8, allocator)
 	r.layer_masks = make([dynamic]Scene_Layer_Mask, allocator)
 	r.pushed_layer = make([dynamic]bool, allocator)
 	r.mask_images = make([dynamic]Image_Id, allocator)
@@ -422,7 +420,6 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Canvas) {
 	delete(r.images)
 	delete(r.image_started)
 	delete(r.sizes)
-	delete(r.rgba)
 	delete(r.layer_masks)
 	delete(r.pushed_layer)
 	delete(r.mask_images)
@@ -450,7 +447,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 		return p
 	}
 	// Images: a store image must have .Generate_Mipmaps when a paint reads
-	// it with .Area; views and frame images allocate mips when any paint asks.
+	// it with .Area; frame images allocate mips when any paint asks.
 	reads := r.reads
 	for img, i in s.images {
 		if id, stored := img.(Image_Id); stored && reads[i].named && reads[i].sampling == .Area {
@@ -476,9 +473,6 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 			r.images[i] = v
 			info, _ := image_info(v)
 			r.sizes[i] = {info.width, info.height}
-		case Pixel_View:
-			r.images[i] = scene_upload(r, c, v, reads[i])
-			r.sizes[i] = {v.width, v.height}
 		case Frame_Image:
 			r.sizes[i] = {v.width, v.height}
 		}
@@ -852,14 +846,13 @@ scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene) -> Sce
 				continue
 			}
 			if ip, is_image := s.paints[paint - 1].(Scene_Image_Paint); is_image {
-				if view, is_view := s.images[ip.image - 1].(Pixel_View); !is_view || view.format != .Alpha8 {
+				if img_id, is_id := s.images[ip.image - 1].(Image_Id); !is_id || img_id.info.format != .Gray8 {
 					return {.Unsupported, .Draws, int(k)}
 				}
 			}
 		}
 	}
-	// Track whether any paint asks for .Area sampling on an image (for
-	// stored images requiring .Generate_Mipmaps and Pixel_View mip upload).
+	// Track whether any paint asks for .Area sampling on an image.
 	reads, _, _ := scene_sampling(s)
 	r.reads = reads
 	return {}
@@ -872,8 +865,6 @@ scene_image_size :: proc(c: ^Canvas, s: ^Scene, id: Scene_Image_Id) -> [2]u32 {
 	case Image_Id:
 		info, _ := image_info(v)
 		return {info.width, info.height}
-	case Pixel_View:
-		return {v.width, v.height}
 	case Frame_Image:
 		return {v.width, v.height}
 	}
@@ -881,7 +872,7 @@ scene_image_size :: proc(c: ^Canvas, s: ^Scene, id: Scene_Image_Id) -> [2]u32 {
 }
 
 // How an image's paints read it: Area when any paint asks for Area
-// (stored images must keep mipmaps; Pixel_View uploads build them).
+// (stored images must keep mipmaps).
 @(private)
 Scene_Image_Read :: struct {
 	named:    bool,
@@ -908,41 +899,6 @@ scene_sampling :: proc(s: ^Scene) -> (reads: []Scene_Image_Read, bad: int, ok: b
 @(private = "file")
 scene_image_flags :: proc "contextless" (read: Scene_Image_Read) -> Image_Flags {
 	return {.Generate_Mipmaps} if read.sampling == .Area else {}
-}
-
-// A borrowed view as an image of this render, in the format it says.
-@(private = "file")
-scene_upload :: proc(r: ^Scene_Renderer, c: ^Canvas, v: Pixel_View, read: Scene_Image_Read) -> Image_Id {
-	src := Image_Source{width = v.width, height = v.height, data = v.data, row_stride = v.stride}
-	flags: Image_Flags
-	switch v.format {
-	case .RGBA8_Premul:
-		src.format = .RGBA8
-		flags = {.Premultiplied}
-	case .RGBA8_Straight:
-		src.format = .RGBA8
-	case .Alpha8:
-		// Gray8 samples as (1, 1, 1, g): a stencil.
-		src.format = .Gray8
-	case .Luma8:
-		// (g, g, g, 1), as opaque RGBA.
-		resize(&r.rgba, int(v.width * v.height * 4))
-		stride := int(v.stride) if v.stride != 0 else int(v.width)
-		for y in 0 ..< int(v.height) {
-			for x in 0 ..< int(v.width) {
-				g := v.data[y * stride + x]
-				o := (y * int(v.width) + x) * 4
-				r.rgba[o], r.rgba[o + 1], r.rgba[o + 2], r.rgba[o + 3] = g, g, g, 255
-			}
-		}
-		src = image_source_rgba(r.rgba[:], v.width, v.height)
-		flags = {.Premultiplied}
-	case .RGBA16F:
-		src.format = .RGBA16F
-		flags = {.Premultiplied}
-	}
-	flags += scene_image_flags(read)
-	return canvas_frame_upload(c, src, flags)
 }
 
 @(private = "file")
@@ -2255,7 +2211,7 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
 	t := &r.tiles[id - 1]
 	cell := s.patterns[id - 1]
-	flags := Image_Flags{.Premultiplied, .Transient}
+	flags := Image_Flags{.Premultiplied}
 	clip_rect := Rect{cell.clip.minx, cell.clip.miny, cell.clip.maxx - cell.clip.minx, cell.clip.maxy - cell.clip.miny}
 	save(c)
 	reset_transform(c)

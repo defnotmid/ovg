@@ -274,7 +274,7 @@ test_scene_program_external :: proc(t: ^testing.T) {
 	c := &scene_t.canvas
 	prog, perr := create_program(c, {uniform_size = 16, cpu = effects_program_cpu})
 	testing.expect_value(t, perr, Error.None)
-	target, _ := create_image_empty(c, 2, 1, .RGBA8, {.Premultiplied})
+	target, _ := renderer_create_target(&scene_t.renderer, 2, 1, .RGBA8, {.Premultiplied})
 	probe := Effects_Probe{image = target}
 
 	s: Scene
@@ -334,15 +334,10 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	scene_add_filter(&s, fa, {Scene_Image_Id(3)})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Handle_Out_Of_Range, .Filters, 0})
 
-	// A program into a borrowed view, and one reading its own target.
+	// A program reading its own target.
 	id, square, look = add(&s)
-	px := [4]u8{}
-	view := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
-	scene_draw(&s, Scene_Program{target = view})
-	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
-	id, square, look = add(&s)
-	stored, _ := create_image_empty(&tg.canvas, 1, 1, .RGBA8, {.Premultiplied})
-	defer delete_image(&tg.canvas, stored)
+	stored, _ := renderer_create_target(&tg.renderer, 1, 1, .RGBA8, {.Premultiplied})
+	defer image_destroy(&tg.renderer, stored)
 	own := scene_add_image(&s, stored)
 	scene_draw(&s, Scene_Program{target = own, channels = {own, 0, 0, 0}})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
@@ -352,15 +347,9 @@ test_scene_effects_rejected :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_External{})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Missing_Handle, .Draws, 0})
 
-	// Markers with neither fill nor stroke; an image filter into a view; a
-	// backdrop blur in a mask's draws.
+	// Markers with neither fill nor stroke; a backdrop blur in a mask's draws.
 	id, square, look = add(&s)
 	scene_draw(&s, Scene_Markers{kind = .Circle, radius = 2, transform = id, look = {opacity = 1}})
-	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
-	id, square, look = add(&s)
-	view = scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
-	own = scene_add_image(&s, stored)
-	scene_draw(&s, Scene_Image_Filter{target = view, source = own, filter = scene_add_image_filter(&s, Gaussian_Blur{1})})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
 	id, square, look = add(&s)
 	r = scene_add_draws(&s, {Scene_Backdrop_Blur{path = square, transform = id, sigma = 1, opacity = 1}})
@@ -417,13 +406,13 @@ test_scene_canvas_draws_match :: proc(t: ^testing.T) {
 		v := u8(255) if (i % 16) / 4 % 2 == 0 else 0
 		stripes[i * 4], stripes[i * 4 + 1], stripes[i * 4 + 2], stripes[i * 4 + 3] = v, v, v, 255
 	}
-	images :: proc(c: ^Canvas, stripes: []u8) -> (source, target: Image_Id) {
-		source, _ = create_image(c, {.RGBA8, stripes, 16, 16, 0}, {.Premultiplied})
-		target, _ = create_image_empty(c, 16, 16, .RGBA8, {.Premultiplied})
+	images :: proc(vr: ^Renderer, stripes: []u8) -> (source, target: Image_Id) {
+		source, _ = renderer_make_image(vr, {.RGBA8, stripes, 16, 16, 0}, {.Premultiplied})
+		target, _ = renderer_create_target(vr, 16, 16, .RGBA8, {.Premultiplied})
 		return
 	}
-	s_src, s_dst := images(&scene_t.canvas, stripes[:])
-	c_src, c_dst := images(&canvas_t.canvas, stripes[:])
+	s_src, s_dst := images(&scene_t.renderer, stripes[:])
+	c_src, c_dst := images(&canvas_t.renderer, stripes[:])
 
 	s: Scene
 	scene_init(&s)
@@ -493,8 +482,8 @@ test_scene_targets_match_canvas :: proc(t: ^testing.T) {
 	for &b in grey {
 		b = 128
 	}
-	s_store, _ := create_image(&scene_t.canvas, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
-	c_store, _ := create_image(&canvas_t.canvas, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
+	s_store, _ := renderer_make_image(&scene_t.renderer, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
+	c_store, _ := renderer_make_image(&canvas_t.renderer, {.RGBA8, grey[:], 12, 12, 0}, {.Premultiplied})
 	tri := [3]Vec2{{1, 1}, {7, 2}, {3, 7}}
 	bar := [4]Vec2{{0, 5}, {8, 5}, {8, 6.5}, {0, 6.5}}
 	disc := [4]Vec2{{2, 2}, {10, 3}, {9, 10}, {3, 9}}
@@ -598,31 +587,25 @@ test_scene_targets_rejected :: proc(t: ^testing.T) {
 	scene_draw(&s, Scene_Fill{path = square, transform = id, look = reader})
 	scene_draw(&s, Target_Pop{})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Dependency_Order, .Draws, 1})
-	// A bracket into a view, one inside a bracket of the same image, one
-	// in a mask's draws, and a layer closed by a Target_Pop.
-	id, square, frame, reader = begin(&s)
-	px := [4]u8{}
-	view := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
-	scene_draw(&s, Target_Push{view})
-	scene_draw(&s, Target_Pop{})
-	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
-	id, square, frame, reader = begin(&s)
+	// A bracket inside a bracket of the same image, one in a mask's draws,
+	// and a layer closed by a Target_Pop.
+	id, square, frame, _ = begin(&s)
 	scene_draw(&s, Target_Push{frame})
 	scene_draw(&s, Target_Push{frame})
 	scene_draw(&s, Target_Pop{})
 	scene_draw(&s, Target_Pop{})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 1})
-	id, square, frame, reader = begin(&s)
+	id, square, frame, _ = begin(&s)
 	r := scene_add_draws(&s, {Target_Push{frame}, Target_Pop{}})
 	append(&s.masks, Scene_Mask{draws = r})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Misplaced, .Draws, 0})
-	id, square, frame, reader = begin(&s)
+	id, square, frame, _ = begin(&s)
 	scene_draw(&s, Target_Push{frame})
 	scene_draw(&s, Layer_Push{opacity = 1})
 	scene_draw(&s, Target_Pop{})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Unbalanced, .Draws, 2})
 	// A frame image of no size.
-	id, square, frame, reader = begin(&s)
+	id, square, frame, _ = begin(&s)
 	scene_add_image(&s, Frame_Image{0, 4, .RGBA8_Premul})
 	testing.expect_value(t, scene_check(&s), Scene_Problem{.Invalid_Image, .Images, 1})
 	// scene_record: a bracket inside a layer.
