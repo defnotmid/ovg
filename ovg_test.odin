@@ -1732,7 +1732,10 @@ test_sw_no_allocation_when_warm :: proc(t: ^testing.T) {
 	defer text_layout_destroy(&l)
 	frame :: proc(r: ^Renderer, c: ^Canvas, p: ^Path, fonts: ^Font_Collection, l: ^Text_Layout, i: int) {
 		clear_rect(c, 0, 0, 64, 64, WHITE)
-		stops := [?]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgba(0, 255, 0, 128)}, {1, rgb(0, 0, 255)}}
+		// On the temp allocator, not the stack: the canvas outlives this proc, and
+		// Odin warns that fill_path may keep the stops (it copies them, as
+		// test_gradient_stops_not_retained shows).
+		stops := new_clone([?]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgba(0, 255, 0, 128)}, {1, rgb(0, 0, 255)}}, context.temp_allocator)
 		layer_push(c, {opacity = 0.8})
 		layer_push(c, {blur = 1})
 		path_reset(p)
@@ -2003,7 +2006,10 @@ test_animated_gradient_ramps :: proc(t: ^testing.T) {
 		p: Path
 		defer path_destroy(&p)
 		for g in 0 ..< 3 {
-			stops := [?]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.2 + 0.01 * f32(k) + 0.1 * f32(g), rgb(0, u8(80 * g), 255)}, {1, rgb(0, 0, 0)}}
+			// On the temp allocator, not the stack: the canvas outlives this proc, and
+			// Odin warns that fill_path may keep the stops (it copies them, as
+			// test_gradient_stops_not_retained shows).
+			stops := new_clone([?]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.2 + 0.01 * f32(k) + 0.1 * f32(g), rgb(0, u8(80 * g), 255)}, {1, rgb(0, 0, 0)}}, context.temp_allocator)
 			path_reset(&p)
 			path_rect(&p, f32(g) * 21, 0, 21, 16)
 			fill_path(c, &p, paint_linear_gradient_stops(f32(g) * 21, 0, f32(g) * 21 + 21, 0, stops[:]))

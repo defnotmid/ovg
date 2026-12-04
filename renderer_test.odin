@@ -25,7 +25,10 @@ taken_scene_draw :: proc(s: ^Taken_Scene, r: ^Renderer, c: ^Canvas, frame: int) 
 		s.image, _ = renderer_make_image(r, image_source_rgba(s.pixels[:], 16, 16), {.Premultiplied})
 	}
 	// A gradient whose stops change every other frame.
-	stops := [3]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgba(0, 255, 0, 128)}, {1, rgb(0, u8(frame / 2 * 60), 255)}}
+	// On the temp allocator, not the stack: the canvas outlives this proc, and
+	// Odin warns that fill_path may keep the stops (it copies them, as
+	// test_gradient_stops_not_retained shows).
+	stops := new_clone([3]Gradient_Stop{{0, rgb(255, 0, 0)}, {0.5, rgba(0, 255, 0, 128)}, {1, rgb(0, u8(frame / 2 * 60), 255)}}, context.temp_allocator)
 	path_reset(&s.path)
 	path_rect(&s.path, 4, 4, 40, 30)
 	fill_path(c, &s.path, paint_linear_gradient_stops(4, 4, 44, 34, stops[:]))
