@@ -40,7 +40,9 @@ Added in ovg:
 - **SVG import** (`ovg/svg`): `svg.parse` / `svg.draw` with CSS styling, `<use>`, gradients,
   patterns, masks, filters, markers (with context-fill and context-stroke),
   paint-order and text, plus per-element overrides for animation
-  (1419 of the resvg test suite's 1817 tests).
+  (agrees with resvg's own renders on 1507 of its suite's 1817 tests,
+  and passes 267 of 377 standalone SVG reftests from
+  web-platform-tests).
 - **Lottie import** (`ovg/lottie`): `lottie.parse` / `lottie.draw` for After Effects
   (Bodymovin) animations: precomps, mattes, masks, trim paths, eased
   keyframes, layer effects (blur, drop shadow, fill, tint, tritone) and
@@ -76,7 +78,7 @@ dev-2026-12, as CI does, and needs nothing else:
 
 | package | needs |
 | --- | --- |
-| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image` ([oicut](https://github.com/defnotmid/oicut) v0.1.18), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.25), `deps:oplat/work` ([oplat](https://github.com/defnotmid/oplat) v0.1.15) |
+| `ovg` (core + software backend) | `deps:oglyph/font`, `deps:oglyph/shape`, `deps:oglyph/collection` ([oglyph](https://github.com/defnotmid/oglyph) v0.1.6), `deps:ocurves` ([ocurves](https://github.com/defnotmid/ocurves) v0.1.5), `deps:oicut/image` ([oicut](https://github.com/defnotmid/oicut) v0.1.18), `deps:oksl` ([oksl](https://github.com/defnotmid/oksl) v0.1.26), `deps:oplat/work` ([oplat](https://github.com/defnotmid/oplat) v0.1.15) |
 | `ovg/svg` (SVG import), `ovg/lottie` (Lottie import) | `ovg`; packages on top of core, so a program that reads neither imports only `ovg` |
 | `ovg/gpu` (GPU backend on oplat) | `ovg`, `deps:oplat/gpu` ([oplat](https://github.com/defnotmid/oplat) v0.1.15); Vulkan 1.3 or Metal 3 at runtime |
 
@@ -87,7 +89,7 @@ git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.6 https://github.com/defnotmid/oglyph
 git clone -b v0.1.5 https://github.com/defnotmid/ocurves
 git clone -b v0.1.18 https://github.com/defnotmid/oicut
-git clone -b v0.1.25 https://github.com/defnotmid/oksl
+git clone -b v0.1.26 https://github.com/defnotmid/oksl
 git clone -b v0.1.15 https://github.com/defnotmid/oplat   # for ovg/gpu and Software_Backend.pool
 ```
 
@@ -637,19 +639,17 @@ svg.draw(&c, &r, &doc, &text, vg.transform_scaling(w / doc.width, h / doc.height
   (a pixel is off beyond 24/255 premultiplied; a test passes with at most 1%
   off). Over the whole suite at resvg e627252 (1817 files, every
   directory, unsupported features included, fonts from the suite for text)
-  1419 pass (78.1%): shapes 133/133, masking 97/101, painting 301/324,
-  paint servers 148/172, filters 311/418, structure 194/271, text 235/398;
-  1545 (85.0%) with a 48/255, 2% tolerance. Of the 398 misses, 112 use a
-  feature listed as unsupported above (CSS filter functions 26, feImage
-  referencing an element 21, text-decoration 19, textLength 12, ...), 117
-  one ovg ignores without a warning (writing-mode 20, transform-origin 20,
-  baseline-shift 19, font variations in CSS 17, ...), 49 are off only
-  within tolerance (anti-aliasing levels the reference PNGs round, small
-  lighting differences; all pass at 48/255) and 94 are bugs in supported
-  features; 25 have a disputed reference or no defined result, and one
-  isn't UTF-8. `-bench:`
+  ovg agrees with resvg's own renders on 1507 tests (82.9%): shapes
+  133/133, masking 97/101, painting 306/324, paint servers 141/172,
+  filters 377/418, structure 215/271, text 238/398; resvg's reference
+  PNGs are its own output, so the full suite serves as a regression
+  signal alongside the standalone WPT suite below. `-bench:`
   times a file: a 1.9 MB Inkscape illustration (16 k shapes) parses in 32
   ms and records in 12 ms.
+- `tools/wpt_suite` checks standalone SVG reftests from web-platform-tests
+  (pinned at WPT commit `d4717eda`) against their own reference SVGs
+  using the software backend: 267 of 377 clean supported tests pass
+  (70.8%; 422 run in total including 45 tests that use unsupported CSS).
 
 ## Untrusted input
 
@@ -1278,6 +1278,8 @@ odin test . -collection:deps=.. -vet -strict-style    # core + software backend
 odin test svg -collection:deps=.. -vet -strict-style  # SVG import: parsing, drawing, hostile files
 odin test lottie -collection:deps=.. -vet -strict-style # Lottie import: parsing, drawing, hostile files
 ./tools/svg_suite/run.sh                              # SVG import vs resvg reference PNGs
+odin test tools/wpt_suite -collection:deps=.. -vet -strict-style   # WPT reftest runner unit tests
+odin run tools/wpt_suite -collection:deps=.. -- path/to/wpt       # WPT standalone SVG reftests
 ./tools/lottie_suite/run.sh                           # Lottie import vs lottie-web reference PNGs
 odin run tools/bench -collection:deps=.. -o:speed     # CPU time and allocations per warm frame, generated workloads
 odin check gpu -collection:deps=.. -no-entry-point -vet -strict-style  # GPU backend (oplat)
