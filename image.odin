@@ -40,14 +40,8 @@ Image_Flag :: enum u32 {
 	// whole updates only (.Unsupported_Operation otherwise) and is never a
 	// render target.
 	Generate_Mipmaps,
-	Repeat_X,
-	Repeat_Y,
-	// Sample the image upside down.
-	Flip_Y,
 	// RGBA8 pixels are already premultiplied by alpha.
 	Premultiplied,
-	// Nearest-neighbour sampling instead of bilinear.
-	Nearest,
 	// Contents last through one render: they are undefined when a render
 	// starts, so each frame clears or overwrites the image before reading
 	// it, and nothing writes or reads it between renders (an update or a
@@ -57,6 +51,19 @@ Image_Flag :: enum u32 {
 	Transient,
 }
 Image_Flags :: bit_set[Image_Flag;u32]
+
+// How an image draw or program channel samples texels and wraps past edges.
+Image_Sampling :: enum u8 {
+	Linear,
+	Nearest,
+	Area,
+}
+
+Repeat_Axis :: enum u8 {
+	X,
+	Y,
+}
+Image_Repeat :: bit_set[Repeat_Axis;u8]
 
 // Borrowed pixel data for an upload. `row_stride == 0` means tightly packed.
 Image_Source :: struct {
@@ -90,9 +97,11 @@ Image_Info :: struct {
 	format: Pixel_Format,
 }
 
-// Handle to a canvas image. The zero value is "no image".
+// Handle to an image, carrying its size, format, and intrinsic flags so
+// recording reads nothing shared. The zero value is "no image".
 Image_Id :: struct {
-	key: Key,
+	key:  Key,
+	info: Image_Info,
 }
 
 image_id_valid :: #force_inline proc "contextless" (id: Image_Id) -> bool {
@@ -703,9 +712,9 @@ image_id_slot :: #force_inline proc "contextless" (id: Image_Id) -> Key {
 }
 
 @(private)
-image_id_make :: #force_inline proc "contextless" (owner: u32, slot: Key) -> Image_Id {
+image_id_make :: #force_inline proc "contextless" (owner: u32, slot: Key, info := Image_Info{}) -> Image_Id {
 	ensure_contextless(slot.idx < IMAGE_SLOTS, "a canvas keeps fewer than IMAGE_SLOTS images alive")
-	return {{owner << 16 | slot.idx, slot.gen}}
+	return {{owner << 16 | slot.idx, slot.gen}, info}
 }
 
 // ---- a canvas's images ---------------------------------------------------------------
@@ -748,8 +757,6 @@ Image_Op_Kind :: enum u8 {
 	// A stand-in id (image_table_alloc_virtual) naming the image it stands
 	// for (`stands_for`) until its Remove.
 	Stand_In,
-	// New sampling flags (image_set_flags): the backing and its pixels stay.
-	Set_Flags,
 }
 
 // One step of a canvas's image work, applied in order.
@@ -788,7 +795,7 @@ image_table_destroy :: proc(t: ^Image_Table) {
 
 @(private)
 image_table_insert :: proc(t: ^Image_Table, r: Image_Record) -> Image_Id {
-	return image_id_make(t.owner, slot_map_insert(&t.entries, r))
+	return image_id_make(t.owner, slot_map_insert(&t.entries, r), r.info)
 }
 
 // Image `id`'s record, nil for another canvas's id or a stale one.
@@ -875,21 +882,6 @@ image_table_realloc :: proc(t: ^Image_Table, id: Image_Id, info: Image_Info) -> 
 	}
 	r.info = info
 	append(&t.ops, Image_Op{kind = .Realloc, id = id, info = info})
-	return nil
-}
-
-// New sampling flags (Nearest, Repeat_X, Repeat_Y, Flip_Y) for `id`, its
-// backing and pixels kept: the canvas's own entry carries them, so canvases
-// naming one keyed image may sample it differently.
-@(private)
-image_table_set_flags :: proc(t: ^Image_Table, id: Image_Id, flags: Image_Flags) -> Error {
-	r := image_table_get(t, id)
-	if r == nil {
-		return .Image_Id_Not_Found
-	}
-	SAMPLING :: Image_Flags{.Nearest, .Repeat_X, .Repeat_Y, .Flip_Y}
-	r.info.flags = r.info.flags - SAMPLING + (flags & SAMPLING)
-	append(&t.ops, Image_Op{kind = .Set_Flags, id = id, info = r.info})
 	return nil
 }
 
@@ -1003,9 +995,7 @@ image_store_get :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Entry, bool) {
 		if backing == nil {
 			return {}, false
 		}
-		out := backing^
-		out.info = e.info
-		return out, true
+		return backing^, true
 	}
 	return e^, true
 }

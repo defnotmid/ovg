@@ -469,23 +469,17 @@ delete_image :: proc(c: ^Canvas, id: Image_Id) {
 	paint_rows_stale(c)
 }
 
-image_info :: proc(c: ^Canvas, id: Image_Id) -> (Image_Info, bool) {
-	return image_table_info(&c.images, id)
+image_info :: proc "contextless" (id: Image_Id) -> (Image_Info, bool) {
+	if !image_id_valid(id) {
+		return {}, false
+	}
+	return id.info, true
 }
 
 realloc_image :: proc(c: ^Canvas, id: Image_Id, width, height: u32, format: Pixel_Format, flags: Image_Flags = {}) -> Error {
 	// An image paint's row bakes in its flags and format.
 	paint_rows_stale(c)
 	return image_table_realloc(&c.images, id, {flags, width, height, format})
-}
-
-// New sampling flags for image `id` (.Nearest, .Repeat_X, .Repeat_Y,
-// .Flip_Y; the others stay): its backing and pixels are kept, and paint
-// rows made from it stop serving Paint_Slots. Keyed images take them per
-// canvas.
-image_set_flags :: proc(c: ^Canvas, id: Image_Id, flags: Image_Flags) -> Error {
-	paint_rows_stale(c)
-	return image_table_set_flags(&c.images, id, flags)
 }
 
 // Writes `filter(source)` into `target` when the frame is flushed. Both
@@ -560,16 +554,24 @@ stroke_path_row :: proc(c: ^Canvas, p: ^Path, stroke: Stroke_Settings, row: Pain
 // transform), its tint white at `alpha`, read as the recorder reads images
 // now.
 @(private)
-image_row :: proc(c: ^Canvas, id: Image_Id, at, size: Vec2, alpha: f32 = 1) -> Paint_Row {
-	p := params_image(&c.images, id, at, size, 0, {1, 1, 1, alpha}, state(c).transform)
+image_row :: proc(
+	c: ^Canvas,
+	id: Image_Id,
+	at, size: Vec2,
+	alpha: f32 = 1,
+	sampling := Image_Sampling.Linear,
+	repeat := Image_Repeat{},
+	flip_y := false,
+) -> Paint_Row {
+	p := params_image(id, at, size, 0, {1, 1, 1, alpha}, state(c).transform, sampling = sampling, flip_y = flip_y)
 	params_image_read(c, &p)
-	return {add_paint(c, p), id, true}
+	return {add_paint(c, p), id, true, sampling, repeat}
 }
 
 // The row of one colour.
 @(private)
 color_row :: proc(c: ^Canvas, color: Color) -> Paint_Row {
-	return {add_paint(c, params_color(color)), {}, true}
+	return {row = add_paint(c, params_color(color)), made = true}
 }
 
 // The canvas's builder's curves as pieces of the frame's words, in an
@@ -629,9 +631,11 @@ Paint_Slot :: struct {
 // (Command.image), made by rec_paint_row and named by every draw of the
 // paint, whatever state each is drawn under (its Draw_State).
 Paint_Row :: struct {
-	row:   u32,
-	image: Image_Id,
-	made:  bool,
+	row:      u32,
+	image:    Image_Id,
+	made:     bool,
+	sampling: Image_Sampling,
+	repeat:   Image_Repeat,
 }
 
 // Markers `radius` pixels (half a square's side, a circle's radius) at each
@@ -744,11 +748,17 @@ gradient_opaque :: proc "contextless" (gc: Gradient_Colors) -> bool {
 }
 
 // The command a draw of paint row `p` takes under the current state: its
-// blend and axis-aligned scissor, and the paint's image.
+// blend and axis-aligned scissor, and the paint's image and sampling.
 @(private)
 paint_command :: proc(c: ^Canvas, p: Paint_Row) -> Command {
 	draw_state_row(c)
-	return {composite_operation = state(c).composite_operation, scissor_rect = c.state_rect, image = p.image}
+	return {
+		composite_operation = state(c).composite_operation,
+		scissor_rect        = c.state_rect,
+		image               = p.image,
+		image_sampling      = p.sampling,
+		image_repeat        = p.repeat,
+	}
 }
 
 // The current state's row of the frame's draw states: its scissor, clip
@@ -833,7 +843,7 @@ push_shape_in :: proc(c: ^Canvas, base: Command, inst: Shape_Instance, row: u32,
 	at := u32(len(c.shapes) - 1)
 	if n := len(c.commands); n > 0 {
 		last := &c.commands[n - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[inst.state].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.key == base.image.key && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[inst.state].clip {
 			d.instances.count += 1
 			return
 		}
@@ -857,7 +867,7 @@ commit_instances :: proc(c: ^Canvas, base: Command, start: int, group: u32 = 0) 
 	at := u32(start)
 	if k := len(c.commands); k > 0 {
 		last := &c.commands[k - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.key == base.image.key && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
 			d.instances.count += u32(n)
 			return
 		}
@@ -880,7 +890,7 @@ push_instances :: proc(c: ^Canvas, base: Command, n: int, group: u32 = 0) {
 	// A group is one call's: never one with the last.
 	if k := len(c.commands); k > 0 && group == 0 {
 		last := &c.commands[k - 1]
-		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image == base.image && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
+		if d, ok := &last.type.(Cmd_Draw_Shapes); ok && d.instances.start + d.instances.count == at && d.group == group && last.image.key == base.image.key && last.image_sampling == base.image_sampling && last.image_repeat == base.image_repeat && last.composite_operation == base.composite_operation && last.scissor_rect == base.scissor_rect && c.draw_states[c.shapes[at - 1].state].clip == c.draw_states[c.shapes[at].state].clip {
 			d.instances.count += u32(n)
 			return
 		}
@@ -1147,9 +1157,18 @@ params_color :: proc "contextless" (color: Color) -> Params {
 // true (supersampled pattern tiles only), minified axes select `Fill_Image_Pattern`
 // with up to 4x4 sub-pixel taps over the pixel footprint.
 @(private)
-params_image :: proc(images: ^Image_Table, id: Image_Id, at, size: Vec2, angle: f32, tint: Color, global: Transform2D, supersample := false) -> Params {
+params_image :: proc(
+	id: Image_Id,
+	at, size: Vec2,
+	angle: f32,
+	tint: Color,
+	global: Transform2D,
+	supersample := false,
+	sampling := Image_Sampling.Linear,
+	flip_y := false,
+) -> Params {
 	p := default_params()
-	info, ok := image_table_info(images, id)
+	info, ok := image_info(id)
 	if !ok {
 		return p
 	}
@@ -1162,7 +1181,7 @@ params_image :: proc(images: ^Image_Table, id: Image_Id, at, size: Vec2, angle: 
 	t[5] += at.y
 	t = transform_multiply(t, global)
 	inv: Transform2D
-	if .Flip_Y in info.flags {
+	if flip_y {
 		m := transform_multiply(transform_translation(0, size.y * 0.5), t)
 		m = transform_multiply(transform_scaling(1, -1), m)
 		m = transform_multiply(transform_translation(0, -size.y * 0.5), m)
@@ -1172,12 +1191,12 @@ params_image :: proc(images: ^Image_Table, id: Image_Id, at, size: Vec2, angle: 
 	}
 	p.shader_type = .Fill_Image
 	p.tex_type = u8(tex_type_for(info))
-	p.nearest = .Nearest in info.flags
+	p.nearest = sampling == .Nearest
 	// Level 0's texels a pixel's step moves by, along x and along y.
 	sx, sy := f32(info.width) / size.x, f32(info.height) / size.y
 	step := max(inv[0] * inv[0] * sx * sx + inv[1] * inv[1] * sy * sy, inv[2] * inv[2] * sx * sx + inv[3] * inv[3] * sy * sy)
 	p.image_lod = 0.5 * math.log2(step) if step > 1 else 0
-	if supersample && .Nearest not_in info.flags && .Generate_Mipmaps not_in info.flags {
+	if supersample && sampling != .Nearest && .Generate_Mipmaps not_in info.flags {
 		tx_dx := inv[0] * sx if info.width > 1 else 0
 		ty_dx := inv[1] * sy if info.height > 1 else 0
 		tx_dy := inv[2] * sx if info.width > 1 else 0

@@ -42,9 +42,8 @@ Renderer :: struct {
 	clip:        vg.Path,
 	// Per document id: the override index, or -1.
 	override_of: [dynamic]i32,
-	// Canvas images of the bound document's bitmaps, by bitmap: smooth,
-	// then nearest (made only for bitmaps an image draws pixelated).
-	images:      [dynamic][2]vg.Image_Id,
+	// Canvas images of the bound document's bitmaps, one per bitmap.
+	images:      [dynamic]vg.Image_Id,
 	// The limits the last `draw` reached.
 	limited:     bit_set[vg.Limit],
 }
@@ -63,42 +62,24 @@ SVG_BITMAP_KEYS :: u64(1) << 63
 // the renderer (one renderer per render, its documents loaded first): a
 // backend that reads images from memory draws the document's own pixels.
 renderer_bind :: proc(r: ^Renderer, c: ^vg.Canvas, doc: ^Document, shared := false) {
-	// What this puts on the temp allocator goes when it returns.
-	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	renderer_unbind(r, c)
 	resize(&r.images, len(doc.bitmaps))
-	pixelated := make([]bool, len(doc.bitmaps), context.temp_allocator)
-	for im in doc.images {
-		if im.pixelated && im.bitmap >= 0 {
-			pixelated[im.bitmap] = true
-		}
-	}
 	for &b, i in doc.bitmaps {
 		src := vg.image_source_rgba(b.pixels, b.width, b.height)
 		if !shared {
-			r.images[i][0], _ = vg.create_image(c, src)
-			if pixelated[i] {
-				r.images[i][1], _ = vg.create_image(c, src, {.Nearest})
-			}
+			r.images[i], _ = vg.create_image(c, src)
 			continue
 		}
-		// One backing for the bitmap; the pixelated view is its alias with
-		// nearest sampling.
 		key := SVG_BITMAP_KEYS | doc.serial << 24 | u64(i)
-		r.images[i][0], _ = vg.create_image_shared(c, src, key, stable = true)
-		if pixelated[i] {
-			r.images[i][1], _ = vg.create_image_shared(c, src, key, stable = true, flags = {.Nearest})
-		}
+		r.images[i], _ = vg.create_image_shared(c, src, key, stable = true)
 	}
 }
 
 // Releases the bound document's images (before destroying the document).
 renderer_unbind :: proc(r: ^Renderer, c: ^vg.Canvas) {
-	for pair in r.images {
-		for id in pair {
-			if vg.image_id_valid(id) {
-				vg.delete_image(c, id)
-			}
+	for id in r.images {
+		if vg.image_id_valid(id) {
+			vg.delete_image(c, id)
 		}
 	}
 	clear(&r.images)
@@ -460,7 +441,7 @@ draw_node :: proc(d: ^Draw, i: i32, inh: Inherit, clip_mode: bool) {
 				// the node's layer pops, within this call).
 				ids := make([]vg.Image_Id, len(bms), context.temp_allocator)
 				for bm, i in bms {
-					ids[i] = bitmap_image(d.r, bm, false)
+					ids[i] = bitmap_image(d.r, bm)
 				}
 				fl.images = ids
 			}
@@ -1204,11 +1185,11 @@ glyph_transform :: proc(text: ^Layout, run: Glyph_Run, pc: ^Text_Piece, k: int) 
 // The canvas image of document bitmap `bm` (renderer_bind); none when
 // the renderer isn't bound to the document.
 @(private)
-bitmap_image :: proc(r: ^Renderer, bm: i32, pixelated: bool) -> vg.Image_Id {
+bitmap_image :: proc(r: ^Renderer, bm: i32) -> vg.Image_Id {
 	if bm < 0 || int(bm) >= len(r.images) {
 		return {}
 	}
-	return r.images[bm][1 if pixelated else 0]
+	return r.images[bm]
 }
 
 @(private)
@@ -1216,7 +1197,7 @@ draw_image :: proc(d: ^Draw, n: ^Node) {
 	doc, c, r := d.doc, d.c, d.r
 	im := &doc.images[n.data]
 	b := &doc.bitmaps[im.bitmap]
-	id := bitmap_image(r, im.bitmap, im.pixelated)
+	id := bitmap_image(r, im.bitmap)
 	if !vg.image_id_valid(id) {
 		return
 	}
@@ -1228,7 +1209,7 @@ draw_image :: proc(d: ^Draw, n: ^Node) {
 		ix = im.x + (im.w - dw) * im.align.x
 		iy = im.y + (im.h - dh) * im.align.y
 	}
-	p := vg.paint_image(id, ix, iy, dw, dh, 0)
+	p := vg.paint_image(id, ix, iy, dw, dh, 0, sampling = .Nearest if im.pixelated else .Linear)
 	path := &r.path
 	vg.path_reset(path)
 	if im.fit == .Slice {

@@ -160,7 +160,7 @@ renderer_apply :: proc(r: ^Renderer, f: ^Frame, failures: ^[dynamic]Render_Failu
 	}
 	b := r.backend
 	for op in f.program_ops {
-		owner := image_id_owner({op.key})
+		owner := image_id_owner({key = op.key})
 		for len(r.programs) <= int(owner) {
 			append(&r.programs, nil)
 		}
@@ -239,10 +239,6 @@ renderer_apply :: proc(r: ^Renderer, f: ^Frame, failures: ^[dynamic]Render_Failu
 			slot_map_put(t, slot, Image_Entry{info = op.info, keyed = true, key = op.key, at = s.keys[op.key]})
 		case .Stand_In:
 			slot_map_put(t, slot, Image_Entry{info = op.info, virtual = true, stands_for = op.stands_for})
-		case .Set_Flags:
-			if e := slot_map_get(t, slot); e != nil {
-				e.info = op.info
-			}
 		}
 	}
 	return
@@ -316,7 +312,7 @@ renderer_draw :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0) {
 // The backend program behind `id`; zero when it isn't made.
 @(private)
 renderer_program :: proc(r: ^Renderer, id: Program_Id) -> Backend_Program {
-	owner := image_id_owner({id.key})
+	owner := image_id_owner({key = id.key})
 	slot := id.key.idx & (IMAGE_SLOTS - 1)
 	if int(owner) >= len(r.programs) || int(slot) >= len(r.programs[owner]) {
 		return {}

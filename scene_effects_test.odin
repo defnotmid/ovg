@@ -274,7 +274,7 @@ test_scene_program_external :: proc(t: ^testing.T) {
 	c := &scene_t.canvas
 	prog, perr := create_program(c, {uniform_size = 16, cpu = effects_program_cpu})
 	testing.expect_value(t, perr, Error.None)
-	target, _ := create_image_empty(c, 2, 1, .RGBA8, {.Premultiplied, .Nearest})
+	target, _ := create_image_empty(c, 2, 1, .RGBA8, {.Premultiplied})
 	probe := Effects_Probe{image = target}
 
 	s: Scene

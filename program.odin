@@ -100,12 +100,14 @@ Cmd_Run_Program :: struct {
 // A program run (`run_program`): one row of `Frame.runs`; its backend
 // program is Backend_Frame.programs[run].
 Program_Run :: struct {
-	program:  Program_Id,
-	target:   Image_Id,
+	program:          Program_Id,
+	target:           Image_Id,
 	// The uniform block: a range of `Frame.bytes`.
-	uniforms: Range,
-	channels: [PROGRAM_MAX_CHANNELS]Image_Id,
-	flags:    Program_Flags,
+	uniforms:         Range,
+	channels:         [PROGRAM_MAX_CHANNELS]Image_Id,
+	channel_sampling: [PROGRAM_MAX_CHANNELS]Image_Sampling,
+	channel_repeat:   [PROGRAM_MAX_CHANNELS]Image_Repeat,
+	flags:            Program_Flags,
 }
 
 // A program registered (or deleted) on a canvas, for the renderer to make:
@@ -224,11 +226,20 @@ delete_program :: proc(c: ^Canvas, id: Program_Id) {
 // to channel n (zero ids read transparent black) and must not be the
 // target. Transforms, scissor and the current render target do not apply.
 @(private)
-rec_run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
+rec_run_program :: proc(
+	c: ^Canvas,
+	id: Program_Id,
+	target: Image_Id,
+	uniforms: []u8,
+	channels: []Image_Id = nil,
+	flags: Program_Flags = {},
+	channel_sampling: [PROGRAM_MAX_CHANNELS]Image_Sampling = {},
+	channel_repeat: [PROGRAM_MAX_CHANNELS]Image_Repeat = {},
+) -> Error {
 	if program_record(c, id) == nil {
 		return .General
 	}
-	info, ok := image_table_info(&c.images, target)
+	info, ok := image_info(target)
 	if !ok {
 		return .Image_Id_Not_Found
 	}
@@ -236,15 +247,17 @@ rec_run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: 
 		return .Unsupported_Format
 	}
 	for ch in channels {
-		if ch == target {
+		if ch.key == target.key && image_id_valid(ch) {
 			// A GPU pass can't sample the texture it renders into.
 			return .Unsupported_Operation
 		}
 	}
 	cmd := Program_Run {
-		program = id,
-		target  = target,
-		flags   = flags,
+		program          = id,
+		target           = target,
+		flags            = flags,
+		channel_sampling = channel_sampling,
+		channel_repeat   = channel_repeat,
 	}
 	// Uniform blocks start 16-byte aligned, as GPU uploads like.
 	for len(c.bytes) % 16 != 0 {

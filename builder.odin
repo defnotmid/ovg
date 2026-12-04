@@ -43,9 +43,7 @@ Builder :: struct {
 	clip_paths: [dynamic]Path,
 	wanted:     [dynamic]Builder_Open_Clip,
 	// Rows made this frame.
-	// Keyed by the id as a number: it is a value, and the map keeps none
-	// of what a caller's paint or filter points at.
-	image_rows: map[u64]Scene_Image_Id,
+	image_rows: map[Key]Scene_Image_Id,
 	// The stand-in ids of the frame images made this frame (b_frame_image),
 	// kept until the frame has rendered (b_release_virtuals).
 	virtuals:   [dynamic]Image_Id,
@@ -167,7 +165,7 @@ builder_init :: proc(b: ^Builder, allocator := context.allocator) {
 	b.clips = make([dynamic]Builder_Clip, allocator)
 	b.clip_paths = make([dynamic]Path, allocator)
 	b.wanted = make([dynamic]Builder_Open_Clip, allocator)
-	b.image_rows = make(map[u64]Scene_Image_Id, allocator)
+	b.image_rows = make(map[Key]Scene_Image_Id, allocator)
 	b.virtuals = make([dynamic]Image_Id, allocator)
 	b.fonts = make([dynamic]Builder_Font, allocator)
 	b.saved = make([dynamic]State, allocator)
@@ -290,27 +288,12 @@ b_path :: proc(c: ^Canvas, p: ^Path) -> Path_Id {
 @(private = "file")
 b_image :: proc(c: ^Canvas, id: Image_Id) -> Scene_Image_Id {
 	b := &c.build
-	key := transmute(u64)id
-	if row, ok := b.image_rows[key]; ok {
+	if row, ok := b.image_rows[id.key]; ok {
 		return row
 	}
-	row := scene_add_image(&b.scene, transmute(Image_Id)key)
-	b.image_rows[key] = row
+	row := scene_add_image(&b.scene, id)
+	b.image_rows[id.key] = row
 	return row
-}
-
-// How an image's flags read it, as its paints say.
-@(private = "file")
-b_reading :: proc(c: ^Canvas, id: Image_Id) -> (sampling: Image_Sampling, repeat: Image_Repeat) {
-	info, _ := image_info(c, id)
-	sampling = .Nearest if .Nearest in info.flags else .Area if .Generate_Mipmaps in info.flags else .Linear
-	if .Repeat_X in info.flags {
-		repeat += {.X}
-	}
-	if .Repeat_Y in info.flags {
-		repeat += {.Y}
-	}
-	return
 }
 
 @(private = "file")
@@ -356,12 +339,12 @@ b_paint :: proc(c: ^Canvas, paint: Paint) -> Paint_Id {
 	case Paint_Image:
 		img := f.id
 		// The image's pixels onto its rectangle: a 1:1 draw is a translation.
-		info, _ := image_info(c, img)
+		info, _ := image_info(img)
 		sx := f.width / f32(info.width) if info.width > 0 else f.width
 		sy := f.height / f32(info.height) if info.height > 0 else f.height
 		unit := transform_multiply(transform_multiply(transform_scaling(sx, sy), transform_rotation(f.angle)), transform_translation(f.x, f.y))
-		sampling, repeat := b_reading(c, img)
-		p = Scene_Image_Paint{image = b_image(c, img), transform = b_transform(c, transform_multiply(unit, dev)), sampling = sampling, repeat = repeat, tint = b_premul(f.tint)}
+		sampling := Image_Sampling.Area if f.sampling == .Linear && .Generate_Mipmaps in info.flags else f.sampling
+		p = Scene_Image_Paint{image = b_image(c, img), transform = b_transform(c, transform_multiply(unit, dev)), sampling = sampling, repeat = f.repeat, flip_y = f.flip_y, tint = b_premul(f.tint)}
 	case:
 		p = Scene_Solid{}
 	}
@@ -683,7 +666,7 @@ set_render_target :: proc(c: ^Canvas, target: Render_Target, origin := [2]i32{})
 	assert(origin == {}, "set_render_target draws at the image's own origin")
 	b_bracket_end(c, .Render_Target)
 	if id, ok := target.(Image_Id); ok && image_id_valid(id) {
-		info, _ := image_info(c, id)
+		info, _ := image_info(id)
 		b_bracket_begin(c, b_image(c, id), .Render_Target, info.format, {info.width, info.height})
 	}
 }
@@ -795,20 +778,36 @@ filter_image :: proc(c: ^Canvas, target: Image_Id, filter: Image_Filter, source:
 	b_image_work(c, Scene_Image_Filter{b_image(c, target), b_image(c, source), scene_add_image_filter(&c.build.scene, filter)})
 }
 
-run_program :: proc(c: ^Canvas, id: Program_Id, target: Image_Id, uniforms: []u8, channels: []Image_Id = nil, flags: Program_Flags = {}) -> Error {
+run_program :: proc(
+	c: ^Canvas,
+	id: Program_Id,
+	target: Image_Id,
+	uniforms: []u8,
+	channels: []Image_Id = nil,
+	flags: Program_Flags = {},
+	channel_sampling: [PROGRAM_MAX_CHANNELS]Image_Sampling = {},
+	channel_repeat: [PROGRAM_MAX_CHANNELS]Image_Repeat = {},
+) -> Error {
 	if program_record(c, id) == nil {
 		return .General
 	}
-	info, ok := image_table_info(&c.images, target)
+	info, ok := image_info(target)
 	if !ok {
 		return .Image_Id_Not_Found
 	}
 	if info.format != .RGBA8 && info.format != .RGBA16F {
 		return .Unsupported_Format
 	}
-	d := Scene_Program{program = id, target = b_image(c, target), uniforms = scene_add_bytes(&c.build.scene, uniforms), flags = flags}
+	d := Scene_Program {
+		program          = id,
+		target           = b_image(c, target),
+		uniforms         = scene_add_bytes(&c.build.scene, uniforms),
+		channel_sampling = channel_sampling,
+		channel_repeat   = channel_repeat,
+		flags            = flags,
+	}
 	for ch, i in channels[:min(len(channels), PROGRAM_MAX_CHANNELS)] {
-		if ch == target {
+		if ch.key == target.key && image_id_valid(ch) {
 			return .Unsupported_Operation
 		}
 		if image_id_valid(ch) {
@@ -1150,7 +1149,7 @@ b_frame_image :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_
 	id := image_table_alloc_virtual(&c.images, {flags, w, h, format})
 	append(&b.virtuals, id)
 	row := scene_add_image(&b.scene, Frame_Image{w, h, .RGBA16F if format == .RGBA16F else .RGBA8_Premul})
-	b.image_rows[transmute(u64)id] = row
+	b.image_rows[id.key] = row
 	return id, row
 }
 
@@ -1217,11 +1216,7 @@ pattern_begin :: proc(c: ^Canvas, cell_to_user: Transform2D, step: Vec2, clip: R
 	plan := pattern_tile_plan(t, 1, abs_step, {clip.x, clip.y}, {clip.w, clip.h}, dev_reach, true)
 	to_image, _ := pattern_tile_transforms(plan, t, {clip.x, clip.y})
 	format := b_format(c)
-	flags := pattern_tile_flags(plan)
-	if plan.supersampled.x || plan.supersampled.y {
-		flags += {.Generate_Mipmaps}
-	}
-	id, row := b_frame_image(c, plan.size.x, plan.size.y, format, flags)
+	id, row := b_frame_image(c, plan.size.x, plan.size.y, format, {.Premultiplied, .Transient})
 	b_bracket_begin(c, row, .Bracket, format, plan.size)
 	save(c)
 	reset_transform(c)
@@ -1290,12 +1285,16 @@ pattern_end :: proc(pat: ^Pattern) -> Paint {
 	}
 	restore(c)
 	b_bracket_end(c, .Bracket)
+	smp, rep := pattern_tile_reading(pat.plan)
+	if pat.plan.supersampled.x || pat.plan.supersampled.y {
+		smp = .Area
+	}
 	if pat.plan.device_box {
-		p := paint_image(pat.tile, pat.plan.origin.x, pat.plan.origin.y, f32(pat.plan.size.x), f32(pat.plan.size.y), 0)
+		p := paint_image(pat.tile, pat.plan.origin.x, pat.plan.origin.y, f32(pat.plan.size.x), f32(pat.plan.size.y), 0, sampling = smp, repeat = rep)
 		p.transform = transform_inverse(pat.cur_t)
 		return p
 	}
-	p := paint_image(pat.tile, pat.clip.x + pat.plan.origin.x / pat.plan.k.x, pat.clip.y + pat.plan.origin.y / pat.plan.k.y, f32(pat.plan.size.x) / pat.plan.k.x, f32(pat.plan.size.y) / pat.plan.k.y, 0)
+	p := paint_image(pat.tile, pat.clip.x + pat.plan.origin.x / pat.plan.k.x, pat.clip.y + pat.plan.origin.y / pat.plan.k.y, f32(pat.plan.size.x) / pat.plan.k.x, f32(pat.plan.size.y) / pat.plan.k.y, 0, sampling = smp, repeat = rep)
 	if pat.cell_to_user != TRANSFORM_IDENTITY {
 		p.transform = pat.cell_to_user
 	}
@@ -1426,15 +1425,16 @@ canvas_prepare :: proc(c: ^Canvas) {
 @(private = "file")
 b_resolve_virtuals :: proc(c: ^Canvas) {
 	b := &c.build
-	for key, row in b.image_rows {
-		// Only this record's frame images: a stand-in an earlier record
-		// resolved (draw_scene mid-frame) is a store image's row now, the
-		// stand-in itself.
+	for id in b.virtuals {
+		row := b.image_rows[id.key]
+		if row == 0 {
+			continue
+		}
 		if _, frame := b.scene.images[row - 1].(Frame_Image); !frame {
 			continue
 		}
 		if made := b.render.images[row - 1]; image_id_valid(made) {
-			image_table_stand_in(&c.images, transmute(Image_Id)key, made)
+			image_table_stand_in(&c.images, id, made)
 		}
 	}
 }

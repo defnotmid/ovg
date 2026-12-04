@@ -346,7 +346,7 @@ clip_seal :: proc(c: ^Canvas) {
 			}
 		}
 		if at < 0 {
-			id, _ := create_image_empty(c, w, h, .RGBA8, {.Premultiplied, .Nearest, .Transient})
+			id, _ := create_image_empty(c, w, h, .RGBA8, {.Premultiplied, .Transient})
 			append(&c.clip_pool, Clip_Image{id = id, w = w, h = h})
 			at = len(c.clip_pool) - 1
 		}

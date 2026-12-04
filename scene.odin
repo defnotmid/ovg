@@ -100,23 +100,17 @@ Scene_Conic :: struct {
 
 // An image over its own pixels (0 to its width and height) in its
 // transform's space, the transform taking image pixels to the device (so a
-// 1:1 draw is a whole-pixel translation), sampled as `sampling` says and
+// 1:1 draw is a whole-pixel translation), sampled as `sampling` says,
+// repeated along `repeat`, optionally flipped vertically (`flip_y`), and
 // multiplied by `tint` (premultiplied).
 Scene_Image_Paint :: struct {
 	image:     Scene_Image_Id,
 	transform: Transform_Id,
 	sampling:  Image_Sampling,
-	// The axes the image repeats along; clamped to its edge along the
-	// others. Every paint of an image asks for the same.
 	repeat:    Image_Repeat,
+	flip_y:    bool,
 	tint:      [4]f32,
 }
-
-Repeat_Axis :: enum u8 {
-	X,
-	Y,
-}
-Image_Repeat :: bit_set[Repeat_Axis;u8]
 
 // A pattern cell drawn per lattice cell; an uncoloured cell's draws are
 // coverage, painted in `color`. A coloured cell's draws carry their own
@@ -136,14 +130,6 @@ Scene_Paint :: union {
 	Scene_Conic,
 	Scene_Image_Paint,
 	Scene_Pattern_Paint,
-}
-
-// Says what to do, not how: nearest, linear, or averaged over what a
-// pixel covers when minified.
-Image_Sampling :: enum u8 {
-	Linear,
-	Nearest,
-	Area,
 }
 
 // Formats that say what they mean.
@@ -179,8 +165,7 @@ Frame_Image :: struct {
 }
 
 // A persistent image in the backend's store, a view borrowed for this
-// render, or an image made for it. A store image is read as stored: its
-// Flip_Y (rows bottom up, as a render target's) holds for its paints too.
+// render, or an image made for it.
 Scene_Image :: union {
 	Image_Id,
 	Pixel_View,
@@ -316,11 +301,13 @@ Target_Pop :: struct {}
 // run_program: its uniform block a range of `bytes`, its channels Scene
 // images (0: none). Clips, transforms and layers don't apply to it.
 Scene_Program :: struct {
-	program:  Program_Id,
-	target:   Scene_Image_Id,
-	uniforms: Range,
-	channels: [PROGRAM_MAX_CHANNELS]Scene_Image_Id,
-	flags:    Program_Flags,
+	program:          Program_Id,
+	target:           Scene_Image_Id,
+	uniforms:         Range,
+	channels:         [PROGRAM_MAX_CHANNELS]Scene_Image_Id,
+	channel_sampling: [PROGRAM_MAX_CHANNELS]Image_Sampling,
+	channel_repeat:   [PROGRAM_MAX_CHANNELS]Image_Repeat,
+	flags:            Program_Flags,
 }
 
 // The host's procedure called with `user` at its place in the draw list,

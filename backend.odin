@@ -447,6 +447,8 @@ Command :: struct {
 	type:                Command_Type,
 	// Paint image, gradient ramp, or the filter source.
 	image:               Image_Id,
+	image_sampling:      Image_Sampling,
+	image_repeat:        Image_Repeat,
 	composite_operation: Composite_Operation_State,
 	// Axis-aligned scissor captured at record time. `nil` means either no
 	// clipping or a rotated scissor that only the shader's `scissor_mat`

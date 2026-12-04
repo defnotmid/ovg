@@ -411,12 +411,12 @@ test_sw_image_paint :: proc(t: ^testing.T) {
 	defer sw_close(&s)
 	clear_rect(&s.canvas, 0, 0, 32, 32, WHITE)
 	pix := [?]u8{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255}
-	id, err := create_image(&s.canvas, image_source_rgba(pix[:], 2, 2), {.Nearest})
+	id, err := create_image(&s.canvas, image_source_rgba(pix[:], 2, 2))
 	testing.expect_value(t, err, Error.None)
 	p: Path
 	defer path_destroy(&p)
 	path_rect(&p, 0, 0, 32, 32)
-	ip := paint_image(id, 0, 0, 32, 32, 0)
+	ip := paint_image(id, 0, 0, 32, 32, 0, sampling = .Nearest)
 	ip.anti_alias = false
 	fill_path(&s.canvas, &p, ip)
 	renderer_flush(&s.renderer, &s.canvas)
@@ -954,7 +954,7 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	s: Sw
 	sw_open(&s, 32, 32)
 	defer sw_close(&s)
-	img, err := create_image_empty(&s.canvas, 16, 16, .RGBA8, {.Nearest, .Premultiplied})
+	img, err := create_image_empty(&s.canvas, 16, 16, .RGBA8, {.Premultiplied})
 	testing.expect_value(t, err, Error.None)
 	set_render_target(&s.canvas, img)
 	clear_rect(&s.canvas, 0, 0, 16, 16, BLACK)
@@ -965,7 +965,7 @@ test_sw_render_target_orientation :: proc(t: ^testing.T) {
 	set_render_target(&s.canvas, nil)
 	path_reset(&p)
 	path_rect(&p, 0, 0, 16, 16)
-	ip := paint_image(img, 0, 0, 16, 16, 0)
+	ip := paint_image(img, 0, 0, 16, 16, 0, sampling = .Nearest)
 	ip.anti_alias = false
 	fill_path(&s.canvas, &p, ip)
 	renderer_flush(&s.renderer, &s.canvas)
@@ -2319,8 +2319,8 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 		// (anti-aliased) edges on whole pixels, each with and without the
 		// others, under the four blits' operations, over a translucent ground.
 		clear_rect(c, 0, 64, W, 64, rgba(200, 40, 90, 140))
-		img_raw_flip, _ := create_image(c, image_source_rgba(src_raw[:], 16, 16), {.Flip_Y})
-		img_pre_flip, _ := create_image(c, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied, .Flip_Y})
+		img_raw_flip, _ := create_image(c, image_source_rgba(src_raw[:], 16, 16))
+		img_pre_flip, _ := create_image(c, image_source_rgba(src_pre[:], 16, 16), {.Premultiplied})
 		for op, k in ([4]Composite_Operation{.Source_Over, .Copy, .Source_In, .Destination_Out}) {
 			for img, j in ([3]Image_Id{img_raw, img_raw_flip, img_pre_flip}) {
 				save(c)
@@ -2331,7 +2331,7 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 					scissor(c, ox + 2.5, oy + 1.75, 11, 12.5)
 				}
 				tint := rgba(255, 255, 255, 255) if j != 1 else rgba(200, 230, 160, 210)
-				ip := paint_image_tint(img, ox, oy, 16, 16, 0, tint)
+				ip := paint_image_tint(img, ox, oy, 16, 16, 0, tint, flip_y = j > 0)
 				ip.anti_alias = j != 2
 				path_reset(&p)
 				path_rect(&p, ox, oy, 16, 16)
@@ -2351,7 +2351,7 @@ test_sw_fast_paths_match_shader :: proc(t: ^testing.T) {
 			path_reset(&p)
 			path_circle(&p, f32(j) * 20 + 9.5, 72.25, 7.3)
 			tint := rgba(255, 255, 255, 255) if j != 1 else rgba(230, 210, 255, 170)
-			ip := paint_image_tint(img, f32(j) * 20 + 2, 64, 16, 16, 0, tint)
+			ip := paint_image_tint(img, f32(j) * 20 + 2, 64, 16, 16, 0, tint, flip_y = j == 1)
 			ip.fill_rule = .Even_Odd if j == 1 else .Non_Zero
 			fill_path(c, &p, ip)
 			restore(c)
@@ -2465,14 +2465,14 @@ test_sw_blit_straight_flipped :: proc(t: ^testing.T) {
 			src[i + 3] = u8(30 + 37 * y + 3 * x)
 		}
 	}
-	img, _ := create_image(c, image_source_rgba(src[:], IW, IH), {.Flip_Y})
+	img, _ := create_image(c, image_source_rgba(src[:], IW, IH))
 	ground := [4]f32{30, 90, 160, 255}
 	clear_rect(c, 0, 0, W, H, rgb(30, 90, 160))
 	p: Path
 	path_init(&p)
 	defer path_destroy(&p)
 	path_rect(&p, 7, 5, IW, IH)
-	fill_path(c, &p, paint_image(img, 7, 5, IW, IH, 0))
+	fill_path(c, &p, paint_image(img, 7, 5, IW, IH, 0, flip_y = true))
 	renderer_flush(&s.renderer, c)
 	worst: f64
 	for y in 0 ..< H {
@@ -3036,4 +3036,61 @@ test_pattern_prefilter_gate :: proc(t: ^testing.T) {
 	renderer_render(&sw.renderer, &f3)
 	frame_destroy(&f3)
 	testing.expect_value(t, px(&sw, 12, 12), [4]u8{0, 255, 0, 255})
+}
+
+// Multi-stop gradients copy their stops during fill_path / stroke_path; mutating
+// or overwriting the stack-local stops slice before renderer_flush never affects
+// the rendered output.
+@(test)
+test_gradient_stops_not_retained :: proc(t: ^testing.T) {
+	W, H :: 64, 64
+	render_case :: proc(kind: int, overwrite: bool) -> [W * H * 4]u8 {
+		sw: Sw
+		sw_open(&sw, W, H)
+		defer sw_close(&sw)
+		c := &sw.canvas
+		p: Path
+		path_init(&p)
+		defer path_destroy(&p)
+		path_rect(&p, 0, 0, W, H)
+		stops := [?]Gradient_Stop{
+			{0, rgb(255, 20, 20)},
+			{0.5, rgb(20, 220, 40)},
+			{1, rgb(20, 60, 255)},
+		}
+		paint: Paint
+		switch kind {
+		case 0:
+			paint = paint_linear_gradient_stops(0, 0, W, 0, stops[:])
+		case 1:
+			paint = paint_radial_gradient_stops(W * 0.5, H * 0.5, 2, W * 0.5, stops[:])
+		case:
+			paint = paint_conic_gradient_stops(W * 0.5, H * 0.5, stops[:])
+		}
+		clear_rect(c, 0, 0, W, H, BLACK)
+		fill_path(c, &p, paint)
+		if overwrite {
+			for &s in stops {
+				s = {0, BLACK}
+			}
+		}
+		renderer_flush(&sw.renderer, c)
+		out: [W * H * 4]u8
+		copy(out[:], sw.backend.pixels[:len(out)])
+		return out
+	}
+	for kind in 0 ..< 3 {
+		ref := render_case(kind, false)
+		mutated := render_case(kind, true)
+		testing.expect(t, ref == mutated, "overwriting stack stops after fill_path changed rendered output")
+		// Verify the gradient actually rendered distinct colors (not all black).
+		has_color := false
+		for i := 0; i < len(ref); i += 4 {
+			if ref[i] > 100 || ref[i + 1] > 100 || ref[i + 2] > 100 {
+				has_color = true
+				break
+			}
+		}
+		testing.expectf(t, has_color, "gradient kind=%d rendered blank", kind)
+	}
 }

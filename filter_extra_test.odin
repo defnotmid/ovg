@@ -71,7 +71,7 @@ test_transfer_functions :: proc(t: ^testing.T) {
 	defer fx2_close(&s)
 	funcs := [4]Transfer_Function{lin, TRANSFER_IDENTITY, Transfer_Function{kind = .Linear, slope = 0, intercept = 1}, TRANSFER_IDENTITY}
 	lut := component_transfer_lut(funcs, values)
-	lut_id, _ := create_image(&s.canvas, image_source_rgba(lut[:], 256, 1), {.Premultiplied, .Nearest})
+	lut_id, _ := create_image(&s.canvas, image_source_rgba(lut[:], 256, 1), {.Premultiplied})
 	// Straight (200, 100, 50) at alpha 0.5.
 	src := row_image(&s, {{100, 50, 25, 128}})
 	dst := row_image(&s, {{}})

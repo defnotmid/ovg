@@ -120,7 +120,7 @@ test_renderer_keyed_shared :: proc(t: ^testing.T) {
 	}
 	src := image_source_rgba(pixels[:], 4, 4)
 	ia, _ := create_image_shared(&s.a, src, 7, stable = true)
-	ib, _ := create_image_shared(&s.b, src, 7, stable = true, flags = {.Nearest})
+	ib, _ := create_image_shared(&s.b, src, 7, stable = true)
 	testing.expect_value(t, image_id_owner(ia), s.ta.owner)
 	testing.expect_value(t, image_id_owner(ib), s.tb.owner)
 	testing.expect_value(t, realloc_image(&s.a, ia, 8, 8, .RGBA8), Error.Unsupported_Operation)
@@ -130,8 +130,6 @@ test_renderer_keyed_shared :: proc(t: ^testing.T) {
 	eb, b_ok := image_store_get(&s.r.images, ib)
 	testing.expect(t, a_ok && b_ok)
 	testing.expect(t, raw_data(ea.image.pixels) == raw_data(eb.image.pixels), "both name one backing")
-	// Each canvas samples it by its own flags.
-	testing.expect(t, .Nearest not_in ea.info.flags && .Nearest in eb.info.flags)
 	testing.expect_value(t, len(s.r.images.keys), 1)
 
 	delete_image(&s.a, ia)

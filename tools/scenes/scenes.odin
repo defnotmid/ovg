@@ -187,8 +187,8 @@ setup :: proc(c: ^vg.Canvas, r: ^Resources) {
 		r.mipped[0], _ = vg.create_image(c, vg.image_source_rgba(rgba, MW, MH), {.Generate_Mipmaps})
 		r.mipped[1], _ = vg.create_image(c, {format = .Gray8, data = gray, width = MW, height = MH}, {.Generate_Mipmaps})
 	}
-	r.updated[0], _ = vg.create_image_empty(c, 64, 64, .RGBA8, {.Nearest})
-	r.updated[1], _ = vg.create_image_empty(c, 32, 32, .Gray8, {.Nearest})
+	r.updated[0], _ = vg.create_image_empty(c, 64, 64, .RGBA8)
+	r.updated[1], _ = vg.create_image_empty(c, 32, 32, .Gray8)
 	vg.font_collection_init(&r.fonts, FONT_DATA)
 	vg.font_collection_init(&r.svg_fonts, FONT_DATA)
 	vg.font_collection_init(&r.emoji_fonts, FONT_DATA)
@@ -502,7 +502,7 @@ scene_image_updates :: proc(c: ^vg.Canvas, r: ^Resources) {
 		size: f32 = 64 if i == 0 else 32
 		vg.path_reset(p)
 		vg.path_rect(p, x, 8, size, size)
-		vg.fill_path(c, p, vg.paint_image(id, x, 8, size, size, 0))
+		vg.fill_path(c, p, vg.paint_image(id, x, 8, size, size, 0, sampling = .Nearest))
 	}
 }
 

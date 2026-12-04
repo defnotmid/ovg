@@ -487,15 +487,13 @@ test_paint_slot_lifetime :: proc(t: ^testing.T) {
 		img2, _ := create_image_empty(&c, 4, 4, .RGBA8, {.Premultiplied})
 		ip := paint_image(img2, 0, 0, 4, 4, 0, 1)
 		islot: Paint_Slot
-		for k in 0 ..< 3 {
+		for k in 0 ..< 2 {
 			fill_shape(&c, &box, ip, slot = &islot)
 			before := len(c.build.scene.paints)
 			switch k {
 			case 0:
 				realloc_image(&c, img2, 4, 4, .RGBA16F)
 			case 1:
-				image_set_flags(&c, img2, {.Flip_Y})
-			case 2:
 				gone, _ := create_image_empty(&c, 2, 2, .RGBA8)
 				delete_image(&c, gone)
 			}

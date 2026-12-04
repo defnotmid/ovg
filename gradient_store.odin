@@ -64,7 +64,7 @@ gradient_store_lookup_or_add :: proc(s: ^Gradient_Store, g: Multi_Stop_Gradient,
 		id = s.spare[n - 1].id
 		resize(&s.spare, n - 1)
 	} else {
-		id = image_table_alloc(images, {{.Repeat_Y}, GRADIENT_RAMP_WIDTH, 1, .RGBA16F})
+		id = image_table_alloc(images, {{}, GRADIENT_RAMP_WIDTH, 1, .RGBA16F})
 	}
 	ramp: [GRADIENT_RAMP_WIDTH][4]f16
 	gradient_synthesize(g, &ramp)

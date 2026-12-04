@@ -61,6 +61,9 @@ Paint_Image :: struct {
 	width, height: f32,
 	angle:         f32,
 	tint:          Color,
+	sampling:      Image_Sampling,
+	repeat:        Image_Repeat,
+	flip_y:        bool,
 }
 
 Paint_Linear_Gradient :: struct {
@@ -165,12 +168,12 @@ paint_color :: proc "contextless" (c: Color) -> Paint {
 	return paint_from_flavor(c)
 }
 
-paint_image :: proc "contextless" (id: Image_Id, x, y, width, height, angle: f32, alpha: f32 = 1) -> Paint {
-	return paint_from_flavor(Paint_Image{id, x, y, width, height, angle, {1, 1, 1, alpha}})
+paint_image :: proc "contextless" (id: Image_Id, x, y, width, height, angle: f32, alpha: f32 = 1, sampling := Image_Sampling.Linear, repeat := Image_Repeat{}, flip_y := false) -> Paint {
+	return paint_from_flavor(Paint_Image{id, x, y, width, height, angle, {1, 1, 1, alpha}, sampling, repeat, flip_y})
 }
 
-paint_image_tint :: proc "contextless" (id: Image_Id, x, y, width, height, angle: f32, tint: Color) -> Paint {
-	return paint_from_flavor(Paint_Image{id, x, y, width, height, angle, tint})
+paint_image_tint :: proc "contextless" (id: Image_Id, x, y, width, height, angle: f32, tint: Color, sampling := Image_Sampling.Linear, repeat := Image_Repeat{}, flip_y := false) -> Paint {
+	return paint_from_flavor(Paint_Image{id, x, y, width, height, angle, tint, sampling, repeat, flip_y})
 }
 
 paint_linear_gradient :: proc "contextless" (sx, sy, ex, ey: f32, start_color, end_color: Color) -> Paint {

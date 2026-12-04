@@ -307,8 +307,8 @@ test_paint_transform :: proc(t: ^testing.T) {
 
 	// Image paints: the transform moves the image in paint space.
 	img_px := [?]u8{255, 0, 0, 255, 0, 0, 255, 255}
-	img, _ := create_image(&s.canvas, image_source_rgba(img_px[:], 2, 1), {.Nearest})
-	ip := paint_image(img, 0, 0, 20, 1, 0)
+	img, _ := create_image(&s.canvas, image_source_rgba(img_px[:], 2, 1))
+	ip := paint_image(img, 0, 0, 20, 1, 0, sampling = .Nearest)
 	ip.transform = transform_translation(20, 0)
 	ip.anti_alias = false
 	fill_path(&s.canvas, &p, ip)

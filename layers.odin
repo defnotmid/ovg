@@ -580,20 +580,19 @@ pattern_tile_trim :: proc "contextless" (plan: ^Pattern_Tile_Plan, lo, hi, exten
 	}
 }
 
-// Image flags for a planned pattern tile.
+// Sampling and repeat mode for a planned pattern tile.
 @(private)
-pattern_tile_flags :: proc "contextless" (plan: Pattern_Tile_Plan) -> Image_Flags {
-	flags := Image_Flags{.Premultiplied, .Transient}
+pattern_tile_reading :: proc "contextless" (plan: Pattern_Tile_Plan) -> (sampling: Image_Sampling, repeat: Image_Repeat) {
+	if !plan.supersampled.x && !plan.supersampled.y {
+		sampling = .Nearest
+	}
 	if plan.repeat.x {
-		flags += {.Repeat_X}
+		repeat += {.X}
 	}
 	if plan.repeat.y {
-		flags += {.Repeat_Y}
+		repeat += {.Y}
 	}
-	if !plan.supersampled.x && !plan.supersampled.y {
-		flags += {.Nearest}
-	}
-	return flags
+	return
 }
 
 // Pre-filtering parameters for a repeating supersampled tile sampled under
@@ -662,7 +661,7 @@ pattern_device_clip_path :: proc(p: ^Path, copy_xform: Transform2D, clip: Rect) 
 // stay free of seams and gaps while aligned tiles stay at 1x nearest.
 // Tiles are pooled with the layers, in the layers' format.
 @(private)
-rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, flags: Image_Flags = {.Premultiplied, .Repeat_X, .Repeat_Y, .Nearest, .Transient}) -> Image_Id {
+rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, flags: Image_Flags = {.Premultiplied, .Transient}) -> Image_Id {
 	return layer_offscreen_begin(ls, c, &ls.tiles, w, h, ls.format, flags)
 }
 
@@ -712,7 +711,7 @@ layer_pool_take :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Lay
 	again := !c.target.transient_by_lifetime
 	for &t in pool {
 		if !t.in_use && t.w == w && t.h == h && t.format == format && (again || t.last_used != ls.frame) {
-			if info, _ := image_info(c, t.id); info.flags != flags {
+			if info, _ := image_info(t.id); info.flags != flags {
 				continue
 			}
 			t.in_use = true
@@ -844,8 +843,9 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params, filte
 		append(&ls.stand_ins, Layer_Stand_In{image_table_alloc_virtual(&c.images, info), image_table_alloc_virtual(&c.images, info)})
 	}
 	// Sized to what the layer works in: the canvas or an offscreen image.
-	for id in ([2]Image_Id{ls.stand_ins[depth].content, ls.stand_ins[depth].mask}) {
-		if e := image_table_get(&c.images, id); e != nil {
+	for id in ([2]^Image_Id{&ls.stand_ins[depth].content, &ls.stand_ins[depth].mask}) {
+		id.info.width, id.info.height = ls.width, ls.height
+		if e := image_table_get(&c.images, id^); e != nil {
 			e.info.width, e.info.height = ls.width, ls.height
 		}
 	}
@@ -1155,7 +1155,7 @@ layer_scan :: proc(c: ^Canvas, start: int, si: Layer_Stand_In) -> (content, mask
 	for &cmd in c.commands[start:] {
 		if rt, ok := cmd.type.(Cmd_Set_Render_Target); ok {
 			id, _ := rt.target.(Image_Id)
-			into = &content if id == si.content else (&mask if id == si.mask else nil)
+			into = &content if id.key == si.content.key else (&mask if id.key == si.mask.key else nil)
 			continue
 		}
 		if into == nil {
@@ -1216,9 +1216,9 @@ bounds_grow :: proc "contextless" (b: Bounds, d: Vec2) -> Bounds {
 @(private = "file")
 layer_relocate :: proc(c: ^Canvas, start: int, si: Layer_Stand_In, content, mask: Image_Id, win: Layer_Window) {
 	swap :: #force_inline proc "contextless" (id: ^Image_Id, si: Layer_Stand_In, content, mask: Image_Id) -> bool {
-		if id^ == si.content {
+		if id.key == si.content.key {
 			id^ = content
-		} else if id^ == si.mask {
+		} else if id.key == si.mask.key {
 			id^ = mask
 		} else {
 			return false
@@ -1387,7 +1387,7 @@ layer_blur_into :: proc(ls: ^Layer_Stack, c: ^Canvas, dst, src: Image_Id, sigma:
 	cw, ch := f32(ls.width), f32(ls.height)
 	// Cell (i, j) of `small` is cell (c0 + i, r0 + j) of the canvas; the
 	// copies keep dst's precision.
-	info, _ := image_info(c, dst)
+	info, _ := image_info(dst)
 	small := layer_acquire(ls, c, sw, sh, format = info.format)
 	layer_draw_image(
 		ls,
@@ -1468,7 +1468,7 @@ rec_layer_backdrop_blur :: proc(ls: ^Layer_Stack, c: ^Canvas, p: ^Path, sigma: f
 	if !is_image || len(ls.frames) > 0 || sigma <= 0 {
 		return
 	}
-	info, _ := image_info(c, backdrop)
+	info, _ := image_info(backdrop)
 	t := state(c).transform
 	s := sigma * transform_average_scale(t)
 	// The target's pixels the blur reads: the path's, grown by its reach.
@@ -1554,7 +1554,7 @@ layer_upload :: proc(ls: ^Layer_Stack, c: ^Canvas, src: Image_Source, flags: Ima
 	id := Image_Id{}
 	for &t in ls.uploads {
 		if !t.in_use && t.w == src.width && t.h == src.height {
-			info, _ := image_info(c, t.id)
+			info, _ := image_info(t.id)
 			if info.flags != flags {
 				continue
 			}
@@ -1583,7 +1583,7 @@ layer_turbulence_lattice :: proc(ls: ^Layer_Stack, c: ^Canvas, seed: i32) -> Ima
 		}
 	}
 	px := turbulence_lattice_pixels(seed)
-	id, _ := create_image_empty(c, TURBULENCE_LATTICE_W, TURBULENCE_LATTICE_H, .RGBA16F, {.Premultiplied, .Nearest})
+	id, _ := create_image_empty(c, TURBULENCE_LATTICE_W, TURBULENCE_LATTICE_H, .RGBA16F, {.Premultiplied})
 	update_image(c, id, {.RGBA16F, slice.to_bytes(px[:]), TURBULENCE_LATTICE_W, TURBULENCE_LATTICE_H, 0}, 0, 0)
 	append(&ls.lattices, Lattice_Image{seed, id, ls.frame})
 	return id
@@ -1636,7 +1636,7 @@ layer_target_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, layer: Image_Id, keep :
 	clip_set(c, 0)
 	render_target_set(c, layer, origin, velocity)
 	if !keep {
-		info, _ := image_info(c, layer)
+		info, _ := image_info(layer)
 		save(c)
 		reset_scissor(c)
 		rec_clear_rect(c, u32(origin.x), u32(origin.y), info.width, info.height, TRANSPARENT)

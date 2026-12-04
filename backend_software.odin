@@ -701,8 +701,7 @@ sw_composite_velocity :: proc(b: ^Software_Backend, images: ^Image_Store, c: Cmd
 	sw_programs_need(b, {.Composite_Velocity}, 0)
 	// The window's corner on the target.
 	wx, wy := i32(c.x) - b.origin.x, i32(c.y) - b.origin.y
-	coverage := sw_channel(alpha)
-	coverage.filter, coverage.wrap = .Nearest, {}
+	coverage := sw_channel(alpha, .Nearest, {})
 	job := Sw_Quad_Pass {
 		b       = b,
 		unit    = b.programs[.Composite_Velocity][0],
@@ -1185,11 +1184,11 @@ sw_band_command :: proc(run: ^Sw_Run, k: u32, items: []Sw_Binned, band: int, top
 		// Its clip's image as `glyphtex` (clip_coverage).
 		textures := [2]oksl.Channel_Image{sw_white(), sw_white()}
 		if tex, ok := lookup_texture(run.images, cmd.image); ok {
-			textures[0] = sw_channel(tex)
+			textures[0] = sw_channel(tex, cmd.image_sampling, cmd.image_repeat)
 			textures[0].levels = sw_levels(tex, &lanes.levels)
 		}
 		if clip, ok := lookup_texture(run.images, cmd.clip_image); ok {
-			textures[1] = sw_channel(clip)
+			textures[1] = sw_channel(clip, .Nearest, {})
 		}
 		// With a twin, the units' motion variants, whose motion goes over it.
 		motion := int(r.twin.pixels != nil)
@@ -1343,10 +1342,10 @@ lookup_texture :: proc(images: ^Image_Store, id: Image_Id) -> (Sw_Texture, bool)
 }
 
 // `t` as a shader's texture (a channel oksl reads itself), filtered and
-// wrapped by its flags as the GPU backends' samplers are (Nearest, Repeat_X,
-// Repeat_Y), its texels as stored (Gray8 and Gray16 are (g, 0, 0, 1)).
+// wrapped by `sampling` and `repeat` as the GPU backends' samplers are, its
+// texels as stored (Gray8 and Gray16 are (g, 0, 0, 1)).
 @(private = "file")
-sw_channel :: proc "contextless" (t: Sw_Texture) -> oksl.Channel_Image {
+sw_channel :: proc "contextless" (t: Sw_Texture, sampling := Image_Sampling.Linear, repeat := Image_Repeat{}) -> oksl.Channel_Image {
 	@(static, rodata)
 	FORMATS := [Pixel_Format]oksl.Channel_Format {
 		.RGBA8   = .Rgba8,
@@ -1359,8 +1358,8 @@ sw_channel :: proc "contextless" (t: Sw_Texture) -> oksl.Channel_Image {
 		pixels = t.pixels,
 		width  = int(t.width),
 		height = int(t.height),
-		filter = .Nearest if .Nearest in t.flags else .Linear,
-		wrap   = {.Repeat if .Repeat_X in t.flags else .Clamp, .Repeat if .Repeat_Y in t.flags else .Clamp},
+		filter = .Nearest if sampling == .Nearest else .Linear,
+		wrap   = {.Repeat if .X in repeat else .Clamp, .Repeat if .Y in repeat else .Clamp},
 	}
 }
 
@@ -1568,6 +1567,8 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command
 		mid = {sw_blur_tmp(b, int(info.width * info.height * bytes_per_pixel(info.format))), info.width, info.height, info.format, info.flags}
 	}
 	sw_programs_need(b, {.Filter}, 0)
+	_, is_prefilter := filter.(Pattern_Prefilter)
+	src_rep := Image_Repeat{.X, .Y} if is_prefilter else Image_Repeat{}
 	for pass in plan.passes[:plan.count] {
 		from := mid if pass.from_mid else src
 		to := Sw_Target{mid.pixels, mid.width, mid.height, mid.format} if pass.to_mid else dst
@@ -1577,7 +1578,7 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command
 			raster  = {target = to, x1 = i32(to.width), y1 = i32(to.height), blend = composite_state_from_op(.Copy)},
 			quad_tc = {1 / f32(to.width), 1 / f32(to.height), 0, 0},
 			paint   = pass.paint,
-			images  = {sw_channel(from), sw_channel(back) if back_ok else {}},
+			images  = {sw_channel(from, .Linear, src_rep if !pass.from_mid else {}), sw_channel(back, .Linear, {}) if back_ok else {}},
 		}
 		sw_bands(b, int(to.height), &job, sw_quad_band)
 	}
@@ -1702,7 +1703,7 @@ sw_run_program :: proc(images: ^Image_Store, frame: Backend_Frame, run: u32) {
 	sampler: Program_Sampler
 	for id, i in cmd.channels {
 		if t, ok := lookup_texture(images, id); ok {
-			sampler.images[i] = sw_channel(t)
+			sampler.images[i] = sw_channel(t, cmd.channel_sampling[i], cmd.channel_repeat[i])
 		}
 	}
 	w, h := int(entry.info.width), int(entry.info.height)
@@ -2477,7 +2478,7 @@ sw_texel_map :: proc(images: ^Image_Store, cmd: Command, pr: ^[5][4]f32, sr: ^[6
 	}
 	flip = pr[0][3] == -1
 	t, tex_ok := lookup_texture(images, cmd.image)
-	if !tex_ok || t.format != .RGBA8 || .Repeat_X in t.flags || .Repeat_Y in t.flags {
+	if !tex_ok || t.format != .RGBA8 || cmd.image_repeat != {} {
 		return
 	}
 	if pr[4][0] != f32(t.width) || pr[4][1] != f32(t.height) {

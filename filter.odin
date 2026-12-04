@@ -485,7 +485,7 @@ apply_filter :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, source: Image_Id,
 			layer_release(ls, a)
 		case .Component_Transfer:
 			lut := component_transfer_lut(p.transfer, f.values)
-			id := layer_upload(ls, c, image_source_rgba(lut[:], 256, 1), {.Premultiplied, .Nearest})
+			id := layer_upload(ls, c, image_source_rgba(lut[:], 256, 1), {.Premultiplied})
 			rec_filter_image(c, out, Component_Transfer{id}, in1)
 		case .Morphology:
 			r := p.radius * axis_scale
@@ -600,7 +600,7 @@ filter_draw_image :: proc(ls: ^Layer_Stack, c: ^Canvas, f: ^Filter, p: ^Filter_P
 		box, has_box = p.subregion, true
 	}
 	id := f.images[p.image] if int(p.image) < len(f.images) else {}
-	info, ok := image_info(c, id)
+	info, ok := image_info(id)
 	if !has_box || !ok || box.w <= 0 || box.h <= 0 || info.width == 0 || info.height == 0 {
 		filter_clear(ls, c, out)
 		return

@@ -596,14 +596,21 @@ test_scene_record_rejects_unsupported :: proc(t: ^testing.T) {
 		testing.expectf(t, got == want, "reader %d: %v", reader, got)
 	}
 
-	// One image asked to sample two ways.
+	// One image sampled two ways (.Linear and .Nearest) in the same Scene succeeds.
 	scene_clear(&s)
 	id = scene_add_transform(&s, TRANSFORM_IDENTITY)
-	px := [4]u8{255, 255, 255, 255}
-	img := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 1, height = 1})
-	scene_add_paint(&s, Scene_Image_Paint{image = img, transform = id, sampling = .Linear})
-	scene_add_paint(&s, Scene_Image_Paint{image = img, transform = id, sampling = .Nearest})
-	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{.Unsupported, .Paints, 1})
+	px := [8]u8{255, 0, 0, 255, 0, 0, 255, 255}
+	img := scene_add_image(&s, Pixel_View{format = .RGBA8_Premul, data = px[:], width = 2, height = 1})
+	near_p := scene_add_paint(&s, Scene_Image_Paint{image = img, transform = scene_add_transform(&s, transform_scaling(4, 1)), sampling = .Nearest, tint = {1, 1, 1, 1}})
+	lin_p := scene_add_paint(&s, Scene_Image_Paint{image = img, transform = scene_add_transform(&s, transform_multiply(transform_scaling(4, 1), transform_translation(0, 1))), sampling = .Linear, tint = {1, 1, 1, 1}})
+	scene_draw(&s, Scene_Clear{{0, 0, 8, 2}, {0, 0, 0, 1}})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 0}, {8, 0}, {8, 1}, {0, 1}}), transform = id, look = scene_look(near_p)})
+	scene_draw(&s, Scene_Fill{path = scene_polygon(&s, {{0, 1}, {8, 1}, {8, 2}, {0, 2}}), transform = id, look = scene_look(lin_p)})
+	testing.expect_value(t, target_draw(&tg, &s), Scene_Problem{})
+	near_px := target_px(&tg, 3, 0)
+	lin_px := target_px(&tg, 3, 1)
+	testing.expectf(t, near_px.r > 0.99 && near_px.b < 0.01, "nearest should hold crisp red texel: %v", near_px)
+	testing.expectf(t, lin_px.r > 0.2 && lin_px.b > 0.2, "linear should interpolate red and blue texels: %v", lin_px)
 }
 
 

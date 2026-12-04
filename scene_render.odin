@@ -156,9 +156,9 @@ Scene_Paint_Row :: struct {
 scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_Id) -> Scene_Paint_Row {
 	e := &r.paint_rows[id - 1]
 	if e.mode != r.mode {
-		p, image, opaque := scene_paint_params(r, c, s, id)
+		p, image, opaque, sampling, repeat := scene_paint_params(r, c, s, id)
 		params_image_read(c, &p)
-		e^ = {{add_paint(c, p), image, true}, r.mode, opaque}
+		e^ = {{add_paint(c, p), image, true, sampling, repeat}, r.mode, opaque}
 	}
 	return e^
 }
@@ -170,7 +170,20 @@ scene_paint_row :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_Id)
 // its colours (straight, before premultiplying); a row for draws under
 // `draw` (a glyph run's tint) maps through it back to drawing coordinates.
 @(private = "file")
-scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_Id, alpha: f32 = 1, draw := TRANSFORM_IDENTITY) -> (p: Params, image: Image_Id, opaque: bool) {
+scene_paint_params :: proc(
+	r: ^Scene_Renderer,
+	c: ^Canvas,
+	s: ^Scene,
+	id: Paint_Id,
+	alpha: f32 = 1,
+	draw := TRANSFORM_IDENTITY,
+) -> (
+	p: Params,
+	image: Image_Id,
+	opaque: bool,
+	sampling: Image_Sampling,
+	repeat: Image_Repeat,
+) {
 	// The paint's space into drawing coordinates: onto the base, then
 	// through `draw` and back.
 	local :: proc "contextless" (r: ^Scene_Renderer, m: Transform2D, draw: Transform2D) -> Transform2D {
@@ -185,7 +198,20 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 	space :: proc "contextless" (r: ^Scene_Renderer, s: ^Scene, t: Transform_Id, draw: Transform2D) -> Transform2D {
 		return global(local(r, transform_multiply(s.transforms[t - 1], r.base), draw), draw)
 	}
-	image_row :: proc(r: ^Scene_Renderer, c: ^Canvas, img: Scene_Image_Id, tint: Color, t: Transform2D, supersample := false, repeating := false) -> (Params, Image_Id) {
+	image_row :: proc(
+		r: ^Scene_Renderer,
+		c: ^Canvas,
+		img: Scene_Image_Id,
+		tint: Color,
+		t: Transform2D,
+		supersample := false,
+		repeating := false,
+		smp := Image_Sampling.Linear,
+		flip_y := false,
+	) -> (
+		Params,
+		Image_Id,
+	) {
 		size := r.sizes[img - 1]
 		id := r.images[img - 1]
 		use_ss := supersample
@@ -195,31 +221,32 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 				use_ss = false
 			}
 		}
-		return params_image(&c.images, id, {}, {f32(size.x), f32(size.y)}, 0, tint, t, use_ss), id
+		return params_image(id, {}, {f32(size.x), f32(size.y)}, 0, tint, t, use_ss, smp, flip_y), id
 	}
 	white := Color{1, 1, 1, alpha}
 	if r.shape_pass {
-		return params_color(white), {}, true
+		return params_color(white), {}, true, .Linear, {}
 	}
 	if r.white {
 		if ip, is_image := s.paints[id - 1].(Scene_Image_Paint); is_image {
 			_, is_frame := s.images[ip.image - 1].(Frame_Image)
-			p, image = image_row(r, c, ip.image, white, space(r, s, ip.transform, draw), is_frame && ip.sampling == .Area, ip.repeat == {.X, .Y})
-			return p, image, false
+			p, image = image_row(r, c, ip.image, white, space(r, s, ip.transform, draw), is_frame && ip.sampling == .Area, ip.repeat == {.X, .Y}, ip.sampling, ip.flip_y)
+			return p, image, false, ip.sampling, ip.repeat
 		}
-		return params_color(white), {}, true
+		return params_color(white), {}, true, .Linear, {}
 	}
 	switch v in s.paints[id - 1] {
 	case Scene_Solid:
 		color := scene_color(v.color)
 		color.a *= alpha
-		return params_color(color), {}, color.a >= 1
+		return params_color(color), {}, color.a >= 1, .Linear, {}
 	case Scene_Linear:
 		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
 		gradient_colors_mul_alpha(&colors, alpha)
 		p = params_linear(v.start, v.end, colors, space(r, s, v.transform, draw))
 		p.spread = u8(v.spread) | transmute(u8)v.clip << 2
-		return p, gradient_ramp(c, colors), gradient_opaque(colors)
+		ramp := gradient_ramp(c, colors)
+		return p, ramp, gradient_opaque(colors), .Linear, {.Y} if image_id_valid(ramp) else {}
 	case Scene_Radial:
 		// The circles as the Scene has them: a focal circle outside the
 		// outer one makes a cone (PDF); SVG's move of the focal point onto
@@ -228,20 +255,22 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 		gradient_colors_mul_alpha(&colors, alpha)
 		p = params_radial(v.center, v.focal_r, v.radius, v.focal - v.center, colors, space(r, s, v.transform, draw))
 		p.spread = u8(v.spread) | transmute(u8)v.clip << 2
-		return p, gradient_ramp(c, colors), gradient_opaque(colors)
+		ramp := gradient_ramp(c, colors)
+		return p, ramp, gradient_opaque(colors), .Linear, {.Y} if image_id_valid(ramp) else {}
 	case Scene_Conic:
 		colors := gradient_colors_from_stops(s.stops[v.stops.start:][:v.stops.count])
 		gradient_colors_mul_alpha(&colors, alpha)
 		// The start angle: turned about the centre in paint space.
 		turn := transform_multiply(transform_multiply(transform_translation(-v.center.x, -v.center.y), transform_rotation(v.angle)), transform_translation(v.center.x, v.center.y))
 		m := transform_multiply(turn, local(r, transform_multiply(s.transforms[v.transform - 1], r.base), draw))
-		return params_conic(v.center, colors, global(m, draw)), gradient_ramp(c, colors), gradient_opaque(colors)
+		ramp := gradient_ramp(c, colors)
+		return params_conic(v.center, colors, global(m, draw)), ramp, gradient_opaque(colors), .Linear, {.Y} if image_id_valid(ramp) else {}
 	case Scene_Image_Paint:
 		tint := scene_color(v.tint)
 		tint.a *= alpha
 		_, is_frame := s.images[v.image - 1].(Frame_Image)
-		p, image = image_row(r, c, v.image, tint, space(r, s, v.transform, draw), is_frame && v.sampling == .Area, v.repeat == {.X, .Y})
-		return p, image, false
+		p, image = image_row(r, c, v.image, tint, space(r, s, v.transform, draw), is_frame && v.sampling == .Area, v.repeat == {.X, .Y}, v.sampling, v.flip_y)
+		return p, image, false, v.sampling, v.repeat
 	case Scene_Pattern_Paint:
 		// The tile repeating, from its pixels to where it's painted; an
 		// uncoloured cell's coverage tinted.
@@ -249,17 +278,18 @@ scene_paint_params :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, id: Paint_
 		tint := scene_color(v.color) if s.patterns[v.pattern - 1].uncoloured else Color{1, 1, 1, 1}
 		tint.a *= alpha
 		m := global(local(r, transform_multiply(t.to_space, r.base), draw), draw)
-		id := t.image
+		img := t.image
 		use_ss := t.plan.supersampled.x || t.plan.supersampled.y
 		if use_ss && !t.plan.device_box && t.plan.repeat.x && t.plan.repeat.y {
 			if pf_img, did_pf := scene_prefilter_tile(r, c, t.image, t.plan.size, m, t.ready_cmd, t.painted_px); did_pf {
-				id = pf_img
+				img = pf_img
 				use_ss = false
 			}
 		}
-		return params_image(&c.images, id, {}, {f32(t.plan.size.x), f32(t.plan.size.y)}, 0, tint, m, use_ss), id, false
+		smp, rep := pattern_tile_reading(t.plan)
+		return params_image(img, {}, {f32(t.plan.size.x), f32(t.plan.size.y)}, 0, tint, m, use_ss, smp), img, false, smp, rep
 	}
-	return params_color({}), {}, false
+	return params_color({}), {}, false, .Linear, {}
 }
 
 // Starts a mode whose paints differ from the current one's; returns the
@@ -337,7 +367,7 @@ scene_prefilter_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, src: Image_Id, size
 			return e.dst, true
 		}
 	}
-	info, info_ok := image_info(c, src)
+	info, info_ok := image_info(src)
 	if !info_ok {
 		return src, false
 	}
@@ -424,15 +454,13 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 	if p := scene_record_supported(r, c, s); p.error != .None {
 		return p
 	}
-	// Images: a store image as it is (sampled and wrapped as its flags
-	// say, which must be what its paints ask); a view uploaded for this
-	// render and a frame image made at its first bracket, as their paints
-	// ask.
+	// Images: a store image must have .Generate_Mipmaps when a paint reads
+	// it with .Area; views and frame images allocate mips when any paint asks.
 	reads := r.reads
 	for img, i in s.images {
-		if id, stored := img.(Image_Id); stored && reads[i].named {
-			info, _ := image_info(c, id)
-			if scene_image_flags(reads[i]) != info.flags & {.Nearest, .Generate_Mipmaps, .Repeat_X, .Repeat_Y} {
+		if id, stored := img.(Image_Id); stored && reads[i].named && reads[i].sampling == .Area {
+			info, _ := image_info(id)
+			if .Generate_Mipmaps not_in info.flags {
 				return {.Unsupported, .Images, i}
 			}
 		}
@@ -443,7 +471,7 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 		switch v in img {
 		case Image_Id:
 			append(&r.images, v)
-			info, _ := image_info(c, v)
+			info, _ := image_info(v)
 			append(&r.sizes, [2]u32{info.width, info.height})
 		case Pixel_View:
 			append(&r.images, scene_upload(r, c, v, reads[i]))
@@ -828,12 +856,9 @@ scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene) -> Sce
 			}
 		}
 	}
-	// Sampling is an image's here: every paint of an image must ask for the
-	// same, and a stored image must already sample that way.
-	reads, i, ok := scene_sampling(s)
-	if !ok {
-		return {.Unsupported, .Paints, i}
-	}
+	// Track whether any paint asks for .Area sampling on an image (for
+	// stored images requiring .Generate_Mipmaps and Pixel_View mip upload).
+	reads, _, _ := scene_sampling(s)
 	r.reads = reads
 	return {}
 }
@@ -843,7 +868,7 @@ scene_record_supported :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene) -> Sce
 scene_image_size :: proc(c: ^Canvas, s: ^Scene, id: Scene_Image_Id) -> [2]u32 {
 	switch v in s.images[id - 1] {
 	case Image_Id:
-		info, _ := image_info(c, v)
+		info, _ := image_info(v)
 		return {info.width, info.height}
 	case Pixel_View:
 		return {v.width, v.height}
@@ -853,8 +878,8 @@ scene_image_size :: proc(c: ^Canvas, s: ^Scene, id: Scene_Image_Id) -> [2]u32 {
 	return {}
 }
 
-// How an image's paints read it: sampled and wrapped one way (Linear and
-// clamped when no paint names it).
+// How an image's paints read it: Area when any paint asks for Area
+// (stored images must keep mipmaps; Pixel_View uploads build them).
 @(private)
 Scene_Image_Read :: struct {
 	named:    bool,
@@ -862,43 +887,25 @@ Scene_Image_Read :: struct {
 	repeat:   Image_Repeat,
 }
 
-// How each image is read, or false and the first paint that disagrees
-// with another of its image.
 @(private = "file")
 scene_sampling :: proc(s: ^Scene) -> (reads: []Scene_Image_Read, bad: int, ok: bool) {
 	reads = make([]Scene_Image_Read, len(s.images), context.temp_allocator)
-	for p, i in s.paints {
+	for p in s.paints {
 		ip, is_image := p.(Scene_Image_Paint)
 		if !is_image {
 			continue
 		}
 		k := int(ip.image) - 1
-		if reads[k].named && (reads[k].sampling != ip.sampling || reads[k].repeat != ip.repeat) {
-			return nil, i, false
+		if !reads[k].named || ip.sampling == .Area {
+			reads[k] = {true, ip.sampling, ip.repeat}
 		}
-		reads[k] = {true, ip.sampling, ip.repeat}
 	}
 	return reads, 0, true
 }
 
-// The image flags that read an image as `read` says.
 @(private = "file")
 scene_image_flags :: proc "contextless" (read: Scene_Image_Read) -> Image_Flags {
-	flags: Image_Flags
-	switch read.sampling {
-	case .Linear:
-	case .Nearest:
-		flags += {.Nearest}
-	case .Area:
-		flags += {.Generate_Mipmaps}
-	}
-	if .X in read.repeat {
-		flags += {.Repeat_X}
-	}
-	if .Y in read.repeat {
-		flags += {.Repeat_Y}
-	}
-	return flags
+	return {.Generate_Mipmaps} if read.sampling == .Area else {}
 }
 
 // A borrowed view as an image of this render, in the format it says.
@@ -1252,7 +1259,7 @@ scene_record_range :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 					channels[i] = r.images[ch - 1]
 				}
 			}
-			rec_run_program(c, v.program, r.images[v.target - 1], s.bytes[v.uniforms.start:][:v.uniforms.count], channels[:], v.flags)
+			rec_run_program(c, v.program, r.images[v.target - 1], s.bytes[v.uniforms.start:][:v.uniforms.count], channels[:], v.flags, v.channel_sampling, v.channel_repeat)
 		case Scene_External:
 			rec_run_external(c, v.fn, v.user)
 		case Scene_Image_Filter:
@@ -1290,7 +1297,7 @@ scene_push :: proc(r: ^Scene_Renderer, c: ^Canvas, inst: Shape_Instance, row: Pa
 	inst := inst
 	inst.paint = row.row
 	state := draw_state_row_at(c, r.alpha)
-	push_shape_in(c, {composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = row.image}, inst, state)
+	push_shape_in(c, {composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = row.image, image_sampling = row.sampling, image_repeat = row.repeat}, inst, state)
 }
 
 // Whether `rg` contains at most one plain fill or stroke (optionally inside
@@ -1450,10 +1457,12 @@ scene_record_run :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, k, end: u32)
 		if !ok {
 			continue
 		}
-		if row.image != base.image {
+		if row.image.key != base.image.key || row.sampling != base.image_sampling || row.repeat != base.image_repeat {
 			commit_instances(c, base, start)
 			start = len(c.shapes)
 			base.image = row.image
+			base.image_sampling = row.sampling
+			base.image_repeat = row.repeat
 		}
 		inst.state = state
 		clip_use(c, inst)
@@ -1485,15 +1494,14 @@ scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 	k := int(id) - 1
 	#partial switch v in s.images[k] {
 	case Image_Id:
-		info, _ := image_info(c, v)
+		info, _ := image_info(v)
 		layer_offscreen_into(ls, c, v, info.width, info.height, info.format, true)
 	case Frame_Image:
 		format := Pixel_Format.RGBA16F if v.format == .RGBA16F else .RGBA8
 		if image_id_valid(r.images[k]) {
 			layer_offscreen_into(ls, c, r.images[k], v.width, v.height, format, true)
 		} else {
-			flags := Image_Flags{.Premultiplied, .Transient} + scene_image_flags(r.reads[k]) - {.Generate_Mipmaps}
-			r.images[k] = layer_offscreen_begin(ls, c, &ls.images, v.width, v.height, format, flags)
+			r.images[k] = layer_offscreen_begin(ls, c, &ls.images, v.width, v.height, format, {.Premultiplied, .Transient})
 		}
 	}
 	save(c)
@@ -2250,7 +2258,7 @@ scene_tile_plans :: proc(r: ^Scene_Renderer, s: ^Scene) {
 scene_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Pattern_Id) {
 	t := &r.tiles[id - 1]
 	cell := s.patterns[id - 1]
-	flags := pattern_tile_flags(t.plan)
+	flags := Image_Flags{.Premultiplied, .Transient}
 	clip_rect := Rect{cell.clip.minx, cell.clip.miny, cell.clip.maxx - cell.clip.minx, cell.clip.maxy - cell.clip.miny}
 	save(c)
 	reset_transform(c)
@@ -2508,14 +2516,20 @@ scene_record_glyphs :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s:
 				// White glyphs at full opacity under the run's scissor and
 				// clip, tinted once by the paint at the run's opacity: the
 				// group's own row, so the next run is a group of its own.
-				tint, _, _ := scene_paint_params(r, c, s, g.paint, r.alpha, rt)
+				tint, _, _, _, _ := scene_paint_params(r, c, s, g.paint, r.alpha, rt)
 				params_image_read(c, &tint)
 				group = add_paint(c, tint) + 1
 				row = solid_paint(c, {1, 1, 1, 1})
 				alpha = 1
 			}
 			state := draw_state_row_at(c, alpha)
-			base := Command{composite_operation = composite_state_from_op(r.op), scissor_rect = c.state_rect, image = pr.row.image}
+			base := Command {
+				composite_operation = composite_state_from_op(r.op),
+				scissor_rect        = c.state_rect,
+				image               = pr.row.image,
+				image_sampling      = pr.row.sampling,
+				image_repeat        = pr.row.repeat,
+			}
 			// The run's glyphs as one batch: the target once, each glyph
 			// culled against it, the clip's used area grown by those drawn
 			// (clip_use's bounds), one commit.
@@ -2959,9 +2973,9 @@ scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s
 	blend_mode := scene_mode(r, v.blend.mode)
 	needs_layer := v.blur != 0 || v.mask != 0 || blend_mode != .Normal
 	if !needs_layer {
-		p := params_image(&c.images, content, {}, {f32(bw), f32(bh)}, 0, {1, 1, 1, v.opacity}, buf_to_outer, supersample = true)
+		p := params_image(content, {}, {f32(bw), f32(bh)}, 0, {1, 1, 1, v.opacity}, buf_to_outer, supersample = true)
 		params_image_read(c, &p)
-		row := Paint_Row{add_paint(c, p), content, true}
+		row := Paint_Row{row = add_paint(c, p), image = content, made = true}
 		save(c)
 		state(c).motion = {}
 		set_global_alpha(c, 1)
@@ -2980,9 +2994,9 @@ scene_filtered_layer :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s
 		scene_mask_params(s, v.mask, &params)
 		img, made := scene_mask_ready(r, c, ls, s, v.mask)
 		rec_layer_push(ls, c, params)
-		p := params_image(&c.images, content, {}, {f32(bw), f32(bh)}, 0, {1, 1, 1, 1}, buf_to_outer, supersample = true)
+		p := params_image(content, {}, {f32(bw), f32(bh)}, 0, {1, 1, 1, 1}, buf_to_outer, supersample = true)
 		params_image_read(c, &p)
-		row := Paint_Row{add_paint(c, p), content, true}
+		row := Paint_Row{row = add_paint(c, p), image = content, made = true}
 		save(c)
 		set_global_alpha(c, 1)
 		set_composite_operation(c, .Source_Over)
