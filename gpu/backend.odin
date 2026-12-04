@@ -674,11 +674,18 @@ stage :: proc(b: ^Gpu_Backend, size: int) -> int {
 // Records the current slot's pending target clears and staged uploads into
 // `r`, plus one barrier per frame when any device image was published or
 // replaced on workers since the last frame.
+//
+// The frame head's barrier also orders the shape store's copies
+// (store_record, recorded next) after earlier submits: a frame's own words
+// go where the last frame's were, and a grow reads the old slab, while the
+// frames before may still be reading them. A frame that copies no words
+// and uploads nothing needs none.
 @(private)
 record_staged :: proc(b: ^Gpu_Backend, s: ^Frame_Slot, r: ^gpu.Recorder) {
 	ALL :: gpu.Stages{.Color_Output, .Vertex, .Fragment, .Copy}
 	has_pending := len(b.pending_clears) > 0
-	if len(s.uploads) > 0 || has_pending {
+	store_copies := len(b.shapes.pending) > 0 || b.shapes.grow_from != 0
+	if len(s.uploads) > 0 || has_pending || store_copies {
 		gpu.barrier(r, ALL, ALL)
 		b.stats.barriers += 1
 	} else if b.needs_upload_barrier {

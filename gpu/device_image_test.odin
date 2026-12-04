@@ -435,3 +435,61 @@ test_gpu_host_frames_free_retired :: proc(t: ^testing.T) {
 	// a frame for those, and the one let go of after the last.
 	testing.expectf(t, len(env.gb.retired) <= env.gb.slot_count + 1, "%d retired after %d host frames, ring of %d", len(env.gb.retired), FRAMES, env.gb.slot_count)
 }
+
+// Frames that upload nothing but copy their own shape words into the store,
+// submitted back to back from two host recorders: each copy overwrites the
+// words the frame before drew with, so the frame's head barrier must order
+// it after that frame's reads (Metal runs consecutive submits' untracked
+// work together, and the frame before read the new words).
+@(test)
+test_gpu_store_copy_waits_for_earlier_frames :: proc(t: ^testing.T) {
+	sync.guard(&test_device_lock)
+	env: Gpu_Test_Env
+	gpu_test_open(t, &env)
+	defer gpu_test_close(t, &env)
+
+	W, H :: u32(32), u32(32)
+	tex, terr := gpu.texture_create(&env.d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}})
+	if terr != .None {
+		testing.fail_now(t, "host texture")
+	}
+	defer gpu.texture_destroy(&env.d, tex)
+
+	hosts: [2]gpu.Recorder
+	for &h in hosts {
+		if gpu.recorder_init(&env.d, &h) != .None {
+			testing.fail_now(t, "host recorder")
+		}
+	}
+	defer for &h in hosts {
+		_ = gpu.wait(&env.d, h.point)
+		gpu.recorder_destroy(&h)
+	}
+	gpu.begin(&hosts[0])
+	gpu.texture_init(&hosts[0], tex)
+	_ = gpu.wait(&env.d, gpu.submit(&hosts[0]))
+
+	p: vg.Path
+	defer vg.path_destroy(&p)
+	FRAMES :: 8
+	for f in 0 ..< FRAMES {
+		h := &hosts[f % 2]
+		_ = gpu.wait(&env.d, h.point)
+		gpu.begin(h)
+		vg.path_reset(&p)
+		vg.path_move_to(&p, 2, 2)
+		vg.path_quad_to(&p, f32(W) - 2, f32(4 + f), 2, f32(H) - 2)
+		vg.path_close(&p)
+		vg.set_size(&env.c, W, H)
+		vg.fill_path(&env.c, &p, vg.paint_color({1, 0.5, 0.25, 1}))
+		out := Output{texture = tex, format = .RGBA8_Unorm, width = W, height = H, recorder = h}
+		testing.expect_value(t, vg.renderer_flush(&env.r, &env.c, output(&out)), vg.Error.None)
+		_ = gpu.submit(h)
+		if f > 0 {
+			stats := env.gb.stats
+			testing.expectf(t, stats.shape_upload_words > 0, "frame %d copied no shape words", f)
+			// The head's barrier, then the first pass's.
+			testing.expectf(t, stats.barriers >= 2, "frame %d: %d barriers", f, stats.barriers)
+		}
+	}
+}
