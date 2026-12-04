@@ -65,6 +65,9 @@ Recorder :: struct {
 	// The canvas's images and their work since the last frame went
 	// (image.odin).
 	images:                Image_Table,
+	// Per-frame internal targets and uploads handed to the backend on submit.
+	frame_images:          [dynamic]Frame_Image_Desc,
+	frame_pixels:          [dynamic]u8,
 	// The canvas's programs, by slot (their backends' are the renderer's),
 	// and their registrations and deletions since the last frame went, with
 	// the code they carry.
@@ -79,13 +82,11 @@ Recorder :: struct {
 	limits:                Limits,
 	// The limits reached since init (clear it to watch again).
 	limited:               bit_set[Limit],
-	// Clips by path (clip.odin): the frame's clips, clip_seal's command
-	// scratch, and the clip images kept from frame to frame.
+	// Clips by path (clip.odin): the frame's clips and clip_seal's command
+	// scratch.
 	clips:                 [dynamic]Clip_Record,
 	clip_contours:         Path,
 	clip_body:             [dynamic]Command,
-	clip_pool:             [dynamic]Clip_Image,
-	clip_frame:            u32,
 	// Motion blur (canvas_motion_blur): each shape instance's motion, row
 	// for row with `shapes`, and the nearness of the frame's last surface.
 	motion_blur:           bool,
@@ -121,7 +122,8 @@ canvas_init :: proc(c: ^Canvas, target: Target, allocator := context.allocator) 
 		runs            = make([dynamic]Program_Run, allocator),
 		clips           = make([dynamic]Clip_Record, allocator),
 		clip_body       = make([dynamic]Command, allocator),
-		clip_pool       = make([dynamic]Clip_Image, allocator),
+		frame_images    = make([dynamic]Frame_Image_Desc, allocator),
+		frame_pixels    = make([dynamic]u8, allocator),
 		program_ops     = make([dynamic]Program_Op, allocator),
 		program_bytes   = make([dynamic]u8, allocator),
 		limits          = DEFAULT_LIMITS,
@@ -155,7 +157,8 @@ canvas_destroy :: proc(c: ^Canvas) {
 	delete(c.clips)
 	path_destroy(&c.clip_contours)
 	delete(c.clip_body)
-	delete(c.clip_pool)
+	delete(c.frame_images)
+	delete(c.frame_pixels)
 	shape_scratch_destroy(&c.scratch)
 	slot_map_destroy(&c.programs)
 	delete(c.program_ops)
@@ -243,6 +246,33 @@ set_composite_operation :: proc "contextless" (c: ^Canvas, op: Composite_Operati
 	state(c).composite_operation = composite_state_from_op(op)
 	state(c).operation = op
 	paint_rows_stale(c)
+}
+
+@(private)
+canvas_frame_target :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags = {.Premultiplied}) -> Image_Id {
+	idx := u32(len(c.frame_images))
+	info := Image_Info{flags - {.Transient}, w, h, format}
+	append(&c.frame_images, Frame_Image_Desc{kind = .Target, info = info})
+	return frame_image_id(idx, info)
+}
+
+@(private)
+canvas_frame_upload :: proc(c: ^Canvas, src: Image_Source, flags: Image_Flags = {}) -> Image_Id {
+	info := Image_Info{flags - {.Transient}, src.width, src.height, src.format}
+	row := int(src.width * bytes_per_pixel(src.format))
+	stride := int(image_source_stride(src))
+	start := len(c.frame_pixels)
+	count := row * int(src.height)
+	if need := start + count; need > cap(c.frame_pixels) {
+		reserve(&c.frame_pixels, max(need, 2 * cap(c.frame_pixels)))
+	}
+	resize(&c.frame_pixels, start + count)
+	for y in 0 ..< int(src.height) {
+		copy(c.frame_pixels[start + y * row:][:row], src.data[y * stride:][:row])
+	}
+	idx := u32(len(c.frame_images))
+	append(&c.frame_images, Frame_Image_Desc{kind = .Upload, info = info, pixels = {u32(start), u32(count)}})
+	return frame_image_id(idx, info)
 }
 
 // set_render_target, an image keeping a velocity twin with `velocity` (a
@@ -720,7 +750,7 @@ params_image_read :: proc "contextless" (c: ^Canvas, p: ^Params) {
 @(private)
 gradient_ramp :: proc(c: ^Canvas, colors: Gradient_Colors) -> Image_Id {
 	if ms, ok := colors.(Multi_Stop_Gradient); ok {
-		if id, err := gradient_store_lookup_or_add(&c.gradients, ms, &c.images); err == nil {
+		if id, err := gradient_store_lookup_or_add(&c.gradients, ms, c); err == nil {
 			return id
 		}
 	}
@@ -1013,9 +1043,11 @@ Frame :: struct {
 	shape_words: [dynamic]u32,
 	motion:      bool,
 	motions:     [dynamic]Shape_Motion,
-	image_ops:   [dynamic]Image_Op,
-	pixels:      [dynamic]u8,
-	program_ops: [dynamic]Program_Op,
+	image_ops    : [dynamic]Image_Op,
+	pixels       : [dynamic]u8,
+	frame_images : [dynamic]Frame_Image_Desc,
+	frame_pixels : [dynamic]u8,
+	program_ops  : [dynamic]Program_Op,
 	// The code program_ops carry (Program_Op's ranges).
 	program_bytes: [dynamic]u8,
 }
@@ -1032,6 +1064,8 @@ frame_destroy :: proc(f: ^Frame) {
 	delete(f.motions)
 	delete(f.image_ops)
 	delete(f.pixels)
+	delete(f.frame_images)
+	delete(f.frame_pixels)
 	delete(f.program_ops)
 	delete(f.program_bytes)
 	f^ = {}
@@ -1040,12 +1074,12 @@ frame_destroy :: proc(f: ^Frame) {
 // What a backend reads of frame `f`, `programs` its runs' backend programs.
 @(private)
 frame_backend_view :: proc "contextless" (f: ^Frame, programs: []Backend_Program) -> Backend_Frame {
-	return {paints = f.paints[:], draw_states = f.draw_states[:], commands = f.commands[:], bytes = f.bytes[:], filters = f.filters[:], runs = f.runs[:], programs = programs, shapes = f.shapes[:], shape_words = f.shape_words[:], motion = f.motion, motions = f.motions[:]}
+	return {paints = f.paints[:], draw_states = f.draw_states[:], commands = f.commands[:], bytes = f.bytes[:], filters = f.filters[:], runs = f.runs[:], programs = programs, shapes = f.shapes[:], shape_words = f.shape_words[:], motion = f.motion, motions = f.motions[:], frame_images = f.frame_images[:], frame_pixels = f.frame_pixels[:]}
 }
 
 @(private)
 frame_end :: proc(c: ^Canvas) {
-	gradient_store_release_old(&c.gradients, &c.images)
+	gradient_store_end_frame(&c.gradients)
 	paint_rows_stale(c)
 	// The backend starts every frame on the screen; keep the canvas in sync.
 	c.current_render_target = nil
@@ -1071,6 +1105,7 @@ canvas_lend :: proc(c: ^Canvas) -> Frame {
 		filters = c.filters, runs = c.runs, shapes = c.shapes, shape_words = c.shape_words,
 		motion = c.motion_blur, motions = c.motions,
 		image_ops = c.images.ops, pixels = c.images.pixels,
+		frame_images = c.frame_images, frame_pixels = c.frame_pixels,
 		program_ops = c.program_ops, program_bytes = c.program_bytes,
 	}
 }
@@ -1093,6 +1128,8 @@ canvas_lent_done :: proc(c: ^Canvas) {
 	clear(&c.motions)
 	clear(&c.images.ops)
 	clear(&c.images.pixels)
+	clear(&c.frame_images)
+	clear(&c.frame_pixels)
 	clear(&c.program_ops)
 	clear(&c.program_bytes)
 	frame_end(c)
@@ -1134,6 +1171,8 @@ canvas_take :: proc(c: ^Canvas, out: ^Frame) {
 	frame_end(c)
 	swap_clear(&c.images.ops, &out.image_ops)
 	swap_clear(&c.images.pixels, &out.pixels)
+	swap_clear(&c.frame_images, &out.frame_images)
+	swap_clear(&c.frame_pixels, &out.frame_pixels)
 	swap_clear(&c.program_ops, &out.program_ops)
 	swap_clear(&c.program_bytes, &out.program_bytes)
 	canvas_frame_done(c)

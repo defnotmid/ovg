@@ -459,6 +459,85 @@ Command :: struct {
 	clip_image:          Image_Id,
 }
 
+Frame_Image_Kind :: enum u8 {
+	Target,
+	Upload,
+}
+
+// A frame-owned image declared during canvas recording and allocated/reused
+// internally by the backend while rendering that frame.
+Frame_Image_Desc :: struct {
+	kind:   Frame_Image_Kind,
+	info:   Image_Info,
+	pixels: Range,
+}
+
+// Computes the first and last command index using each `.Target` entry in
+// `frame.frame_images` (`{-1, -1}` when unused); `Cmd_Run_External` extends
+// overlapping lifetimes across the external call.
+frame_target_lifetimes :: proc(frame: Backend_Frame, uses: ^[dynamic][2]int) {
+	resize(uses, len(frame.frame_images))
+	for &u in uses {
+		u = {-1, -1}
+	}
+	use :: proc "contextless" (frame: Backend_Frame, uses: [][2]int, id: Image_Id, at: int) {
+		if !image_id_is_frame(id) {
+			return
+		}
+		i := int(id.key.idx)
+		if i < 0 || i >= len(frame.frame_images) || frame.frame_images[i].kind != .Target {
+			return
+		}
+		u := &uses[i]
+		if u[0] < 0 {
+			u[0] = at
+		}
+		u[1] = at
+	}
+	externals := false
+	active_target: Image_Id
+	for cmd, k in frame.commands {
+		use(frame, uses[:], cmd.image, k)
+		use(frame, uses[:], cmd.clip_image, k)
+		switch c in cmd.type {
+		case Cmd_Set_Render_Target:
+			active_target = {}
+			if id, ok := c.target.(Image_Id); ok {
+				active_target = id
+				use(frame, uses[:], id, k)
+			}
+		case Cmd_Clear_Rect, Cmd_Draw_Shapes:
+			use(frame, uses[:], active_target, k)
+		case Cmd_Composite_Velocity:
+			use(frame, uses[:], c.source, k)
+			use(frame, uses[:], c.alpha, k)
+		case Cmd_Filter_Image:
+			use(frame, uses[:], c.target_image, k)
+			use(frame, uses[:], filter_backdrop(frame.filters[c.filter]), k)
+		case Cmd_Run_Program:
+			r := frame.runs[c.run]
+			use(frame, uses[:], r.target, k)
+			for ch in r.channels {
+				use(frame, uses[:], ch, k)
+			}
+		case Cmd_Run_External:
+			externals = true
+		}
+	}
+	if externals {
+		for cmd, k in frame.commands {
+			if _, ok := cmd.type.(Cmd_Run_External); !ok {
+				continue
+			}
+			for &u in uses {
+				if u[0] >= 0 {
+					u[0], u[1] = min(u[0], k), max(u[1], k)
+				}
+			}
+		}
+	}
+}
+
 // What a backend reads of a frame (renderer_draw).
 Backend_Frame :: struct {
 	// Paint rows as the shaders read them (pack_paint_row).
@@ -467,8 +546,6 @@ Backend_Frame :: struct {
 	commands:  []Command,
 	// Uniform blocks of program runs (`Program_Run.uniforms`).
 	bytes:     []u8,
-	// Commands stay small: payloads a few commands carry live in side tables
-	// they index (`Cmd_Filter_Image.filter`, `Cmd_Run_Program.run`).
 	filters:   []Image_Filter,
 	runs:      []Program_Run,
 	// Each run's backend program (the renderer's, for Program_Run.program).
@@ -481,8 +558,10 @@ Backend_Frame :: struct {
 	// Motion blur (canvas_motion_blur): the frame target and the targets set
 	// with `velocity` keep velocity twins, and `motions` holds each shape
 	// instance's motion, row for row with `shapes` (empty without).
-	motion:      bool,
-	motions:     []Shape_Motion,
+	motion:       bool,
+	motions:      []Shape_Motion,
+	frame_images: []Frame_Image_Desc,
+	frame_pixels: []u8,
 }
 
 // A shape instance's motion over the shutter's first half: at drawing

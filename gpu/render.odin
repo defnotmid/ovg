@@ -150,6 +150,8 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 	b.stats = {shape_instances = len(frame.shapes)}
 	evict_textures(b, &b.scratch)
 	evict_textures(b, &b.twins)
+	evict_textures(b, &b.target_pool)
+	evict_textures(b, &b.upload_pool)
 
 	screen: Image
 	if o != nil {
@@ -173,6 +175,12 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 		return
 	}
 	sweep_retired(b)
+	if !prepare_frame_images(b, images, frame) {
+		return
+	}
+	defer {
+		images.frame = nil
+	}
 	if !plan_frame(b, images, frame, screen) {
 		return
 	}
@@ -1073,6 +1081,146 @@ evict_textures :: proc(b: ^Gpu_Backend, cache: ^[dynamic]Cached_Texture) {
 
 // A texture shaped like `info` for a filter's intermediate result. Passes
 // run in order, so one per shape serves every filter of a frame.
+// Resolves frame-scoped `.Upload` (pooled textures with staged uploads)
+// and `.Target` (pooled textures aliased by non-overlapping command
+// lifetimes) entries into `images.frame` for `plan_frame` and `record_rows`.
+@(private = "file")
+prepare_frame_images :: proc(b: ^Gpu_Backend, images: ^vg.Image_Store, frame: vg.Backend_Frame) -> bool {
+	frame_n := len(frame.frame_images)
+	resize(&b.frame_entries, frame_n)
+	slice.zero(b.frame_entries[:])
+	if frame_n == 0 {
+		images.frame = b.frame_entries[:]
+		return true
+	}
+
+	// 1. Frame `.Upload`s: grab an upload-pool texture unused this frame and
+	// stage pixels into the current frame slot's slab.
+	for desc, i in frame.frame_images {
+		if desc.kind != .Upload {
+			continue
+		}
+		fmt := texture_format(desc.info.format)
+		levels := u32(vg.image_level_count(desc.info))
+		img: Image
+		found := false
+		for &t in b.upload_pool {
+			if t.last_used != b.frame && t.image.width == desc.info.width && t.image.height == desc.info.height && t.image.format == fmt && t.image.levels == levels {
+				t.last_used = b.frame
+				img = t.image
+				found = true
+				break
+			}
+		}
+		if !found {
+			made, err := create_texture(b, desc.info.width, desc.info.height, fmt, levels)
+			if err == .Unsupported_Format {
+				made, err = create_texture(b, desc.info.width, desc.info.height, fmt, levels, sampled_only = true)
+			}
+			if err != nil {
+				return false
+			}
+			made.flags = desc.info.flags
+			append(&b.upload_pool, Cached_Texture{made^, b.frame})
+			img = made^
+			free(made, b.allocator)
+		}
+		if desc.info.width > 0 && desc.info.height > 0 {
+			bpp := int(vg.bytes_per_pixel(desc.info.format))
+			level_offsets: [vg.IMAGE_MAX_LEVELS]int
+			total_stage := 0
+			lw, lh := desc.info.width, desc.info.height
+			for l in 0 ..< int(levels) {
+				total_stage = mem.align_forward_int(total_stage, 16)
+				level_offsets[l] = total_stage
+				total_stage += int(lw) * int(lh) * bpp
+				lw, lh = max(lw >> 1, 1), max(lh >> 1, 1)
+			}
+			at := stage(b, total_stage)
+			if at < 0 {
+				return false
+			}
+			s := &b.slots[b.slot]
+			slab_bytes := gpu.slab_cpu(b.device, s.slab)
+			src_px := frame.frame_pixels[desc.pixels.start:][:desc.pixels.count]
+			copy(slab_bytes[at + level_offsets[0]:][:len(src_px)], src_px)
+			mips_bytes := vg.image_mips_bytes(desc.info)
+			if levels > 1 && mips_bytes > 0 {
+				mips := make([]u8, mips_bytes, context.temp_allocator)
+				vg.image_levels_build_from_src(desc.info, {desc.info.format, src_px, desc.info.width, desc.info.height, 0}, mips)
+				mlw, mlh := max(desc.info.width >> 1, 1), max(desc.info.height >> 1, 1)
+				for l in 1 ..< int(levels) {
+					_, _, src_at := vg.image_level(desc.info, l)
+					n := int(mlw) * int(mlh) * bpp
+					copy(slab_bytes[at + level_offsets[l]:][:n], mips[src_at - len(src_px):][:n])
+					mlw, mlh = max(mlw >> 1, 1), max(mlh >> 1, 1)
+				}
+			}
+			clw, clh := desc.info.width, desc.info.height
+			for l in 0 ..< int(levels) {
+				append(&s.uploads, Upload{at + level_offsets[l], img.texture, {level = u32(l), width = clw, height = clh}})
+				clw, clh = max(clw >> 1, 1), max(clh >> 1, 1)
+			}
+		}
+		b.frame_entries[i] = {info = desc.info, image = {handle = u32(img.texture)}}
+	}
+
+	// 2. Frame `.Target`s: alias non-overlapping lifetimes via `b.target_pool`.
+	vg.frame_target_lifetimes(frame, &b.target_use)
+	clear(&b.target_order)
+	for u, i in b.target_use {
+		if u[0] >= 0 && frame.frame_images[i].kind == .Target {
+			append(&b.target_order, [2]int{u[0], i})
+		}
+	}
+	slice.sort_by(b.target_order[:], proc(x, y: [2]int) -> bool {
+		return x[0] < y[0] || (x[0] == y[0] && x[1] < y[1])
+	})
+	clear(&b.target_live)
+	for ord in b.target_order {
+		first, idx := ord[0], ord[1]
+		for k := 0; k < len(b.target_live); {
+			if b.target_live[k][1] < first {
+				unordered_remove(&b.target_live, k)
+			} else {
+				k += 1
+			}
+		}
+		desc := frame.frame_images[idx]
+		fmt := texture_format(desc.info.format)
+		pool_idx := -1
+		for &t, pi in b.target_pool {
+			if t.image.width == desc.info.width && t.image.height == desc.info.height && t.image.format == fmt {
+				busy := false
+				for lv in b.target_live {
+					if lv[0] == pi {
+						busy = true
+						break
+					}
+				}
+				if !busy {
+					pool_idx = pi
+					break
+				}
+			}
+		}
+		if pool_idx < 0 {
+			made, err := create_texture(b, desc.info.width, desc.info.height, fmt, 1)
+			if err != nil {
+				return false
+			}
+			append(&b.target_pool, Cached_Texture{made^, b.frame})
+			free(made, b.allocator)
+			pool_idx = len(b.target_pool) - 1
+		}
+		b.target_pool[pool_idx].last_used = b.frame
+		append(&b.target_live, [2]int{pool_idx, b.target_use[idx][1]})
+		b.frame_entries[idx] = {info = desc.info, image = {handle = u32(b.target_pool[pool_idx].image.texture)}}
+	}
+	images.frame = b.frame_entries[:]
+	return true
+}
+
 @(private = "file")
 scratch_image :: proc(b: ^Gpu_Backend, info: vg.Image_Info) -> ^Image {
 	format := texture_format(info.format)

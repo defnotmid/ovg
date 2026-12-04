@@ -57,6 +57,10 @@ Software_Backend :: struct {
 	// dense index, sw_image_bases) its first and last command and its
 	// offset; the images by first use, those still live, and the free runs
 	// (offset, size) by offset.
+	// Frame-scoped images (targets packed into `transient`, uploads into
+	// `upload_pixels`) bound to `images.frame` for the duration of `sw_render`.
+	frame_entries: [dynamic]Image_Entry,
+	upload_pixels: []u8,
 	transient: []u8,
 	// Where each owner's images start in the dense index (sw_image_bases).
 	owner_base: [dynamic]int,
@@ -260,6 +264,7 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b^ = {allocator = allocator}
 	b.binned = make([dynamic]Sw_Binned, allocator)
 	b.starts = make([dynamic]u32, allocator)
+	b.frame_entries = make([dynamic]Image_Entry, allocator)
 	b.bounds = make([dynamic]Bounds, allocator)
 	b.glyph_of = make([dynamic]u32, allocator)
 	b.lend_use = make([dynamic][2]int, allocator)
@@ -341,6 +346,8 @@ software_backend_destroy :: proc(b: ^Software_Backend) {
 	delete(b.glyph_phase)
 	delete(b.glyph_at)
 	delete(b.glyph_acc)
+	delete(b.frame_entries)
+	delete(b.upload_pixels, b.allocator)
 	delete(b.transient, b.allocator)
 	delete(b.twins, b.allocator)
 	delete(b.twin_at)
@@ -631,6 +638,8 @@ sw_active_target :: proc(b: ^Software_Backend, images: ^Image_Store) -> (Sw_Targ
 sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
 	b := (^Software_Backend)(data)
 	sw_lend(b, images, frame)
+	images.frame = b.frame_entries[:]
+	defer images.frame = nil
 	sw_twins(b, images, frame)
 	b.target = {}
 	b.origin = {}
@@ -682,14 +691,13 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 }
 
 // Gives the screen and every image the frame draws into with `velocity` a
-// twin, its span of one block sized for them all (grown, never shrunk),
-// The render's images indexed densely, owner by owner: owner o's slots
-// start at b.owner_base[o] (a prefix sum of the owners' table sizes).
-// Returns how many there are.
+// twin, its span of one block sized for them all (grown, never shrunk).
+// The render's images indexed densely: frame images first (`0..<frame_n`),
+// then legacy owner slots. Returns how many there are.
 @(private = "file")
-sw_image_bases :: proc(b: ^Software_Backend, images: ^Image_Store) -> int {
+sw_image_bases :: proc(b: ^Software_Backend, images: ^Image_Store, frame_n: int) -> int {
 	resize(&b.owner_base, len(images.owners))
-	n := 0
+	n := frame_n
 	for t, o in images.owners {
 		b.owner_base[o] = n
 		n += len(t.slots)
@@ -697,20 +705,30 @@ sw_image_bases :: proc(b: ^Software_Backend, images: ^Image_Store) -> int {
 	return n
 }
 
-// Image `id`'s dense index (sw_image_bases) and its slot, or -1 and nil
+// Image `id`'s dense index (sw_image_bases) and its info, or -1 and false
 // when the store holds no such image.
 @(private = "file")
-sw_image_index :: proc(b: ^Software_Backend, images: ^Image_Store, id: Image_Id) -> (int, ^Slot(Image_Entry)) {
+sw_image_index :: proc(b: ^Software_Backend, images: ^Image_Store, frame_n: int, id: Image_Id) -> (int, Image_Info, bool) {
+	if !image_id_valid(id) {
+		return -1, {}, false
+	}
+	if image_id_is_frame(id) {
+		i := int(id.key.idx)
+		if i >= frame_n {
+			return -1, {}, false
+		}
+		return i, images.frame[i].info, true
+	}
 	o := int(image_id_owner(id))
-	if !image_id_valid(id) || o >= len(images.owners) {
-		return -1, nil
+	if o == 0 || o >= len(images.owners) {
+		return -1, {}, false
 	}
 	k := image_id_slot(id)
 	t := &images.owners[o]
 	if int(k.idx) >= len(t.slots) || !t.slots[k.idx].occupied || t.slots[k.idx].gen != k.gen {
-		return -1, nil
+		return -1, {}, false
 	}
-	return b.owner_base[o] + int(k.idx), &t.slots[k.idx]
+	return b.owner_base[o] + int(k.idx), t.slots[k.idx].value.info, true
 }
 
 // the screen's cleared (a layer clears its own). Out of memory leaves them
@@ -726,16 +744,17 @@ sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Fram
 	// with velocity to the last that does or that composites its motion,
 	// shares the block with twins whose uses don't overlap it; the
 	// screen's comes first, live throughout.
-	n := sw_image_bases(b, images)
+	frame_n := len(frame.frame_images)
+	n := sw_image_bases(b, images, frame_n)
 	resize(&b.lend_use, n)
 	resize(&b.lend_size, n)
 	for &u in b.lend_use {
 		u = {-1, -1}
 	}
 	slice.zero(b.lend_size[:])
-	use :: proc(b: ^Software_Backend, images: ^Image_Store, id: Image_Id, at: int) {
-		i, slot := sw_image_index(b, images, id)
-		if slot == nil {
+	use :: proc(b: ^Software_Backend, images: ^Image_Store, frame_n: int, id: Image_Id, at: int) {
+		i, info, ok := sw_image_index(b, images, frame_n, id)
+		if !ok {
 			return
 		}
 		u := &b.lend_use[i]
@@ -743,18 +762,18 @@ sw_twins :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Fram
 			u[0] = at
 		}
 		u[1] = at
-		b.lend_size[i] = int(slot.value.info.width * slot.value.info.height)
+		b.lend_size[i] = int(info.width * info.height)
 	}
 	for cmd, k in frame.commands {
 		#partial switch c in cmd.type {
 		case Cmd_Set_Render_Target:
 			if id, is_image := c.target.(Image_Id); is_image && c.velocity {
-				use(b, images, id, k)
+				use(b, images, frame_n, id, k)
 			}
 		case Cmd_Composite_Velocity:
 			// Only an image drawn into with velocity has a twin to read.
-			if i, _ := sw_image_index(b, images, c.source); i >= 0 && b.lend_use[i][0] >= 0 {
-				use(b, images, c.source, k)
+			if i, _, ok := sw_image_index(b, images, frame_n, c.source); ok && b.lend_use[i][0] >= 0 {
+				use(b, images, frame_n, c.source, k)
 			}
 		}
 	}
@@ -782,12 +801,11 @@ sw_twin_of :: proc(b: ^Software_Backend, images: ^Image_Store, target: Render_Ta
 	if !velocity || !is_image {
 		return b.screen_twin if velocity else {}
 	}
-	i, slot := sw_image_index(b, images, id)
-	if slot == nil || i >= len(b.twin_at) || b.twin_at[i] < 0 {
+	i, info, ok := sw_image_index(b, images, len(images.frame), id)
+	if !ok || i >= len(b.twin_at) || b.twin_at[i] < 0 {
 		return {}
 	}
-	e := slot.value
-	return {b.twins[b.twin_at[i]:][:e.info.width * e.info.height], e.info.width, e.info.height}
+	return {b.twins[b.twin_at[i]:][:info.width * info.height], info.width, info.height}
 }
 
 // A layer's motion onto the target's twin (Cmd_Composite_Velocity) with
@@ -828,81 +846,115 @@ sw_resolve_velocity :: proc(b: ^Software_Backend) {
 	}
 }
 
-// Gives every `.Transient` image of the store pixels for this render,
-// each its span of one block sized for them all (grown, never shrunk).
-// Out of memory leaves them without pixels: what draws into one or samples
-// it is skipped.
+// Resolves every frame-scoped image (packing `.Target`s by lifetime into
+// `transient`, and copying `.Upload`s + mip chains into `upload_pixels`)
+// plus any legacy `.Transient` owner images.
 @(private = "file")
 sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame) {
-	n := sw_image_bases(b, images)
+	frame_n := len(frame.frame_images)
+	resize(&b.frame_entries, frame_n)
+	slice.zero(b.frame_entries[:])
+
+	// 1. Frame `.Upload`s: copy level 0 (and build mips) into aligned `upload_pixels`.
+	upload_total := 0
+	for desc in frame.frame_images {
+		if desc.kind == .Upload {
+			upload_total += (image_chain_bytes(desc.info) + 63) &~ 63
+		}
+	}
+	if len(b.upload_pixels) < upload_total {
+		delete(b.upload_pixels, b.allocator)
+		b.upload_pixels, _ = sw_make_pixels(sw_grown(len(b.upload_pixels), upload_total), b.allocator)
+	}
+	upload_at := 0
+	if len(b.upload_pixels) >= upload_total {
+		for desc, i in frame.frame_images {
+			if desc.kind != .Upload {
+				continue
+			}
+			chain := image_chain_bytes(desc.info)
+			span := (chain + 63) &~ 63
+			dst := b.upload_pixels[upload_at:][:chain]
+			src_px := frame.frame_pixels[desc.pixels.start:][:desc.pixels.count]
+			copy(dst[:len(src_px)], src_px)
+			if .Generate_Mipmaps in desc.info.flags && chain > len(src_px) {
+				image_levels_build(desc.info, dst)
+			}
+			b.frame_entries[i] = {info = desc.info, image = {pixels = dst}}
+			upload_at += span
+		}
+	}
+
+	// 2. Frame `.Target`s (plus legacy `.Transient` owner slots) packed by lifetime.
+	n := sw_image_bases(b, images, frame_n)
+	frame_target_lifetimes(frame, &b.lend_use)
 	resize(&b.lend_use, n)
-	for &u in b.lend_use {
+	for &u in b.lend_use[frame_n:] {
 		u = {-1, -1}
 	}
-	// Each transient image's first and last command.
-	use :: proc(b: ^Software_Backend, images: ^Image_Store, id: Image_Id, at: int) {
-		i, slot := sw_image_index(b, images, id)
-		if slot == nil || !sw_transient(&slot.value) {
+	legacy_use :: proc(b: ^Software_Backend, images: ^Image_Store, id: Image_Id, at: int) {
+		if !image_id_valid(id) || image_id_is_frame(id) {
 			return
 		}
-		u := &b.lend_use[i]
+		o := int(image_id_owner(id))
+		if o == 0 || o >= len(images.owners) {
+			return
+		}
+		k := image_id_slot(id)
+		t := &images.owners[o]
+		if int(k.idx) >= len(t.slots) || !t.slots[k.idx].occupied || t.slots[k.idx].gen != k.gen || !sw_transient(&t.slots[k.idx].value) {
+			return
+		}
+		u := &b.lend_use[b.owner_base[o] + int(k.idx)]
 		if u[0] < 0 {
 			u[0] = at
 		}
 		u[1] = at
 	}
-	externals := false
-	for cmd, k in frame.commands {
-		use(b, images, cmd.image, k)
-		use(b, images, cmd.clip_image, k)
-		switch c in cmd.type {
-		case Cmd_Set_Render_Target:
-			if id, ok := c.target.(Image_Id); ok {
-				use(b, images, id, k)
-			}
-		case Cmd_Composite_Velocity:
-			use(b, images, c.source, k)
-			use(b, images, c.alpha, k)
-		case Cmd_Filter_Image:
-			use(b, images, c.target_image, k)
-			#partial switch f in frame.filters[c.filter] {
-			case Blend:
-				use(b, images, f.backdrop, k)
-			case Composite:
-				use(b, images, f.backdrop, k)
-			case Component_Transfer:
-				use(b, images, f.lut, k)
-			case Displacement_Map:
-				use(b, images, f.displacement, k)
-			case Bloom_Add:
-				use(b, images, f.glow, k)
-			}
-		case Cmd_Run_Program:
-			r := frame.runs[c.run]
-			use(b, images, r.target, k)
-			for ch in r.channels {
-				use(b, images, ch, k)
-			}
-		case Cmd_Run_External:
-			externals = true
-		case Cmd_Clear_Rect, Cmd_Draw_Shapes:
-		}
-	}
-	// External work may read or write any image: whatever is used before
-	// one stays live through it, and whatever is used after, from it.
-	if externals {
+	if len(images.owners) > 0 {
+		externals := false
 		for cmd, k in frame.commands {
-			if _, ok := cmd.type.(Cmd_Run_External); !ok {
-				continue
+			legacy_use(b, images, cmd.image, k)
+			legacy_use(b, images, cmd.clip_image, k)
+			switch c in cmd.type {
+			case Cmd_Set_Render_Target:
+				if id, ok := c.target.(Image_Id); ok {
+					legacy_use(b, images, id, k)
+				}
+			case Cmd_Composite_Velocity:
+				legacy_use(b, images, c.source, k)
+				legacy_use(b, images, c.alpha, k)
+			case Cmd_Filter_Image:
+				legacy_use(b, images, c.target_image, k)
+				legacy_use(b, images, filter_backdrop(frame.filters[c.filter]), k)
+			case Cmd_Run_Program:
+				r := frame.runs[c.run]
+				legacy_use(b, images, r.target, k)
+				for ch in r.channels {
+					legacy_use(b, images, ch, k)
+				}
+			case Cmd_Run_External:
+				externals = true
+			case Cmd_Clear_Rect, Cmd_Draw_Shapes:
 			}
-			for &u in b.lend_use {
-				if u[0] >= 0 {
-					u[0], u[1] = min(u[0], k), max(u[1], k)
+		}
+		if externals {
+			for cmd, k in frame.commands {
+				if _, ok := cmd.type.(Cmd_Run_External); !ok {
+					continue
+				}
+				for &u in b.lend_use[frame_n:] {
+					if u[0] >= 0 {
+						u[0], u[1] = min(u[0], k), max(u[1], k)
+					}
 				}
 			}
 		}
 	}
 	resize(&b.lend_size, n)
+	for desc, i in frame.frame_images {
+		b.lend_size[i] = sw_span(desc.info) if desc.kind == .Target && b.lend_use[i][0] >= 0 else 0
+	}
 	for t, o in images.owners {
 		for &slot, k in t.slots {
 			b.lend_size[b.owner_base[o] + k] = sw_span(slot.value.info) if slot.occupied && sw_transient(&slot.value) else 0
@@ -912,6 +964,12 @@ sw_lend :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame
 	if len(b.transient) < total {
 		delete(b.transient, b.allocator)
 		b.transient, _ = sw_make_pixels(sw_grown(len(b.transient), total), b.allocator)
+	}
+	for desc, i in frame.frame_images {
+		if desc.kind == .Target && b.lend_use[i][0] >= 0 && len(b.transient) >= total {
+			size := int(desc.info.width * desc.info.height * bytes_per_pixel(desc.info.format))
+			b.frame_entries[i] = {info = desc.info, image = {pixels = b.transient[b.lend_at[i]:][:size]}}
+		}
 	}
 	for &t, o in images.owners {
 		for &slot, k in t.slots {

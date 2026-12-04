@@ -48,22 +48,28 @@ import cv "deps:ocurves"
 // transform; motion starts a surface (set_motion) wherever it changes along
 // the draws; programs and external calls are recorded at their place.
 
-// What recording a scene works in, kept by the caller across scenes, and
-// the per-render images it made, released by
-// `scene_renderer_release` once the canvas has flushed.
+// Pre-allocated frame-target id mapped to a `Scene.images` slot by the builder.
+@(private)
+Pre_Frame_Image :: struct {
+	row: Scene_Image_Id,
+	id:  Image_Id,
+}
+
+// What recording a scene works in, kept by the caller across scenes.
 @(private)
 Scene_Renderer :: struct {
-	path:      Path,
-	glyph:     Path,
-	clip:      Path,
-	paths:     [dynamic]Path,
-	operands:  [dynamic]Bool_Operand,
-	booleans:  Bool_Scratch,
-	images:    [dynamic]Image_Id,
+	path:          Path,
+	glyph:         Path,
+	clip:          Path,
+	paths:         [dynamic]Path,
+	operands:      [dynamic]Bool_Operand,
+	booleans:      Bool_Scratch,
+	images:        [dynamic]Image_Id,
+	image_started: [dynamic]bool,
+	pre_images:    []Pre_Frame_Image,
 	// Each image's size in pixels, which its paints' transforms map from.
-	sizes:     [dynamic][2]u32,
-	made:      [dynamic]Image_Id,
-	rgba:      [dynamic]u8,
+	sizes:         [dynamic][2]u32,
+	rgba:          [dynamic]u8,
 	// Per open Layer_Push, the mask its pop draws (0: none), as
 	// scene_mask_ready made it ready.
 	layer_masks: [dynamic]Scene_Layer_Mask,
@@ -371,7 +377,7 @@ scene_prefilter_tile :: proc(r: ^Scene_Renderer, c: ^Canvas, src: Image_Id, size
 	if !info_ok {
 		return src, false
 	}
-	dst := layer_pool_take(r.ls, c, &r.ls.tiles, info.width, info.height, info.format, info.flags)
+	dst := canvas_frame_target(c, info.width, info.height, info.format, info.flags)
 	if layer_filter_image_hoisted(r.ls, c, dst, pf, src, ready_cmd) {
 		append(&r.tile_prefilters, Scene_Tile_Prefilter{src, pf, dst})
 	}
@@ -386,8 +392,8 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 	r.paths = make([dynamic]Path, allocator)
 	r.operands = make([dynamic]Bool_Operand, allocator)
 	r.images = make([dynamic]Image_Id, allocator)
+	r.image_started = make([dynamic]bool, allocator)
 	r.sizes = make([dynamic][2]u32, allocator)
-	r.made = make([dynamic]Image_Id, allocator)
 	r.rgba = make([dynamic]u8, allocator)
 	r.layer_masks = make([dynamic]Scene_Layer_Mask, allocator)
 	r.pushed_layer = make([dynamic]bool, allocator)
@@ -404,7 +410,6 @@ scene_renderer_init :: proc(r: ^Scene_Renderer, allocator := context.allocator) 
 
 @(private)
 scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Canvas) {
-	scene_renderer_release(r, c)
 	path_destroy(&r.path)
 	path_destroy(&r.glyph)
 	path_destroy(&r.clip)
@@ -415,8 +420,8 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Canvas) {
 	delete(r.operands)
 	bool_scratch_destroy(&r.booleans)
 	delete(r.images)
+	delete(r.image_started)
 	delete(r.sizes)
-	delete(r.made)
 	delete(r.rgba)
 	delete(r.layer_masks)
 	delete(r.pushed_layer)
@@ -429,16 +434,6 @@ scene_renderer_destroy :: proc(r: ^Scene_Renderer, c: ^Canvas) {
 	delete(r.target_stack)
 	delete(r.image_ready_cmd)
 	delete(r.image_painted_px)
-}
-
-// Frees what recording a scene made for one render (images for borrowed
-// views): call it after the canvas has flushed.
-@(private)
-scene_renderer_release :: proc(r: ^Scene_Renderer, c: ^Canvas) {
-	for id in r.made {
-		delete_image(c, id)
-	}
-	clear(&r.made)
 }
 
 // Checks `s`, then records it onto `c` through `ls` (begun and ended here,
@@ -465,20 +460,27 @@ scene_record :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene
 			}
 		}
 	}
-	clear(&r.images)
-	clear(&r.sizes)
+	resize(&r.images, len(s.images))
+	slice.zero(r.images[:])
+	resize(&r.image_started, len(s.images))
+	slice.zero(r.image_started[:])
+	for p in r.pre_images {
+		if k := int(p.row) - 1; k >= 0 && k < len(r.images) {
+			r.images[k] = p.id
+		}
+	}
+	resize(&r.sizes, len(s.images))
 	for img, i in s.images {
 		switch v in img {
 		case Image_Id:
-			append(&r.images, v)
+			r.images[i] = v
 			info, _ := image_info(v)
-			append(&r.sizes, [2]u32{info.width, info.height})
+			r.sizes[i] = {info.width, info.height}
 		case Pixel_View:
-			append(&r.images, scene_upload(r, c, v, reads[i]))
-			append(&r.sizes, [2]u32{v.width, v.height})
+			r.images[i] = scene_upload(r, c, v, reads[i])
+			r.sizes[i] = {v.width, v.height}
 		case Frame_Image:
-			append(&r.images, Image_Id{})
-			append(&r.sizes, [2]u32{v.width, v.height})
+			r.sizes[i] = {v.width, v.height}
 		}
 	}
 	root := r.root
@@ -940,12 +942,7 @@ scene_upload :: proc(r: ^Scene_Renderer, c: ^Canvas, v: Pixel_View, read: Scene_
 		flags = {.Premultiplied}
 	}
 	flags += scene_image_flags(read)
-	id, err := create_image(c, src, flags)
-	if err != nil {
-		return {}
-	}
-	append(&r.made, id)
-	return id
+	return canvas_frame_upload(c, src, flags)
 }
 
 @(private = "file")
@@ -1478,7 +1475,7 @@ scene_record_run :: proc(r: ^Scene_Renderer, c: ^Canvas, s: ^Scene, k, end: u32)
 @(private = "file")
 scene_frame_image :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
 	k := int(id) - 1
-	if _, made := s.images[k].(Frame_Image); made && !image_id_valid(r.images[k]) {
+	if _, made := s.images[k].(Frame_Image); made && !r.image_started[k] {
 		scene_target_begin(r, c, ls, s, id)
 		restore(c)
 		layer_offscreen_end(ls, c)
@@ -1487,8 +1484,7 @@ scene_frame_image :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^
 }
 
 // Draws go into image `id` until the matching Target_Pop: a store image
-// as it is, a frame image made the first time (pooled, transient: its
-// memory shared by lifetime) and kept after, under a fresh state.
+// as it is, a frame image made the first time and kept after, under a fresh state.
 @(private = "file")
 scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^Scene, id: Scene_Image_Id) {
 	k := int(id) - 1
@@ -1498,11 +1494,12 @@ scene_target_begin :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: 
 		layer_offscreen_into(ls, c, v, info.width, info.height, info.format, true)
 	case Frame_Image:
 		format := Pixel_Format.RGBA16F if v.format == .RGBA16F else .RGBA8
-		if image_id_valid(r.images[k]) {
-			layer_offscreen_into(ls, c, r.images[k], v.width, v.height, format, true)
-		} else {
-			r.images[k] = layer_offscreen_begin(ls, c, &ls.images, v.width, v.height, format, {.Premultiplied, .Transient})
+		keep := r.image_started[k]
+		r.image_started[k] = true
+		if !image_id_valid(r.images[k]) {
+			r.images[k] = canvas_frame_target(c, v.width, v.height, format, {.Premultiplied})
 		}
+		layer_offscreen_into(ls, c, r.images[k], v.width, v.height, format, keep)
 	}
 	save(c)
 	reset_transform(c)
@@ -2422,16 +2419,11 @@ scene_mask_image :: proc(r: ^Scene_Renderer, c: ^Canvas, ls: ^Layer_Stack, s: ^S
 		for v, i in table {
 			lut[i * 4], lut[i * 4 + 1], lut[i * 4 + 2], lut[i * 4 + 3] = 255, 255, 255, v
 		}
-		lut_id, err := create_image(c, image_source_rgba(lut[:], 256, 1), {})
-		if err == nil {
-			append(&r.made, lut_id)
-			img = rec_layer_image_begin(ls, c, w, h)
-			rec_layer_image_end(ls, c)
-			rec_filter_image(c, img, Component_Transfer{lut_id}, value)
-			layer_image_release(ls, value)
-		} else {
-			img = value
-		}
+		lut_id := canvas_frame_upload(c, image_source_rgba(lut[:], 256, 1))
+		img = rec_layer_image_begin(ls, c, w, h)
+		rec_layer_image_end(ls, c)
+		rec_filter_image(c, img, Component_Transfer{lut_id}, value)
+		layer_image_release(ls, value)
 	}
 	return img
 }

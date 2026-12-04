@@ -175,8 +175,26 @@ test_clip_path_lifetimes :: proc(t: ^testing.T) {
 		restore(c)
 	}
 	restore(c)
-	renderer_flush(&tg.renderer, c)
-	testing.expectf(t, len(c.clip_pool) == 2, "%d clip images for 7 clips", len(c.clip_pool))
+	f: Frame
+	canvas_take(c, &f)
+	defer frame_destroy(&f)
+	uses := make([dynamic][2]int)
+	defer delete(uses)
+	frame_target_lifetimes(frame_backend_view(&f, nil), &uses)
+	// Verify at most 2 clip targets overlap at once (outer + 1 inner strip).
+	peak := 0
+	for k in 0 ..< len(f.commands) {
+		live := 0
+		for u in uses {
+			if u[0] >= 0 && k >= u[0] && k <= u[1] {
+				live += 1
+			}
+		}
+		peak = max(peak, live)
+	}
+	testing.expect_value(t, len(uses), 7)
+	testing.expectf(t, peak == 2, "%d live clip images for 7 clips", peak)
+	renderer_render(&tg.renderer, &f)
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		outer := [4]Vec2{{0, 0.5}, {20.5, 0.5}, {20.5, 24}, {0, 24}}
 		a: f32
@@ -264,8 +282,11 @@ test_clip_path_whole_pixels :: proc(t: ^testing.T) {
 	path_rect(&p, 0, 0, W, H)
 	fill_path(c, &p, paint_color({1, 1, 1, 1}))
 	restore(c)
-	renderer_flush(&tg.renderer, c)
-	testing.expectf(t, len(c.clip_pool) == 0, "%d clip images for a whole-pixel rectangle", len(c.clip_pool))
+	f: Frame
+	canvas_take(c, &f)
+	defer frame_destroy(&f)
+	testing.expectf(t, len(f.frame_images) == 0, "%d clip images for a whole-pixel rectangle", len(f.frame_images))
+	renderer_render(&tg.renderer, &f)
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		return 1 if x >= 3 && x < 13 && y >= 3 && y < 11 else 0
 	})
@@ -332,8 +353,11 @@ test_clip_path_rect :: proc(t: ^testing.T) {
 		path_rect(&p, 0, 0, W, H)
 		fill_path(c, &p, paint_color({1, 1, 1, 1}))
 		restore(c)
-		renderer_flush(&tg.renderer, c)
-		testing.expectf(t, len(c.clip_pool) == 0, "%d clip images for a rectangle", len(c.clip_pool))
+		f: Frame
+		canvas_take(c, &f)
+		defer frame_destroy(&f)
+		testing.expectf(t, len(f.frame_images) == 0, "%d clip images for a rectangle", len(f.frame_images))
+		renderer_render(&tg.renderer, &f)
 		worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 			rect := CLIP_RECT
 			return pixel_area(rect[:], x, y)
@@ -429,8 +453,11 @@ test_clip_path_covering :: proc(t: ^testing.T) {
 	path_rect(&p, 2.5, 2.5, 6, 6)
 	fill_path(c, &p, paint_color({1, 1, 1, 1}))
 	restore(c)
-	renderer_flush(&tg.renderer, c)
-	testing.expectf(t, len(c.clip_pool) == 0, "%d clip images for a covering clip", len(c.clip_pool))
+	f: Frame
+	canvas_take(c, &f)
+	defer frame_destroy(&f)
+	testing.expectf(t, len(f.frame_images) == 0, "%d clip images for a covering clip", len(f.frame_images))
+	renderer_render(&tg.renderer, &f)
 	worst := clip_worst(&tg, W, H, proc(x, y: int) -> f32 {
 		sq := [4]Vec2{{2.5, 2.5}, {8.5, 2.5}, {8.5, 8.5}, {2.5, 8.5}}
 		return pixel_area(sq[:], x, y)

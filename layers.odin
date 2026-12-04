@@ -73,18 +73,6 @@ Layer_Params :: struct {
 	blend:     Blend_Mode,
 }
 
-@(private)
-Pooled_Layer :: struct {
-	id:        Image_Id,
-	w, h:      u32,
-	format:    Pixel_Format,
-	in_use:    bool,
-	// `Layer_Stack.frame` when last acquired.
-	last_used: u32,
-	// `Layer_Stack.releases` when last released.
-	released:  u32,
-}
-
 // Where a layer's image sits on the canvas: it covers device pixels
 // [x, x + w) x [y, y + h), inside the canvas.
 Layer_Window :: struct {
@@ -93,21 +81,21 @@ Layer_Window :: struct {
 
 @(private)
 Layer_Target :: struct {
-	target:   Render_Target,
-	origin:   [2]i32,
+	target:       Render_Target,
+	origin:       [2]i32,
 	// The layer stack's size and format to restore when this offscreen
 	// image ends.
-	outer:    [2]u32,
+	outer:        [2]u32,
 	outer_format: Pixel_Format,
 	// It keeps a velocity twin (render_target_set).
-	velocity: bool,
+	velocity:     bool,
 	// The clip (clip_path) held when it began: what is drawn into a target
 	// starts unclipped, and its composite after `layer_target_end` is what
 	// the clip cuts, so a layer is clipped once, as a whole.
-	clip:     u32,
+	clip:         u32,
 }
 
-// Stand-in render targets of one depth (`image_table_alloc_virtual`).
+// Stand-in render targets of one depth (resolved on pop to frame targets).
 @(private)
 Layer_Stand_In :: struct {
 	content: Image_Id,
@@ -120,9 +108,6 @@ Layer_Frame :: struct {
 	mark:       Recorder_Mark,
 	// The first command drawn into the layer (after its target switch).
 	content:    int,
-	// `Layer_Stack.releases` at the push. Images released since were drawn
-	// in the layer's commands, so they can't hold the layer itself.
-	releases:   u32,
 	opacity:    f32,
 	blur_px:    f32,
 	masked:     bool,
@@ -155,10 +140,9 @@ Layer_Filter :: struct {
 }
 
 @(private)
-Lattice_Image :: struct {
-	seed:      i32,
-	id:        Image_Id,
-	last_used: u32,
+Frame_Lattice :: struct {
+	seed: i32,
+	id:   Image_Id,
 }
 
 // Scratch arrays owned by `Layer_Stack` for one active `apply_filter` depth.
@@ -171,7 +155,6 @@ Filter_Eval :: struct {
 
 @(private)
 Layer_Stack :: struct {
-	pool:      [dynamic]Pooled_Layer,
 	frames:    [dynamic]Layer_Frame,
 	// One pair per depth, reused across frames.
 	stand_ins: [dynamic]Layer_Stand_In,
@@ -183,17 +166,8 @@ Layer_Stack :: struct {
 	// Active scene recording state for `Filter_Op.Draw`.
 	scene_renderer: ^Scene_Renderer,
 	scene:          ^Scene,
-	// Repeating pattern tiles.
-	tiles:     [dynamic]Pooled_Layer,
-	// Offscreen images (`layer_image_begin`): shader children.
-	images:    [dynamic]Pooled_Layer,
-	// Images filled from the CPU (`layer_upload`): filter lookup tables
-	// and noise. Uploads happen before the frame's commands run, so each
-	// is used once per frame.
-	uploads:   [dynamic]Pooled_Layer,
-	// feTurbulence lattice images by seed (`layer_turbulence_lattice`),
-	// kept across frames.
-	lattices:  [dynamic]Lattice_Image,
+	// feTurbulence lattice images by distinct seed within the current frame.
+	frame_lattices: [dynamic]Frame_Lattice,
 	root:      Image_Id,
 	// The root composites onto the target with Copy, not source-over: what
 	// was drawn into it began with a clear of all of it (scene_record).
@@ -206,23 +180,8 @@ Layer_Stack :: struct {
 	format:    Pixel_Format,
 	// The window of the layer being popped; its effects work at its size.
 	window:    Layer_Window,
-	// Counts `rec_layer_stack_begin` calls (frames).
-	frame:     u32,
-	// Counts `layer_release` calls.
-	releases:  u32,
 	scratch:   Path,
 }
-
-// Pooled images and tiles unused for this many frames (rec_layer_stack_begin
-// calls) are freed: a layer missing for a frame or two finds its image
-// again, and a window that moves and resizes leaves no trail of sizes.
-@(private = "file")
-LAYER_KEEP_FRAMES :: 2
-
-// Turbulence lattices (a 10 KB table per seed) unused for this many frames
-// are freed.
-@(private = "file")
-LATTICE_KEEP_FRAMES :: 30
 
 // The widest blur `layer_blur` runs at full size (wider ones downscale).
 @(private)
@@ -243,29 +202,7 @@ LAYER_GROUP_MAX_WORDS :: 1 << 19
 
 @(private)
 layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Canvas) {
-	for l in ls.pool {
-		delete_image(c, l.id)
-	}
-	for t in ls.tiles {
-		delete_image(c, t.id)
-	}
-	delete(ls.tiles)
-	for t in ls.images {
-		delete_image(c, t.id)
-	}
-	delete(ls.images)
-	for t in ls.uploads {
-		delete_image(c, t.id)
-	}
-	delete(ls.uploads)
-	for l in ls.lattices {
-		delete_image(c, l.id)
-	}
-	delete(ls.lattices)
-	for si in ls.stand_ins {
-		delete_image(c, si.content)
-		delete_image(c, si.mask)
-	}
+	delete(ls.frame_lattices)
 	delete(ls.stand_ins)
 	for &lf in ls.filters {
 		delete(lf.primitives)
@@ -281,7 +218,6 @@ layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 		delete(ev.last)
 	}
 	delete(ls.filter_evals)
-	delete(ls.pool)
 	delete(ls.frames)
 	delete(ls.targets)
 	path_destroy(&ls.scratch)
@@ -296,23 +232,11 @@ layer_stack_destroy :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 rec_layer_stack_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, width, height: u32, target: Render_Target = nil, root_layer := false) {
 	ls.width, ls.height = width, height
 	ls.format = .RGBA8
-	ls.frame += 1
 	clear(&ls.targets)
 	append(&ls.targets, Layer_Target{target = target, velocity = target == nil})
 	clear(&ls.frames)
+	clear(&ls.frame_lattices)
 	ls.filter_top = 0
-	layer_pool_reset(c, &ls.pool, ls.frame)
-	layer_pool_reset(c, &ls.tiles, ls.frame)
-	layer_pool_reset(c, &ls.images, ls.frame)
-	layer_pool_reset(c, &ls.uploads, ls.frame)
-	for i := 0; i < len(ls.lattices); {
-		if ls.frame - ls.lattices[i].last_used > LATTICE_KEEP_FRAMES {
-			delete_image(c, ls.lattices[i].id)
-			unordered_remove(&ls.lattices, i)
-			continue
-		}
-		i += 1
-	}
 	ls.root = {}
 	if root_layer {
 		ls.root = layer_acquire(ls, c, width, height)
@@ -661,8 +585,8 @@ pattern_device_clip_path :: proc(p: ^Path, copy_xform: Transform2D, clip: Rect) 
 // stay free of seams and gaps while aligned tiles stay at 1x nearest.
 // Tiles are pooled with the layers, in the layers' format.
 @(private)
-rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, flags: Image_Flags = {.Premultiplied, .Transient}) -> Image_Id {
-	return layer_offscreen_begin(ls, c, &ls.tiles, w, h, ls.format, flags)
+rec_layer_pattern_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, flags: Image_Flags = {.Premultiplied}) -> Image_Id {
+	return layer_offscreen_begin(ls, c, w, h, ls.format, flags)
 }
 
 @(private)
@@ -673,17 +597,11 @@ rec_layer_pattern_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 // A transparent `w x h` image (edges clamped) to draw into until
 // `layer_image_end`; it holds what was drawn for the rest of the frame
 // (commands run in order, so later commands of the frame can sample it, as
-// a shader child). Pooled like the layers, by size and format; nests.
-// `format` is RGBA8 or RGBA16F: an RGBA16F image holds what RGBA8 would
-// (premultiplied, sRGB-encoded) in half floats, so faint levels an 8-bit
-// texel rounds away survive; layers and pattern tiles made inside it are
-// RGBA16F too, and feTurbulence is unrounded (feComponentTransfer stays an
-// 8-bit lookup, as resvg's). Values past 1, which only a composite that adds makes (`.Lighter`, or
-// blend factors that add), are kept, not clamped.
+// a shader child).
 @(private)
 rec_layer_image_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, format := Pixel_Format.RGBA8) -> Image_Id {
 	assert(format == .RGBA8 || format == .RGBA16F, "an offscreen image is RGBA8 or RGBA16F")
-	return layer_offscreen_begin(ls, c, &ls.images, w, h, format, {.Premultiplied, .Transient})
+	return layer_offscreen_begin(ls, c, w, h, format, {.Premultiplied})
 }
 
 @(private)
@@ -691,41 +609,7 @@ rec_layer_image_end :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	layer_offscreen_end(ls, c)
 }
 
-// Hands an image from `layer_image_begin` back before the frame ends, once
-// every command that reads it is recorded: a later image may then reuse it.
-layer_image_release :: proc(ls: ^Layer_Stack, id: Image_Id) {
-	for &t in ls.images {
-		if t.id == id {
-			t.in_use = false
-		}
-	}
-}
-
-// Claims a pooled image from `pool` free this frame (exact size, format and
-// flags), or creates one without switching render target.
-@(private)
-layer_pool_take :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
-	id := Image_Id{}
-	// Reused within the frame only once released, and then only where that
-	// is how images share memory (Backend.transient_by_lifetime).
-	again := !c.target.transient_by_lifetime
-	for &t in pool {
-		if !t.in_use && t.w == w && t.h == h && t.format == format && (again || t.last_used != ls.frame) {
-			if info, _ := image_info(t.id); info.flags != flags {
-				continue
-			}
-			t.in_use = true
-			t.last_used = ls.frame
-			id = t.id
-			break
-		}
-	}
-	if !image_id_valid(id) {
-		id, _ = create_image_empty(c, w, h, format, flags)
-		append(pool, Pooled_Layer{id, w, h, format, true, ls.frame, 0})
-	}
-	return id
-}
+layer_image_release :: proc(ls: ^Layer_Stack, id: Image_Id) {}
 
 // Records `rec_filter_image(c, target, filter, source)` hoisted before any
 // currently open layer pushed at or after `ready_cmd`, returning whether the
@@ -757,13 +641,10 @@ layer_filter_image_hoisted :: proc(ls: ^Layer_Stack, c: ^Canvas, target: Image_I
 	return k0 == 0
 }
 
-// An image of `pool` free this frame (exact size, format and flags), else
-// a new one, made the render target. Layers pushed until
-// `layer_offscreen_end` work in it: a blend reads it as the backdrop, so
-// its layers must be its size, and they keep its precision.
+// Allocates a per-frame target and makes it the render target.
 @(private)
-layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, pool: ^[dynamic]Pooled_Layer, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
-	id := layer_pool_take(ls, c, pool, w, h, format, flags)
+layer_offscreen_begin :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> Image_Id {
+	id := canvas_frame_target(c, w, h, format, flags)
 	layer_offscreen_into(ls, c, id, w, h, format, false)
 	return id
 }
@@ -792,7 +673,6 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params, filte
 	depth := len(ls.frames)
 	f: Layer_Frame
 	f.mark = rec_mark(c)
-	f.releases = ls.releases
 	f.opacity = params.opacity if params.opacity > 0 else 1
 	t := current_transform(c)
 	f.blur_px = params.blur * transform_average_scale(t)
@@ -840,14 +720,16 @@ rec_layer_push :: proc(ls: ^Layer_Stack, c: ^Canvas, params: Layer_Params, filte
 	}
 	for len(ls.stand_ins) <= depth {
 		info := Image_Info{{.Premultiplied}, ls.width, ls.height, .RGBA8}
-		append(&ls.stand_ins, Layer_Stand_In{image_table_alloc_virtual(&c.images, info), image_table_alloc_virtual(&c.images, info)})
+		base := u32(len(ls.stand_ins) * 2)
+		si := Layer_Stand_In {
+			content = {{base, IMAGE_KEY_FRAME_BIT | 2}, info},
+			mask    = {{base + 1, IMAGE_KEY_FRAME_BIT | 2}, info},
+		}
+		append(&ls.stand_ins, si)
 	}
 	// Sized to what the layer works in: the canvas or an offscreen image.
 	for id in ([2]^Image_Id{&ls.stand_ins[depth].content, &ls.stand_ins[depth].mask}) {
 		id.info.width, id.info.height = ls.width, ls.height
-		if e := image_table_get(&c.images, id^); e != nil {
-			e.info.width, e.info.height = ls.width, ls.height
-		}
 	}
 	append(&ls.frames, f)
 	layer_target_begin(ls, c, ls.stand_ins[depth].content, velocity = f.velocity)
@@ -897,10 +779,10 @@ rec_layer_pop :: proc(ls: ^Layer_Stack, c: ^Canvas) {
 	set_global_alpha(c, 1)
 	defer restore(c)
 	w, h := win.w, win.h
-	content := layer_acquire(ls, c, w, h, f.releases)
+	content := layer_acquire(ls, c, w, h)
 	mask := Image_Id{}
 	if f.masked {
-		mask = layer_acquire(ls, c, w, h, f.releases)
+		mask = layer_acquire(ls, c, w, h)
 	}
 	layer_relocate(c, f.mark.commands, si, content, mask, win)
 	ls.window = win
@@ -1527,91 +1409,34 @@ layer_bucket :: proc "contextless" (n, limit: u32) -> u32 {
 	return min((n + step - 1) / step * step, limit)
 }
 
-// A transparent `w x h` layer image of `format` (nil: the stack's) from
-// the pool, one not released after release number `released_by`.
+// A transparent `w x h` per-frame target of `format` (nil: the stack's).
 @(private)
-layer_acquire :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, released_by := max(u32), format: Maybe(Pixel_Format) = nil) -> Image_Id {
-	format := format.? or_else ls.format
-	// Reused within the frame only where that is how images share memory
-	// (Backend.transient_by_lifetime).
-	again := !c.target.transient_by_lifetime
-	for &l in ls.pool {
-		if !l.in_use && l.w == w && l.h == h && l.format == format && l.released <= released_by && (again || l.last_used != ls.frame) {
-			l.in_use = true
-			l.last_used = ls.frame
-			return l.id
-		}
-	}
-	id, _ := create_image_empty(c, w, h, format, {.Premultiplied, .Transient})
-	append(&ls.pool, Pooled_Layer{id, w, h, format, true, ls.frame, 0})
-	return id
+layer_acquire :: proc(ls: ^Layer_Stack, c: ^Canvas, w, h: u32, format: Maybe(Pixel_Format) = nil) -> Image_Id {
+	return canvas_frame_target(c, w, h, format.? or_else ls.format, {.Premultiplied})
 }
 
-// An image holding `src` (RGBA8) for the rest of the frame: one of the
-// upload pool not used yet this frame (exact size), else a new one.
+// An upload holding `src` for the current frame.
 @(private)
 layer_upload :: proc(ls: ^Layer_Stack, c: ^Canvas, src: Image_Source, flags: Image_Flags) -> Image_Id {
-	id := Image_Id{}
-	for &t in ls.uploads {
-		if !t.in_use && t.w == src.width && t.h == src.height {
-			info, _ := image_info(t.id)
-			if info.flags != flags {
-				continue
-			}
-			t.in_use = true
-			t.last_used = ls.frame
-			id = t.id
-			break
-		}
-	}
-	if !image_id_valid(id) {
-		id, _ = create_image_empty(c, src.width, src.height, .RGBA8, flags)
-		append(&ls.uploads, Pooled_Layer{id, src.width, src.height, .RGBA8, true, ls.frame, 0})
-	}
-	update_image(c, id, src, 0, 0)
-	return id
+	return canvas_frame_upload(c, src, flags)
 }
 
-// The lattice image of a `Turbulence` filter with `seed`, made once and
-// kept while used.
+// The lattice image of a `Turbulence` filter with `seed`, generated at most
+// once per distinct seed per frame.
 @(private)
 layer_turbulence_lattice :: proc(ls: ^Layer_Stack, c: ^Canvas, seed: i32) -> Image_Id {
-	for &l in ls.lattices {
+	for &l in ls.frame_lattices {
 		if l.seed == seed {
-			l.last_used = ls.frame
 			return l.id
 		}
 	}
 	px := turbulence_lattice_pixels(seed)
-	id, _ := create_image_empty(c, TURBULENCE_LATTICE_W, TURBULENCE_LATTICE_H, .RGBA16F, {.Premultiplied})
-	update_image(c, id, {.RGBA16F, slice.to_bytes(px[:]), TURBULENCE_LATTICE_W, TURBULENCE_LATTICE_H, 0}, 0, 0)
-	append(&ls.lattices, Lattice_Image{seed, id, ls.frame})
+	id := canvas_frame_upload(c, {.RGBA16F, slice.to_bytes(px[:]), TURBULENCE_LATTICE_W, TURBULENCE_LATTICE_H, 0}, {.Premultiplied})
+	append(&ls.frame_lattices, Frame_Lattice{seed, id})
 	return id
 }
 
-layer_release :: proc(ls: ^Layer_Stack, id: Image_Id) {
-	ls.releases += 1
-	for &l in ls.pool {
-		if l.id == id {
-			l.in_use = false
-			l.released = ls.releases
-		}
-	}
-}
-
-// Marks a pool's images free and frees those unused for LAYER_KEEP_FRAMES.
-@(private = "file")
-layer_pool_reset :: proc(c: ^Canvas, pool: ^[dynamic]Pooled_Layer, frame: u32) {
-	for i := 0; i < len(pool); {
-		if frame - pool[i].last_used > LAYER_KEEP_FRAMES {
-			delete_image(c, pool[i].id)
-			unordered_remove(pool, i)
-			continue
-		}
-		pool[i].in_use = false
-		i += 1
-	}
-}
+layer_release :: proc(ls: ^Layer_Stack, id: Image_Id) {}
 
 // Replaces `dst` (dw x dh) with `src` painted as an image at (x, y, w, h).
 @(private = "file")

@@ -442,11 +442,10 @@ test_sw_multi_stop_gradient :: proc(t: ^testing.T) {
 	testing.expect(t, l.r > 200 && l.g < 64 && l.b < 64)
 	testing.expect(t, m.g > 150 && m.r < 128)
 	testing.expect(t, r.b > 200 && r.r < 64)
-	// The ramp texture survives one unused frame, then is freed.
-	testing.expect_value(t, len(s.canvas.gradients.prev_frame), 1)
+	// Per-frame ramp upload index is cleared at the end of each frame.
+	testing.expect_value(t, len(s.canvas.gradients.this_frame), 0)
 	renderer_flush(&s.renderer, &s.canvas)
-	renderer_flush(&s.renderer, &s.canvas)
-	testing.expect_value(t, len(s.canvas.gradients.prev_frame) + len(s.canvas.gradients.this_frame), 0)
+	testing.expect_value(t, len(s.canvas.gradients.this_frame), 0)
 }
 
 @(test)
@@ -2010,34 +2009,37 @@ test_animated_gradient_ramps :: proc(t: ^testing.T) {
 	s: Sw
 	sw_open(&s, 64, 16)
 	defer sw_close(&s)
-	most: u32
+	frame: Frame
+	defer frame_destroy(&frame)
 	for k in 0 ..< 20 {
 		draw(&s.canvas, k)
-		renderer_flush(&s.renderer, &s.canvas)
-		most = max(most, s.canvas.images.entries.len)
+		canvas_take(&s.canvas, &frame)
+		// Each frame declares its three gradient ramps as per-frame uploads
+		// rather than accumulating retained entries.
+		testing.expect_value(t, len(frame.frame_images), 3)
+		for desc in frame.frame_images {
+			testing.expect_value(t, desc.kind, Frame_Image_Kind.Upload)
+		}
+		renderer_render(&s.renderer, &frame)
+		testing.expect_value(t, len(s.canvas.gradients.this_frame), 0)
 	}
-	// The frame's three ramps, kept into the next, and the three spares the
-	// next frame writes over: made anew each frame they would be twelve.
-	testing.expectf(t, most <= 6, "%d images", most)
 	fresh: Sw
 	sw_open(&fresh, 64, 16)
 	defer sw_close(&fresh)
 	draw(&fresh.canvas, 19)
 	renderer_flush(&fresh.renderer, &fresh.canvas)
 	testing.expect(t, slice.equal(s.backend.pixels, fresh.backend.pixels))
-	// With no gradients drawn, the ramps and spares are freed within a few
-	// frames.
-	for _ in 0 ..< 5 {
-		clear_rect(&s.canvas, 0, 0, 64, 16, WHITE)
-		renderer_flush(&s.renderer, &s.canvas)
-	}
-	testing.expect_value(t, s.canvas.images.entries.len, 0)
-	// Still stops reuse their ramp: nothing new after the first frame.
-	for _ in 0 ..< 4 {
-		draw(&fresh.canvas, 19)
-		renderer_flush(&fresh.renderer, &fresh.canvas)
-	}
-	testing.expect_value(t, fresh.canvas.images.entries.len, 3)
+	// Drawing the same stops twice in one frame deduplicates the three ramps.
+	draw(&fresh.canvas, 19)
+	draw(&fresh.canvas, 19)
+	canvas_take(&fresh.canvas, &frame)
+	testing.expect_value(t, len(frame.frame_images), 3)
+	renderer_render(&fresh.renderer, &frame)
+	// With no gradients drawn, no uploads are emitted.
+	clear_rect(&s.canvas, 0, 0, 64, 16, WHITE)
+	canvas_take(&s.canvas, &frame)
+	testing.expect_value(t, len(frame.frame_images), 0)
+	renderer_render(&s.renderer, &frame)
 }
 
 // A feathered fill keeps its soft edge on software, as the shape shader does.
@@ -2597,43 +2599,32 @@ test_layer_pool_trim :: proc(t: ^testing.T) {
 		}
 		renderer_flush(r, c)
 	}
-	// Bytes pooled after each frame against what each frame used (the
-	// pools of the layer stack the canvas records with).
-	most_held, most_used := 0, 0
+	// Bytes kept in the backend's transient target arena across 40 moving layers
+	// stay bounded by the largest frame rather than growing per layer size.
+	most_used := 0
 	for f in 0 ..< 40 {
-		frame(&s.renderer, c, &p, f32(f) * 2, f32(f), 20 + f32(f) * 4, 16 + f32(f) * 3)
-		held, used := 0, 0
-		for l in c.build.layers.pool {
-			n := int(l.w * l.h * 4)
-			held += n
-			if l.last_used == c.build.layers.frame {
-				used += n
+		if 20 + f32(f) * 4 > 0 {
+			layer_push(c, {opacity = 0.5, blur = 1.5})
+			path_reset(&p)
+			path_rect(&p, f32(f) * 2, f32(f), 20 + f32(f) * 4, 16 + f32(f) * 3)
+			fill_path(c, &p, paint_color(rgb(200, 90, 30)))
+			layer_pop(c)
+		}
+		taken: Frame
+		canvas_take(c, &taken)
+		for desc in taken.frame_images {
+			if desc.kind == .Target {
+				most_used = max(most_used, int(desc.info.width * desc.info.height * 4))
 			}
 		}
-		most_held, most_used = max(most_held, held), max(most_used, used)
+		renderer_render(&s.renderer, &taken)
+		frame_destroy(&taken)
 	}
-	testing.expectf(t, most_held <= 3 * most_used, "a moving layer left %d bytes pooled; a frame uses at most %d", most_held, most_used)
+	testing.expectf(t, len(s.backend.transient) <= 4 * most_used, "a moving layer left %d transient bytes; single target at most %d", len(s.backend.transient), most_used)
 
 	frame(&s.renderer, c, &p, 10, 10, 60, 40)
-	frame(&s.renderer, c, &p, 10, 10, 60, 40)
-	// An image the layer used (not one the moving layer left).
-	id: Image_Id
-	for l in c.build.layers.pool {
-		if l.last_used == c.build.layers.frame {
-			id = l.id
-		}
-	}
 	frame(&s.renderer, c, &p, 0, 0, 0, 0)
-	frame(&s.renderer, c, &p, 10, 10, 60, 40)
-	found := false
-	for l in c.build.layers.pool {
-		found ||= l.id == id
-	}
-	testing.expect(t, found, "a layer missing for one frame lost its image")
-	frame(&s.renderer, c, &p, 0, 0, 0, 0)
-	frame(&s.renderer, c, &p, 0, 0, 0, 0)
-	frame(&s.renderer, c, &p, 0, 0, 0, 0)
-	testing.expectf(t, len(c.build.layers.pool) == 0, "%d images kept after three frames with no layer", len(c.build.layers.pool))
+	testing.expect_value(t, len(c.frame_images), 0)
 }
 
 // The frame's glyph table: a kept shape's draws at one phase (to 1/1024 px)
@@ -2724,15 +2715,19 @@ test_sw_transient_by_lifetime :: proc(t: ^testing.T) {
 		fill_path(c, &p, paint_color(rgb(200, 90, 30)))
 		layer_pop(c)
 	}
-	renderer_flush(&s.renderer, c)
+	frame: Frame
+	defer frame_destroy(&frame)
+	canvas_take(c, &frame)
 	apart, largest := 0, 0
-	for &slot in c.images.entries.slots {
-		if e := &slot.value; slot.occupied && .Transient in e.info.flags {
-			n := int(e.info.width * e.info.height * bytes_per_pixel(e.info.format))
+	for desc in frame.frame_images {
+		if desc.kind == .Target {
+			n := int(desc.info.width * desc.info.height * bytes_per_pixel(desc.info.format))
 			apart += n
 			largest = max(largest, n)
 		}
 	}
+	renderer_render(&s.renderer, &frame)
+	testing.expect(t, apart > 0)
 	testing.expectf(t, len(s.backend.transient) < apart / 4, "the block holds %d bytes of %d apart", len(s.backend.transient), apart)
 	testing.expectf(t, len(s.backend.transient) >= largest, "the block (%d) is smaller than its largest image (%d)", len(s.backend.transient), largest)
 }

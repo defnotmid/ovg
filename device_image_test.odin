@@ -323,3 +323,49 @@ test_device_image_filter_target :: proc(t: ^testing.T) {
 	image_destroy(&r, src_id)
 	image_destroy(&r, dst_id)
 }
+
+@(test)
+test_turbulence_lattice_dedup_per_frame :: proc(t: ^testing.T) {
+	b: Software_Backend
+	software_backend_init(&b)
+	defer software_backend_destroy(&b)
+	r: Renderer
+	renderer_init(&r, software_backend(&b))
+	defer renderer_destroy(&r)
+	c: Canvas
+	canvas_init(&c, renderer_target(&r))
+	defer canvas_destroy(&c)
+
+	set_size(&c, 64, 64)
+	clear_rect(&c, 0, 0, 64, 64, TRANSPARENT)
+
+	p: Path
+	defer path_destroy(&p)
+	path_rect(&p, 4, 4, 24, 24)
+
+	prims1 := [?]Filter_Primitive{{op = .Turbulence, base_frequency = {0.05, 0.05}, octaves = 2, seed = 42}}
+	prims2 := [?]Filter_Primitive{{op = .Turbulence, base_frequency = {0.08, 0.08}, octaves = 2, seed = 42}}
+	prims3 := [?]Filter_Primitive{{op = .Turbulence, base_frequency = {0.05, 0.05}, octaves = 2, seed = 7}}
+	f1 := Filter{primitives = prims1[:]}
+	f2 := Filter{primitives = prims2[:]}
+	f3 := Filter{primitives = prims3[:]}
+
+	for f in ([?]^Filter{&f1, &f2, &f3}) {
+		layer_push(&c, {filter = f})
+		fill_path(&c, &p, paint_color(WHITE))
+		layer_pop(&c)
+	}
+
+	frame: Frame
+	defer frame_destroy(&frame)
+	canvas_take(&c, &frame)
+	uploads := 0
+	for desc in frame.frame_images {
+		if desc.kind == .Upload {
+			uploads += 1
+		}
+	}
+	testing.expect_value(t, uploads, 2)
+	renderer_render(&r, &frame)
+	testing.expect_value(t, len(c.build.layers.frame_lattices), 0)
+}

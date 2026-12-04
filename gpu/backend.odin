@@ -164,9 +164,15 @@ Gpu_Backend :: struct {
 	velocity:         ^Image,
 	nearness:         ^Image,
 	motion_frame:     bool,
-	// The intermediates of image filters (`scratch_image`); unused ones are
-	// freed after a while.
+	// The intermediates of image filters (`scratch_image`) and per-frame
+	// pooled targets / uploads; unused ones are freed after a while.
 	scratch:          [dynamic]Cached_Texture,
+	target_pool:      [dynamic]Cached_Texture,
+	upload_pool:      [dynamic]Cached_Texture,
+	target_use:       [dynamic][2]int,
+	target_order:     [dynamic][2]int,
+	target_live:      [dynamic][2]int,
+	frame_entries:    [dynamic]vg.Image_Entry,
 	// Counts `render` calls.
 	frame:            u64,
 	// Frames `render` may leave running on the GPU when it returns (0, the
@@ -244,6 +250,12 @@ init :: proc(b: ^Gpu_Backend, device: ^gpu.Device = nil, allocator := context.al
 		allocator     = allocator,
 		device        = device,
 		scratch       = make([dynamic]Cached_Texture, allocator),
+		target_pool   = make([dynamic]Cached_Texture, allocator),
+		upload_pool   = make([dynamic]Cached_Texture, allocator),
+		target_use    = make([dynamic][2]int, allocator),
+		target_order  = make([dynamic][2]int, allocator),
+		target_live   = make([dynamic][2]int, allocator),
+		frame_entries = make([dynamic]vg.Image_Entry, allocator),
 		pipelines     = make(map[Pipeline_Key]gpu.Graphics_Pipeline, allocator),
 		quad_rows     = make([dynamic]Quad_Row, allocator),
 		quads         = make([dynamic][4]f32, allocator),
@@ -300,6 +312,12 @@ destroy :: proc(b: ^Gpu_Backend) {
 		for t in b.scratch {
 			gpu.texture_destroy(d, t.image.texture)
 		}
+		for t in b.target_pool {
+			gpu.texture_destroy(d, t.image.texture)
+		}
+		for t in b.upload_pool {
+			gpu.texture_destroy(d, t.image.texture)
+		}
 		for t in b.twins {
 			gpu.texture_destroy(d, t.image.texture)
 		}
@@ -344,6 +362,12 @@ destroy :: proc(b: ^Gpu_Backend) {
 	shader_free(b, &b.program_vert)
 	delete(b.pipelines)
 	delete(b.scratch)
+	delete(b.target_pool)
+	delete(b.upload_pool)
+	delete(b.target_use)
+	delete(b.target_order)
+	delete(b.target_live)
+	delete(b.frame_entries)
 	delete(b.twins)
 	delete(b.twin_of)
 	delete(b.quad_rows)

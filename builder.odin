@@ -44,9 +44,9 @@ Builder :: struct {
 	wanted:     [dynamic]Builder_Open_Clip,
 	// Rows made this frame.
 	image_rows: map[Key]Scene_Image_Id,
-	// The stand-in ids of the frame images made this frame (b_frame_image),
-	// kept until the frame has rendered (b_release_virtuals).
-	virtuals:   [dynamic]Image_Id,
+	// Pre-allocated frame-target ids paired with their Scene_Image row so
+	// scene recording writes directly into the id returned by layer_image_begin.
+	pre_images: [dynamic]Pre_Frame_Image,
 	nearness:   f32,
 	motion_row: Motion_Id,
 	// Per font drawn this frame (the first `nfonts`): its glyphs' path rows.
@@ -166,7 +166,7 @@ builder_init :: proc(b: ^Builder, allocator := context.allocator) {
 	b.clip_paths = make([dynamic]Path, allocator)
 	b.wanted = make([dynamic]Builder_Open_Clip, allocator)
 	b.image_rows = make(map[Key]Scene_Image_Id, allocator)
-	b.virtuals = make([dynamic]Image_Id, allocator)
+	b.pre_images = make([dynamic]Pre_Frame_Image, allocator)
 	b.fonts = make([dynamic]Builder_Font, allocator)
 	b.saved = make([dynamic]State, allocator)
 	append(&b.segs, make([dynamic]Scene_Draw, allocator))
@@ -200,10 +200,7 @@ builder_destroy :: proc(b: ^Builder, c: ^Canvas) {
 	}
 	delete(b.clip_paths)
 	delete(b.image_rows)
-	for id in b.virtuals {
-		image_table_remove(&c.images, id)
-	}
-	delete(b.virtuals)
+	delete(b.pre_images)
 	for &f in b.fonts {
 		delete(f.paths)
 		delete(f.set)
@@ -1142,14 +1139,14 @@ layer_pop :: proc(c: ^Canvas) {
 	append(b_seg(b, o.seg), Layer_Pop{})
 }
 
-// A frame image the canvas makes: its id, a stand-in mapped to its row.
+// A frame image the canvas makes: its id, a frame target mapped to its row.
 @(private = "file")
 b_frame_image :: proc(c: ^Canvas, w, h: u32, format: Pixel_Format, flags: Image_Flags) -> (Image_Id, Scene_Image_Id) {
 	b := &c.build
-	id := image_table_alloc_virtual(&c.images, {flags, w, h, format})
-	append(&b.virtuals, id)
+	id := canvas_frame_target(c, w, h, format, flags)
 	row := scene_add_image(&b.scene, Frame_Image{w, h, .RGBA16F if format == .RGBA16F else .RGBA8_Premul})
 	b.image_rows[id.key] = row
+	append(&b.pre_images, Pre_Frame_Image{row, id})
 	return id, row
 }
 
@@ -1380,6 +1377,7 @@ b_reset :: proc(c: ^Canvas) {
 	clear(&b.ended)
 	clear(&b.hoists)
 	clear(&b.image_rows)
+	clear(&b.pre_images)
 	b.motion_row = 0
 	for &f in b.fonts[:b.nfonts] {
 		for g in f.set {
@@ -1403,50 +1401,14 @@ b_reset :: proc(c: ^Canvas) {
 
 // Records the frame's Scene onto the Recorder, under a fresh state; the
 // builder's state comes back after, and the builder starts the next frame.
-// What recording made for one render (scene_renderer_release) goes once
-// the Recorder has flushed.
 @(private)
 canvas_prepare :: proc(c: ^Canvas) {
 	b := &c.build
 	b_assemble(c)
+	b.render.pre_images = b.pre_images[:]
 	b.problem = canvas_record(c, &b.scene)
-	// A rejected scene made no images (scene_record returns before).
-	if b.problem.error == .None {
-		b_resolve_virtuals(c)
-	}
+	b.render.pre_images = nil
 	b_reset(c)
-}
-
-// Each frame image this record made, its stand-in id pointed at the image
-// recording drew it into, so that what the frame runs by that id (an
-// external call at its row, say, reading the image layer_image_begin
-// returned) finds it drawn. The stand-ins stay until the frame has
-// rendered; removing one never frees the image it points at.
-@(private = "file")
-b_resolve_virtuals :: proc(c: ^Canvas) {
-	b := &c.build
-	for id in b.virtuals {
-		row := b.image_rows[id.key]
-		if row == 0 {
-			continue
-		}
-		if _, frame := b.scene.images[row - 1].(Frame_Image); !frame {
-			continue
-		}
-		if made := b.render.images[row - 1]; image_id_valid(made) {
-			image_table_stand_in(&c.images, id, made)
-		}
-	}
-}
-
-// The frame's stand-in ids, once it has rendered.
-@(private = "file")
-b_release_virtuals :: proc(c: ^Canvas) {
-	b := &c.build
-	for id in b.virtuals {
-		image_table_remove(&c.images, id)
-	}
-	clear(&b.virtuals)
 }
 
 // Records Scene `s` into the frame, from the default state, the canvas's
@@ -1488,9 +1450,8 @@ draw_scene :: proc(c: ^Canvas, s: ^Scene) -> Scene_Problem {
 // recording made for that render goes, and the builder starts the next.
 @(private)
 canvas_frame_done :: proc(c: ^Canvas) {
-	scene_renderer_release(&c.build.render, c)
-	b_release_virtuals(c)
 	c.build.recorded_nearness = 1
+	clear(&c.build.layers.frame_lattices)
 }
 
 @(private = "file")

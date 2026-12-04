@@ -109,6 +109,22 @@ image_id_valid :: #force_inline proc "contextless" (id: Image_Id) -> bool {
 	return id.key.gen != 0
 }
 
+// Frame-scoped images (layer targets, clip masks, pattern tiles, gradient
+// ramps, filter LUTs and lattices) tag `key.gen` with bit 31 so backends
+// resolve them from `Image_Store.frame` in `0` time with no canvas ops.
+IMAGE_KEY_FRAME_BIT :: u32(1) << 31
+IMAGE_KEY_FRAME_GEN :: IMAGE_KEY_FRAME_BIT | 1
+
+@(private)
+frame_image_id :: #force_inline proc "contextless" (index: u32, info: Image_Info) -> Image_Id {
+	return {{index, IMAGE_KEY_FRAME_GEN}, info}
+}
+
+@(private)
+image_id_is_frame :: #force_inline proc "contextless" (id: Image_Id) -> bool {
+	return id.key.gen == IMAGE_KEY_FRAME_GEN
+}
+
 // ---- image filters ------------------------------------------------------------------
 //
 // Filters are recorded by `filter_image` and run in order when the frame
@@ -774,9 +790,6 @@ Image_Op_Kind :: enum u8 {
 	// the renderer has none, filled from the op's pixels when there are
 	// any; the id is the canvas's alias for it.
 	Keyed,
-	// A stand-in id (image_table_alloc_virtual) naming the image it stands
-	// for (`stands_for`) until its Remove.
-	Stand_In,
 }
 
 // One step of a canvas's image work, applied in order.
@@ -794,8 +807,6 @@ Image_Op :: struct {
 	borrowed: []u8,
 	copied:   Range,
 	key:      u64,
-	// Stand_In: the image the id stands for.
-	stands_for: Image_Id,
 }
 
 @(private)
@@ -839,26 +850,6 @@ image_table_alloc :: proc(t: ^Image_Table, info: Image_Info) -> Image_Id {
 	id := image_table_insert(t, {info = info})
 	append(&t.ops, Image_Op{kind = .Alloc, id = id, info = info})
 	return id
-}
-
-// An id with `info` but no storage. The layer stack records drawing against
-// such stand-ins and points them at real images before the frame is handed
-// over.
-@(private)
-image_table_alloc_virtual :: proc(t: ^Image_Table, info: Image_Info) -> Image_Id {
-	return image_table_insert(t, {info = info, virtual = true})
-}
-
-// Points stand-in `id` at image `target`, for the renderer to resolve
-// alike.
-@(private)
-image_table_stand_in :: proc(t: ^Image_Table, id, target: Image_Id) {
-	r := image_table_get(t, id)
-	if r == nil || !r.virtual {
-		return
-	}
-	r.stands_for = target
-	append(&t.ops, Image_Op{kind = .Stand_In, id = id, info = r.info, stands_for = target})
 }
 
 // A keyed image: the renderer's one backing under `key` for every canvas
@@ -973,14 +964,13 @@ Image_Entry :: struct {
 	borrowed: bool,
 }
 
-// The images a renderer backs, for every canvas that feeds it: a slot table
-// per owner (renderer_target), indexed by the ids' slots, and the keyed
-// images (create_image_shared, vgg.borrow_texture) by key, plus device
-// images published to the renderer (owner 0). Backends receive it in
-// `render` to resolve the images a frame names.
+// The images a renderer backs, for every canvas that feeds it: published
+// device images (owner 0), current frame's transient/upload images (when
+// rendering), and legacy owner/keyed tables (removed in the final cleanup).
 Image_Store :: struct {
 	backend:   Backend,
 	published: Slot_Map(Image_Entry),
+	frame:     []Image_Entry,
 	owners:    [dynamic]Slot_Map(Image_Entry),
 	keyed:     Slot_Map(Image_Entry),
 	keys:      map[u64]Key,
@@ -995,10 +985,20 @@ image_store_init :: proc(s: ^Image_Store, backend: Backend, allocator := context
 	s.keys = make(map[u64]Key, allocator)
 }
 
-// Image `id`'s entry: a published device image (owner 0, returning false
-// when `id.info` differs from the stored entry's `info` after a resizing
-// `image_replace`), a stand-in resolved to its target, or a keyed alias.
+// Image `id`'s entry: a frame-scoped image (while rendering), a published
+// device image (owner 0, returning false when `id.info` differs from the
+// stored entry's `info`), or a legacy table entry.
 image_store_get :: proc(s: ^Image_Store, id: Image_Id) -> (Image_Entry, bool) {
+	if image_id_is_frame(id) {
+		if int(id.key.idx) >= len(s.frame) {
+			return {}, false
+		}
+		e := s.frame[id.key.idx]
+		if e.info != id.info {
+			return {}, false
+		}
+		return e, true
+	}
 	e := image_store_entry(s, id)
 	if e == nil {
 		return {}, false

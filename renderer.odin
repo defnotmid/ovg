@@ -394,8 +394,6 @@ renderer_apply :: proc(r: ^Renderer, f: ^Frame, failures: ^[dynamic]Render_Failu
 				continue
 			}
 			slot_map_put(t, slot, Image_Entry{info = op.info, keyed = true, key = op.key, at = s.keys[op.key]})
-		case .Stand_In:
-			slot_map_put(t, slot, Image_Entry{info = op.info, virtual = true, stands_for = op.stands_for})
 		}
 	}
 	return

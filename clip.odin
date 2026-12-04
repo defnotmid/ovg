@@ -33,21 +33,6 @@ Clip_Record :: struct {
 	box:      [4]f32,
 }
 
-// A clip image kept from frame to frame, by size: `free_at`, the frame
-// command after which it is free again this frame (where images are
-// reused within a frame, Backend.transient_by_lifetime unset).
-@(private)
-Clip_Image :: struct {
-	id:        Image_Id,
-	w, h:      u32,
-	used:      bool,
-	free_at:   int,
-	last_used: u32,
-}
-
-// Frames a clip image is kept unused, as the layer pool keeps its images.
-CLIP_IMAGE_KEEP_FRAMES :: 2
-
 @(private = "file")
 NO_PIXELS :: [4]i32{max(i32), max(i32), min(i32), min(i32)}
 
@@ -309,15 +294,9 @@ clip_seal :: proc(c: ^Canvas) {
 			last[p - 1] = max(last[p - 1], first[k])
 		}
 	}
-	// Images: a fresh one per clip where the backend shares memory by
-	// lifetime, else one whose last reader has passed.
-	c.clip_frame += 1
-	for &img in c.clip_pool {
-		img.used = false
-		img.free_at = -1
-	}
+	// Per-frame clip mask targets are allocated via `canvas_frame_target`;
+	// backends alias non-overlapping lifetimes automatically.
 	image_of := make([]Image_Id, n, context.temp_allocator)
-	again := !c.target.transient_by_lifetime
 	// By first reader, then index: a parent before its children.
 	by_first := make([dynamic][2]int, 0, n, context.temp_allocator)
 	for k in 0 ..< n {
@@ -332,35 +311,8 @@ clip_seal :: proc(c: ^Canvas) {
 	}
 	for k in order {
 		r := c.clips[k].used
-		// Sized to its cell where memory is lent by lifetime; else rounded
-		// up, so an image serves clips of near sizes.
-		w, h := u32(r[2] - r[0]), u32(r[3] - r[1])
-		if again {
-			w, h = clip_bucket(w), clip_bucket(h)
-		}
-		at := -1
-		for img, i in c.clip_pool {
-			if img.w == w && img.h == h && (!img.used || again && img.free_at < first[k]) {
-				at = i
-				break
-			}
-		}
-		if at < 0 {
-			id, _ := create_image_empty(c, w, h, .RGBA8, {.Premultiplied, .Transient})
-			append(&c.clip_pool, Clip_Image{id = id, w = w, h = h})
-			at = len(c.clip_pool) - 1
-		}
-		img := &c.clip_pool[at]
-		img.used, img.free_at, img.last_used = true, last[k], c.clip_frame
-		image_of[k] = img.id
-	}
-	for i := 0; i < len(c.clip_pool); {
-		if !c.clip_pool[i].used && c.clip_frame - c.clip_pool[i].last_used > CLIP_IMAGE_KEEP_FRAMES {
-			delete_image(c, c.clip_pool[i].id)
-			unordered_remove(&c.clip_pool, i)
-		} else {
-			i += 1
-		}
+		w, h := clip_bucket(u32(r[2] - r[0])), clip_bucket(u32(r[3] - r[1]))
+		image_of[k] = canvas_frame_target(c, w, h, .RGBA8, {.Premultiplied})
 	}
 	// The state rows read their clip's cell; a clip without an image cuts
 	// its draws away.
