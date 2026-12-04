@@ -285,8 +285,9 @@ gpu_render :: proc(data: rawptr, out: vg.Render_Output, images: ^vg.Image_Store,
 			_ = gpu.wait(b.device, older.point)
 		}
 	} else {
-		s.host, s.host_was = r, r.point
+		s.host, s.host_was, s.seq = r, r.point, b.frames
 	}
+	b.frames += 1
 	slot_next(b)
 }
 

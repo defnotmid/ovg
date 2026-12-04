@@ -97,6 +97,8 @@ Frame_Slot :: struct {
 	// before, so the slot's point is the host's next submit.
 	host:     ^gpu.Recorder,
 	host_was: gpu.Timeline,
+	// Which frame that was (Gpu_Backend.frames when it was recorded).
+	seq:      u64,
 	slab:     gpu.Slab,
 	size:     int,
 	staged:   int,
@@ -118,6 +120,9 @@ Retired :: struct {
 	texture: gpu.Texture,
 	slab:    gpu.Slab,
 	after:   gpu.Timeline,
+	// Gpu_Backend.frames when it was let go of: the frames that may read it
+	// are numbered at most this (sweep_retired).
+	frame:   u64,
 }
 
 @(private)
@@ -144,6 +149,8 @@ Gpu_Backend :: struct {
 	last_screen:      Image,
 	// The frame slots (slot_count of them in use) and the current one.
 	slots:            [MAX_FRAMES_IN_FLIGHT + 1]Frame_Slot,
+	// The frames recorded so far, a host's too.
+	frames:           u64,
 	slot_count:       int,
 	slot:             int,
 	// Readback memory (read_texture), grown to the largest read.
@@ -571,14 +578,23 @@ has_pending_host :: proc(b: ^Gpu_Backend) -> bool {
 
 // Destroys every retired texture and slab whose GPU work has completed,
 // called at frame start and inside `gpu_retire_image` so idle apps release VRAM.
+// A frame recorded into a host's recorder has no point until its slot
+// settles (slot_done), so an entry waits while one numbered at most its
+// `frame` is still in a slot: the frames that may have read it.
 @(private)
 sweep_retired :: proc(b: ^Gpu_Backend) {
-	if len(b.retired) == 0 || has_pending_host(b) {
+	if len(b.retired) == 0 {
 		return
+	}
+	oldest_host := max(u64)
+	for &s in b.slots {
+		if s.host != nil {
+			oldest_host = min(oldest_host, s.seq)
+		}
 	}
 	for i := 0; i < len(b.retired); {
 		r := b.retired[i]
-		if !gpu.done(b.device, r.after) {
+		if r.frame >= oldest_host || !gpu.done(b.device, r.after) {
 			i += 1
 			continue
 		}
@@ -614,6 +630,7 @@ retire :: proc(b: ^Gpu_Backend, r: Retired) {
 	}
 	r := r
 	r.after = gpu.submitted(b.device)
+	r.frame = b.frames
 	append(&b.retired, r)
 }
 
@@ -1032,7 +1049,7 @@ gpu_retire_image :: proc(data: rawptr, img: vg.Device_Image, published: bool) {
 		gpu.texture_destroy(b.device, tex)
 		return
 	}
-	append(&b.retired, Retired{texture = tex, after = after})
+	append(&b.retired, Retired{texture = tex, after = after, frame = b.frames})
 }
 
 @(private = "file")

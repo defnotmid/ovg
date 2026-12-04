@@ -382,3 +382,61 @@ test_gpu_device_image_filter_target :: proc(t: ^testing.T) {
 	vg.image_destroy(&env.r, src_id)
 	vg.image_destroy(&env.r, dst_id)
 }
+
+// Frames recorded one after another into a host's recorder, as a window or
+// an encoder records them: what each frame lets go of is freed once the
+// host has submitted the frames before it, not kept until the host stops.
+@(test)
+test_gpu_host_frames_free_retired :: proc(t: ^testing.T) {
+	sync.guard(&test_device_lock)
+	env: Gpu_Test_Env
+	gpu_test_open(t, &env)
+	W, H :: u32(16), u32(16)
+	tex, terr := gpu.texture_create(&env.d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}})
+	host: gpu.Recorder
+	herr := gpu.recorder_init(&env.d, &host)
+	// The host's recorder and texture outlive the backend, as a window's do.
+	defer {
+		vg.canvas_destroy(&env.c)
+		vg.renderer_destroy(&env.r)
+		destroy(&env.gb)
+		if herr == .None {
+			gpu.recorder_destroy(&host)
+		}
+		if terr == .None {
+			gpu.texture_destroy(&env.d, tex)
+		}
+		testing.expect_value(t, env.d.validation_errors, 0)
+		gpu.device_destroy(&env.d)
+	}
+	if terr != .None || herr != .None {
+		testing.fail_now(t, "host texture or recorder")
+	}
+	gpu.begin(&host)
+	gpu.texture_init(&host, tex)
+	_ = gpu.wait(&env.d, gpu.submit(&host))
+	out := Output{texture = tex, format = .RGBA8_Unorm, width = W, height = H, recorder = &host}
+
+	px: [W * H * 4]u8
+	for i := 0; i < len(px); i += 4 {
+		px[i], px[i + 2], px[i + 3] = 200, 90, 255
+	}
+	p: vg.Path
+	defer vg.path_destroy(&p)
+	vg.path_rect(&p, 0, 0, f32(W), f32(H))
+	FRAMES :: 24
+	for _ in 0 ..< FRAMES {
+		_ = gpu.wait(&env.d, host.point)
+		gpu.begin(&host)
+		id, err := vg.renderer_make_image(&env.r, vg.image_source_rgba(px[:], W, H), {.Premultiplied})
+		testing.expect_value(t, err, vg.Error.None)
+		vg.set_size(&env.c, W, H)
+		vg.fill_path(&env.c, &p, vg.paint_image(id, 0, 0, f32(W), f32(H), 0))
+		vg.renderer_flush(&env.r, &env.c, output(&out))
+		_ = gpu.submit(&host)
+		vg.image_destroy(&env.r, id)
+	}
+	// Only what the host frames still in the ring may read waits: one image
+	// a frame for those, and the one let go of after the last.
+	testing.expectf(t, len(env.gb.retired) <= env.gb.slot_count + 1, "%d retired after %d host frames, ring of %d", len(env.gb.retired), FRAMES, env.gb.slot_count)
+}
