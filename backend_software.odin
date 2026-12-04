@@ -64,7 +64,10 @@ Software_Backend :: struct {
 	lend_free:  [dynamic][2]int,
 	// The caller's pool a frame's row bands and glyph fills run on via
 	// `work.lanes` (oplat's `work.Pool`); nil runs them all on the calling thread
-	// at lane 0.
+	// at lane 0. When a render runs inside a `work.Job` whose stop flag is set,
+	// `sw_render` skips remaining stages and returns early: the stopped frame's
+	// pixels are undefined, and the caller checks `work.stopped()` after the
+	// render to know.
 	pool:      ^work.Pool,
 	// Motion blur (Frame.motion): the velocity twins of the screen and of
 	// each image a frame draws into with `velocity`, one block carved for a
@@ -577,6 +580,9 @@ sw_active_target :: proc(b: ^Software_Backend, images: ^Image_Store) -> (Sw_Targ
 // run and runs on its own, after it.
 @(private = "file")
 sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
+	if work.stopped() {
+		return
+	}
 	b := (^Software_Backend)(data)
 	sw_lanes_ensure(b, work.lane_count(b.pool))
 	sw_lend(b, images, frame)
@@ -593,6 +599,7 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 	sw_glyph_frame(b, len(frame.shapes))
 	// The paints, states and motions as the shaders read them, once a frame.
 	b.paint_rows = frame.paints
+	defer b.paint_rows = nil
 	resize(&b.state_rows, len(frame.draw_states))
 	for d, i in frame.draw_states {
 		b.state_rows[i] = pack_draw_state(d)
@@ -607,8 +614,14 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 		case Cmd_Clear_Rect, Cmd_Draw_Shapes:
 			continue
 		}
+		if work.stopped() {
+			return
+		}
 		sw_draw_run(b, images, frame, frame.commands[run:i])
 		run = i + 1
+		if work.stopped() {
+			return
+		}
 		#partial switch v in cmd.type {
 		case Cmd_Set_Render_Target:
 			b.target = {}
@@ -627,7 +640,13 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 			v.fn(v.user, nil, images)
 		}
 	}
+	if work.stopped() {
+		return
+	}
 	sw_draw_run(b, images, frame, frame.commands[run:])
+	if work.stopped() {
+		return
+	}
 	sw_resolve_velocity(b)
 }
 
@@ -942,7 +961,7 @@ Sw_Run :: struct {
 // another, so the result is the same.
 @(private = "file")
 sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, cmds: []Command) {
-	if len(cmds) == 0 {
+	if len(cmds) == 0 || work.stopped() {
 		return
 	}
 	target, ok := sw_active_target(b, images)
@@ -1031,7 +1050,13 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_F
 	sw_programs_need(b, needs, int(run.twin.pixels != nil))
 	sw_build_groups(b, frame, cmds)
 	sw_build_pieces(&run, bands)
+	if work.stopped() {
+		return
+	}
 	sw_glyph_fill(b, frame)
+	if work.stopped() {
+		return
+	}
 	sw_bands(b, rows, &run, sw_run_band)
 }
 
@@ -1563,6 +1588,9 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command
 	_, is_prefilter := filter.(Pattern_Prefilter)
 	src_rep := Image_Repeat{.X, .Y} if is_prefilter else Image_Repeat{}
 	for pass in plan.passes[:plan.count] {
+		if work.stopped() {
+			return
+		}
 		from := mid if pass.from_mid else src
 		to := Sw_Target{mid.pixels, mid.width, mid.height, mid.format} if pass.to_mid else dst
 		job := Sw_Quad_Pass {
@@ -1575,7 +1603,7 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, cmd: Command
 		}
 		sw_bands(b, int(to.height), &job, sw_quad_band)
 	}
-	if plan.copy {
+	if plan.copy && !work.stopped() {
 		copy(dst.pixels, mid.pixels)
 	}
 }

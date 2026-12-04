@@ -5,10 +5,12 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:slice"
+import "core:sync"
 import "core:testing"
 
 import cv "deps:ocurves"
 import ft "deps:oglyph/font"
+import work "deps:oplat/work"
 
 // ---- helpers ------------------------------------------------------------------
 
@@ -3087,4 +3089,167 @@ test_gradient_stops_not_retained :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, has_color, "gradient kind=%d rendered blank", kind)
 	}
+}
+
+// Rendering inside a stopped work.Job skips remaining stages without leaking,
+// releases per-frame state, and leaves the backend clean for the next frame.
+@(test)
+test_sw_stopped_render :: proc(t: ^testing.T) {
+	W, H :: 128, 128
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, 2))
+	defer work.pool_destroy(&pool)
+
+	sw: Sw
+	sw_open(&sw, W, H)
+	sw.backend.pool = &pool
+	defer sw_close(&sw)
+
+	fonts: Font_Collection
+	font_collection_init(&fonts)
+	defer font_collection_destroy(&fonts)
+	testing.expect(t, font_collection_add(&fonts, #load("demo/media/JetBrainsMono-Regular.ttf")) > 0)
+
+	ext_probe :: proc(user: rawptr, encoder: rawptr, images: ^Image_Store) {
+		flag := (^int)(user)
+		flag^ += 1
+	}
+	stop_on_ext :: proc(user: rawptr, encoder: rawptr, images: ^Image_Store) {
+		S :: struct {
+			stop:  ^bool,
+			calls: int,
+		}
+		s := (^S)(user)
+		s.calls += 1
+		sync.atomic_store_explicit(s.stop, true, .Relaxed)
+	}
+	prog_probe :: proc(user: rawptr, uniforms: []u8, width, height: int, pixels: []u8, stride: int, format: Pixel_Format, sampler: Program_Sampler) {
+		count := (^int)(user)
+		count^ += 1
+	}
+
+	build_rich_frame :: proc(c: ^Canvas, fonts: ^Font_Collection, out: ^Frame) {
+		set_size(c, W, H)
+		canvas_motion_blur(c, true)
+		clear_rect(c, 0, 0, W, H, WHITE)
+		prims := [1]Filter_Primitive{{op = .Gaussian_Blur, std = {3, 3}}}
+		fl := Filter{primitives = prims[:], region = {units = .None}}
+		layer_push(c, {filter = &fl, opacity = 0.85})
+		p: Path
+		path_init(&p)
+		defer path_destroy(&p)
+		path_rounded_rect(&p, 16, 16, 80, 64, 10)
+		set_motion(c, transform_translation(6, -4))
+		fill_path(c, &p, paint_color(rgb(40, 120, 220)))
+		set_motion(c, TRANSFORM_IDENTITY)
+		layout: Text_Layout
+		defer text_layout_destroy(&layout)
+		pieces := [1]Text_Piece{{text = "Stop", style = {family = "JetBrains Mono", size = 24}}}
+		text_layout(fonts, pieces[:], {x = 24, y = 96}, &layout)
+		scratch: Path
+		defer path_destroy(&scratch)
+		for run in layout.runs {
+			fill_glyph_outlines(c, text_layout_font(&layout, run), layout.glyphs[run.first:][:run.count], run.em, paint_color(rgb(220, 50, 50)), &scratch)
+		}
+		layer_pop(c)
+		canvas_take(c, out)
+	}
+
+	prog_calls := 0
+	prog_id, prog_err := create_program(&sw.canvas, {cpu = prog_probe, cpu_user = &prog_calls})
+	testing.expect_value(t, prog_err, Error.None)
+	prog_img, img_err := renderer_create_target(&sw.renderer, 16, 16, .RGBA8, {.Premultiplied})
+	testing.expect_value(t, img_err, Error.None)
+	defer image_destroy(&sw.renderer, prog_img)
+
+	Render_Job :: struct {
+		r:       ^Renderer,
+		f:       ^Frame,
+		stopped: bool,
+	}
+	render_proc :: proc(data: rawptr) {
+		rj := (^Render_Job)(data)
+		renderer_render(rj.r, rj.f)
+		rj.stopped = work.stopped()
+	}
+
+	// 1. Pre-stopped job: skips all rendering work and releases frame bookkeeping.
+	f1: Frame
+	defer frame_destroy(&f1)
+	ext_pre := 0
+	clear_rect(&sw.canvas, 0, 0, W, H, WHITE)
+	run_program(&sw.canvas, prog_id, prog_img, nil)
+	run_external(&sw.canvas, ext_probe, &ext_pre)
+	p: Path
+	path_init(&p)
+	defer path_destroy(&p)
+	path_rect(&p, 0, 0, W, H)
+	fill_path(&sw.canvas, &p, paint_color(rgb(10, 200, 30)))
+	canvas_take(&sw.canvas, &f1)
+	renderer_apply(&sw.renderer, &f1)
+
+	stop1 := true
+	rj1 := Render_Job{r = &sw.renderer, f = &f1}
+	j1 := work.Job{procedure = render_proc, data = &rj1, stop = &stop1}
+	work.spawn(&pool, &j1, .High)
+	work.join(&j1)
+	testing.expect(t, rj1.stopped)
+	testing.expect_value(t, ext_pre, 0)
+	testing.expect_value(t, prog_calls, 0)
+	testing.expect(t, sw.renderer.images.frame == nil)
+
+	// 2. Stopped mid-render: first external sets stop, later stages are skipped.
+	Stop_State :: struct {
+		stop:  ^bool,
+		calls: int,
+	}
+	stop2 := false
+	ss := Stop_State{stop = &stop2}
+	ext_after := 0
+	f2: Frame
+	defer frame_destroy(&f2)
+	set_size(&sw.canvas, W, H)
+	canvas_motion_blur(&sw.canvas, true)
+	clear_rect(&sw.canvas, 0, 0, W, H, WHITE)
+	run_external(&sw.canvas, stop_on_ext, &ss)
+	fill_path(&sw.canvas, &p, paint_color(rgb(200, 30, 40)))
+	run_program(&sw.canvas, prog_id, prog_img, nil)
+	run_external(&sw.canvas, ext_probe, &ext_after)
+	canvas_take(&sw.canvas, &f2)
+	renderer_apply(&sw.renderer, &f2)
+
+	rj2 := Render_Job{r = &sw.renderer, f = &f2}
+	j2 := work.Job{procedure = render_proc, data = &rj2, stop = &stop2}
+	work.spawn(&pool, &j2, .High)
+	work.join(&j2)
+	testing.expect(t, rj2.stopped)
+	testing.expect_value(t, ss.calls, 1)
+	testing.expect_value(t, prog_calls, 0)
+	testing.expect_value(t, ext_after, 0)
+	testing.expect(t, sw.renderer.images.frame == nil)
+
+	// 3. Next unstopped render on the reused backend matches a fresh backend byte-for-byte.
+	f3: Frame
+	defer frame_destroy(&f3)
+	build_rich_frame(&sw.canvas, &fonts, &f3)
+	renderer_render(&sw.renderer, &f3)
+
+	fresh_pool: work.Pool
+	testing.expect(t, work.pool_init(&fresh_pool, 2))
+	defer work.pool_destroy(&fresh_pool)
+	fresh: Sw
+	sw_open(&fresh, W, H)
+	fresh.backend.pool = &fresh_pool
+	defer sw_close(&fresh)
+	ff: Frame
+	defer frame_destroy(&ff)
+	build_rich_frame(&fresh.canvas, &fonts, &ff)
+	renderer_render(&fresh.renderer, &ff)
+
+	testing.expect(t, slice.equal(sw.backend.pixels, fresh.backend.pixels), "next unstopped render pixels differ from fresh backend")
+	v1, n1 := software_backend_velocity(&sw.backend)
+	v2, n2 := software_backend_velocity(&fresh.backend)
+	testing.expect(t, slice.equal(v1, v2), "next unstopped render velocity differs from fresh backend")
+	testing.expect(t, slice.equal(n1, n2), "next unstopped render nearness differs from fresh backend")
+	testing.expect(t, len(v1) == W * H && v1[40 * W + 40] != [2]f32{}, "expected non-empty velocity output")
 }
