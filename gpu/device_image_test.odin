@@ -391,27 +391,21 @@ test_gpu_host_frames_free_retired :: proc(t: ^testing.T) {
 	sync.guard(&test_device_lock)
 	env: Gpu_Test_Env
 	gpu_test_open(t, &env)
+	defer gpu_test_close(t, &env)
+
 	W, H :: u32(16), u32(16)
 	tex, terr := gpu.texture_create(&env.d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}})
+	if terr != .None {
+		testing.fail_now(t, "host texture")
+	}
+	defer gpu.texture_destroy(&env.d, tex)
+
 	host: gpu.Recorder
-	herr := gpu.recorder_init(&env.d, &host)
-	// The host's recorder and texture outlive the backend, as a window's do.
-	defer {
-		vg.canvas_destroy(&env.c)
-		vg.renderer_destroy(&env.r)
-		destroy(&env.gb)
-		if herr == .None {
-			gpu.recorder_destroy(&host)
-		}
-		if terr == .None {
-			gpu.texture_destroy(&env.d, tex)
-		}
-		testing.expect_value(t, env.d.validation_errors, 0)
-		gpu.device_destroy(&env.d)
+	if gpu.recorder_init(&env.d, &host) != .None {
+		testing.fail_now(t, "host recorder")
 	}
-	if terr != .None || herr != .None {
-		testing.fail_now(t, "host texture or recorder")
-	}
+	defer gpu.recorder_destroy(&host)
+
 	gpu.begin(&host)
 	gpu.texture_init(&host, tex)
 	_ = gpu.wait(&env.d, gpu.submit(&host))
@@ -436,6 +430,7 @@ test_gpu_host_frames_free_retired :: proc(t: ^testing.T) {
 		_ = gpu.submit(&host)
 		vg.image_destroy(&env.r, id)
 	}
+	_ = gpu.wait(&env.d, host.point)
 	// Only what the host frames still in the ring may read waits: one image
 	// a frame for those, and the one let go of after the last.
 	testing.expectf(t, len(env.gb.retired) <= env.gb.slot_count + 1, "%d retired after %d host frames, ring of %d", len(env.gb.retired), FRAMES, env.gb.slot_count)
