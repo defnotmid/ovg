@@ -62,9 +62,9 @@ Software_Backend :: struct {
 	lend_order: [dynamic][2]int,
 	lend_live:  [dynamic]int,
 	lend_free:  [dynamic][2]int,
-	// The caller's pool a frame's row bands run on (oplat's `work.Pool`: one
-	// band a range); nil runs them all on the calling thread. A band takes
-	// its shading memory from `lanes_free`.
+	// The caller's pool a frame's row bands and glyph fills run on via
+	// `work.lanes` (oplat's `work.Pool`); nil runs them all on the calling thread
+	// at lane 0.
 	pool:      ^work.Pool,
 	// Motion blur (Frame.motion): the velocity twins of the screen and of
 	// each image a frame draws into with `velocity`, one block carved for a
@@ -115,13 +115,15 @@ Software_Backend :: struct {
 	grid_builder:  cv.Builder,
 	piece_rows:    [dynamic]u32,
 	piece_list:    [dynamic]u32,
-	// The bands' shading memory, kept warm across frames: a band takes a set
-	// off `lanes_free` (making one when none is) and puts it back, so there
-	// are as many as bands ever drew at once. On the heap, which the pool's
-	// threads can grow from together, and not in their temp arenas, where a
-	// band's 150 KB or so would open a first block of 4 MiB, zeroed.
-	lanes_free:    [dynamic]^Sw_Lanes,
-	lanes_lock:    sync.Mutex,
+	// One shading scratch set per worker lane, kept warm across frames on the
+	// heap so the pool's threads can grow dynamic buffers together without
+	// inflating each thread's temp arena. No lock is needed: every band runs
+	// inside `sw_render`, one frame at a time per backend, and device-image
+	// makers never touch `lanes`. `sw_render` sizes `lanes` up to
+	// `work.lane_count(b.pool)` before dispatching (at most once to the pool's
+	// maximum), so each lane indexes `b.lanes[lane]` without contention and
+	// callers outside `work.lanes` use lane 0.
+	lanes:         [dynamic]Sw_Lanes,
 	// Serializes allocator access for device-image buffers made on workers and
 	// retired on the render thread.
 	image_lock:    sync.Mutex,
@@ -291,7 +293,7 @@ software_backend_init :: proc(b: ^Software_Backend, allocator := context.allocat
 	b.grid_builder.curves = make([dynamic]cv.Curve, allocator)
 	b.piece_rows = make([dynamic]u32, allocator)
 	b.piece_list = make([dynamic]u32, allocator)
-	b.lanes_free = make([dynamic]^Sw_Lanes, runtime.heap_allocator())
+	b.lanes = make([dynamic]Sw_Lanes, runtime.heap_allocator())
 }
 
 // Compiles the units `needs` (their motion variants with `motion`) that
@@ -359,10 +361,10 @@ software_backend_destroy :: proc(b: ^Software_Backend) {
 	cv.builder_destroy(&b.grid_builder)
 	delete(b.piece_rows)
 	delete(b.piece_list)
-	for L in b.lanes_free {
-		sw_lanes_destroy(L)
+	for &L in b.lanes {
+		sw_lanes_destroy(&L)
 	}
-	delete(b.lanes_free)
+	delete(b.lanes)
 	// The modules were compiled from b.allocator (sw_programs_need).
 	context.allocator = b.allocator
 	for variants in b.programs {
@@ -576,6 +578,7 @@ sw_active_target :: proc(b: ^Software_Backend, images: ^Image_Store) -> (Sw_Targ
 @(private = "file")
 sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, frame: Backend_Frame) {
 	b := (^Software_Backend)(data)
+	sw_lanes_ensure(b, work.lane_count(b.pool))
 	sw_lend(b, images, frame)
 	images.frame = b.frame_entries[:]
 	defer images.frame = nil
@@ -1092,16 +1095,16 @@ sw_bin :: proc(run: ^Sw_Run, fill: bool, item: Sw_Binned, y0, y1: i32) {
 	}
 }
 
-// One band of a run: its draws, a command's together, with a set of the
-// backend's shading memory (lanes_free).
+// One band of a run: its draws, a command's together, with this lane's
+// shading scratch set.
 @(private = "file")
-sw_run_band :: proc(data: rawptr, y0, y1: int) {
+sw_run_band :: proc(data: rawptr, lane, y0, y1: int) {
 	run := (^Sw_Run)(data)
 	b := run.b
 	k := y0 / SW_BAND_ROWS
 	items := b.binned[b.starts[k]:b.starts[k + 1]]
 	top, bottom := i32(y0) + run.origin.y, i32(y1) + run.origin.y
-	lanes := sw_lanes_take(b)
+	lanes := &b.lanes[lane]
 	// oksl's Scratch grows from context.allocator.
 	context.allocator = runtime.heap_allocator()
 	for i := 0; i < len(items); {
@@ -1112,7 +1115,6 @@ sw_run_band :: proc(data: rawptr, y0, y1: int) {
 		sw_band_command(run, items[i].cmd, items[i:j], k, top, bottom, lanes)
 		i = j
 	}
-	sw_lanes_give(b, lanes)
 }
 
 // Pixels are addressed in drawing coordinates: (x, y) is target pixel
@@ -1603,16 +1605,16 @@ Sw_Quad_Pass :: struct {
 	images:  [2]oksl.Channel_Image,
 }
 
-// Rows [y0, y1) of a quad pass, with a set of the backend's shading memory.
+// Rows [y0, y1) of a quad pass, with this lane's shading scratch set.
 @(private = "file")
-sw_quad_band :: proc(data: rawptr, y0, y1: int) {
+sw_quad_band :: proc(data: rawptr, lane, y0, y1: int) {
 	job := (^Sw_Quad_Pass)(data)
 	r := job.raster
 	r.y0, r.y1 = max(r.y0, i32(y0)), min(r.y1, i32(y1))
 	if r.y0 >= r.y1 || r.x0 >= r.x1 {
 		return
 	}
-	lanes := sw_lanes_take(job.b)
+	lanes := &job.b.lanes[lane]
 	// oksl's Scratch grows from context.allocator.
 	context.allocator = runtime.heap_allocator()
 	// The pass's block is the paints span, alone.
@@ -1620,7 +1622,6 @@ sw_quad_band :: proc(data: rawptr, y0, y1: int) {
 	push := Sw_Quad_Push{job.quad_tc, 0, 0, oksl.oplat_sampler_index(t[0].filter, t[0].wrap), 1, oksl.oplat_sampler_index(t[1].filter, t[1].wrap), SW_SPAN_PAINTS}
 	spans := [1]oksl.Gpu_Span{sw_table_span(SW_SPAN_PAINTS, job.paint[:])}
 	sw_shade_rect(lanes, &r, job.unit, {r.x0, r.y0, r.x1, r.y1}, mem.ptr_to_bytes(&push), spans[:], job.images[:])
-	sw_lanes_give(job.b, lanes)
 }
 
 // ---- row bands -----------------------------------------------------------------------
@@ -1630,31 +1631,37 @@ SW_BAND_ROWS :: 16
 
 @(private = "file")
 Sw_Bands :: struct {
-	data: rawptr,
-	band: proc(data: rawptr, y0, y1: int),
-	rows: int,
+	data:  rawptr,
+	band:  proc(data: rawptr, lane, y0, y1: int),
+	rows:  int,
+	count: int,
+	next:  int,
 }
 
-// Runs `band` over `rows` rows in bands of SW_BAND_ROWS, a range of bands
-// at a time on the caller's pool (`b.pool`; nil: all on this thread). Bands
-// write disjoint rows; a band never starts another sweep.
+// Runs `band` over `rows` rows in bands of SW_BAND_ROWS through `work.lanes`
+// on `b.pool` (nil runs all on the calling thread), claiming one band at a
+// time from an atomic counter. Bands write disjoint rows; a band never
+// starts another sweep.
 @(private = "file")
-sw_bands :: proc(b: ^Software_Backend, rows: int, data: rawptr, band: proc(data: rawptr, y0, y1: int)) {
-	job := Sw_Bands{data, band, rows}
+sw_bands :: proc(b: ^Software_Backend, rows: int, data: rawptr, band: proc(data: rawptr, lane, y0, y1: int)) {
 	count := (rows + SW_BAND_ROWS - 1) / SW_BAND_ROWS
-	if b.pool == nil {
-		sw_band_range(&job, 0, count)
+	if count == 0 {
 		return
 	}
-	_ = work.run(b.pool, count, sw_band_range, &job)
+	job := Sw_Bands{data = data, band = band, rows = rows, count = count}
+	work.lanes(b.pool, count, sw_band_lane, &job)
 }
 
 @(private = "file")
-sw_band_range :: proc(data: rawptr, first, end: int) {
+sw_band_lane :: proc(data: rawptr, lane, lanes: int) {
 	job := (^Sw_Bands)(data)
-	for k in first ..< end {
+	for !work.stopped() {
+		k := sync.atomic_add(&job.next, 1)
+		if k >= job.count {
+			return
+		}
 		y := k * SW_BAND_ROWS
-		job.band(job.data, y, min(y + SW_BAND_ROWS, job.rows))
+		job.band(job.data, lane, y, min(y + SW_BAND_ROWS, job.rows))
 	}
 }
 
@@ -1729,8 +1736,8 @@ sw_run_program :: proc(images: ^Image_Store, frame: Backend_Frame, run: u32) {
 // ---- the shape shaders on oksl's CPU program ------------------------------------
 
 // A band's working memory for the shaders: oksl's registers, and a call's
-// quads and outputs (at most SW_SHADE_QUADS), reused from draw to draw and
-// frame to frame (Software_Backend.lanes_free).
+// quads and outputs (at most SW_SHADE_QUADS), kept per lane across draws and
+// frames (`Software_Backend.lanes`).
 @(private = "file")
 Sw_Lanes :: struct {
 	// The draw's image's levels above level 0 (sw_levels), bound with it.
@@ -1747,36 +1754,28 @@ Sw_Lanes :: struct {
 	inside:   [dynamic][2]i32,
 }
 
-// A free set of the backend's shading memory, or a new one on the heap.
+// Ensures `b.lanes` has at least `n` warm sets (`work.lane_count(b.pool)`),
+// called once per frame on the render thread outside the pool.
 @(private = "file")
-sw_lanes_take :: proc(b: ^Software_Backend) -> ^Sw_Lanes {
-	sync.lock(&b.lanes_lock)
-	free_set, ok := pop_safe(&b.lanes_free)
-	sync.unlock(&b.lanes_lock)
-	if ok {
-		return free_set
+sw_lanes_ensure :: proc(b: ^Software_Backend, n: int) {
+	if len(b.lanes) >= n {
+		return
 	}
+	was := len(b.lanes)
 	heap := runtime.heap_allocator()
-	L := new(Sw_Lanes, heap)
-	L^ = {
-		origins = make([dynamic][2]i32, heap),
-		helpers = make([dynamic]oksl.Quad_Lanes, heap),
-		shaded = make([dynamic]oksl.Quad_Lanes, heap),
-		color = make([dynamic][4]f32, heap),
-		motion = make([dynamic][4]f32, heap),
-		cov = make([dynamic]f32, heap),
-		edge = make([dynamic][2]i32, heap),
-		inside = make([dynamic][2]i32, heap),
+	resize(&b.lanes, n)
+	for &L in b.lanes[was:] {
+		L = {
+			origins = make([dynamic][2]i32, heap),
+			helpers = make([dynamic]oksl.Quad_Lanes, heap),
+			shaded  = make([dynamic]oksl.Quad_Lanes, heap),
+			color   = make([dynamic][4]f32, heap),
+			motion  = make([dynamic][4]f32, heap),
+			cov     = make([dynamic]f32, heap),
+			edge    = make([dynamic][2]i32, heap),
+			inside  = make([dynamic][2]i32, heap),
+		}
 	}
-	return L
-}
-
-// Puts a set back on `lanes_free`.
-@(private = "file")
-sw_lanes_give :: proc(b: ^Software_Backend, L: ^Sw_Lanes) {
-	sync.lock(&b.lanes_lock)
-	append(&b.lanes_free, L)
-	sync.unlock(&b.lanes_lock)
 }
 
 @(private = "file")
@@ -1791,7 +1790,6 @@ sw_lanes_destroy :: proc(L: ^Sw_Lanes) {
 	delete(L.cov)
 	delete(L.edge)
 	delete(L.inside)
-	free(L)
 }
 
 // The pixels of `bounds` (drawing coordinates) in the raster: x0, y0, x1, y1.
@@ -3553,10 +3551,12 @@ Sw_Glyph_Fill :: struct {
 	b:     ^Software_Backend,
 	frame: Backend_Frame,
 	first: int,
+	count: int,
+	next:  int,
 }
 
 // Accumulates the entries made since the last fill (a run's new glyphs),
-// each into its own span, on the pool.
+// each into its own span, claiming one entry at a time through `work.lanes`.
 @(private = "file")
 sw_glyph_fill :: proc(b: ^Software_Backend, frame: Backend_Frame) {
 	n, first := len(b.glyph_rects), b.glyph_filled
@@ -3566,19 +3566,20 @@ sw_glyph_fill :: proc(b: ^Software_Backend, frame: Backend_Frame) {
 	}
 	r := b.glyph_rects[n - 1]
 	sw_grow(&b.glyph_acc, int(b.glyph_at[n - 1]) + int(r[2] + 1) * int(r[3]))
-	job := Sw_Glyph_Fill{b, frame, first}
-	if b.pool == nil {
-		sw_glyph_fill_range(&job, 0, n - first)
-		return
-	}
-	_ = work.run(b.pool, n - first, sw_glyph_fill_range, &job)
+	job := Sw_Glyph_Fill{b = b, frame = frame, first = first, count = n - first}
+	work.lanes(b.pool, job.count, sw_glyph_fill_lane, &job)
 }
 
 @(private = "file")
-sw_glyph_fill_range :: proc(data: rawptr, first, end: int) {
+sw_glyph_fill_lane :: proc(data: rawptr, lane, lanes: int) {
 	job := (^Sw_Glyph_Fill)(data)
 	b := job.b
-	for k in job.first + first ..< job.first + end {
+	for !work.stopped() {
+		i := sync.atomic_add(&job.next, 1)
+		if i >= job.count {
+			return
+		}
+		k := job.first + i
 		r := b.glyph_rects[k]
 		inst := job.frame.shapes[b.glyph_src[k]]
 		inst.transform[4], inst.transform[5] = b.glyph_phase[k].x, b.glyph_phase[k].y
