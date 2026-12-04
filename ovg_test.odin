@@ -3187,3 +3187,32 @@ test_sw_stopped_render :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(n1, n2), "next unstopped render nearness differs from fresh backend")
 	testing.expect(t, len(v1) == W * H && v1[40 * W + 40] != [2]f32{}, "expected non-empty velocity output")
 }
+
+// decode_image from one lane of a lane program decodes by itself: the
+// other lanes never make the call, and it doesn't wait for them.
+@(test)
+test_decode_image_on_one_lane :: proc(t: ^testing.T) {
+	Job :: struct {
+		pixel: [4]u8,
+		size:  [2]u32,
+		ok:    bool,
+	}
+	job: Job
+	work.run_lanes(3, proc(data: rawptr) {
+		if lane, _ := work.lane_here(); lane != 0 {
+			return
+		}
+		// A 1 x 1 QOI image: header, one RGBA pixel, the end marker.
+		qoi := [?]u8{'q', 'o', 'i', 'f', 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0xff, 10, 20, 30, 255, 0, 0, 0, 0, 0, 0, 0, 1}
+		job := (^Job)(data)
+		pixels, w, h, ok := decode_image(qoi[:], context.allocator)
+		defer delete(pixels)
+		job.ok, job.size = ok, {w, h}
+		if ok {
+			job.pixel = (^[4]u8)(&pixels[0])^
+		}
+	}, &job)
+	testing.expect(t, job.ok)
+	testing.expect_value(t, job.size, [2]u32{1, 1})
+	testing.expect_value(t, job.pixel, [4]u8{10, 20, 30, 255})
+}

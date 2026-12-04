@@ -88,8 +88,8 @@ dev-2026-12, as CI does, and needs nothing else:
 git clone https://github.com/defnotmid/ovg
 git clone -b v0.1.6 https://github.com/defnotmid/oglyph
 git clone -b v0.1.6 https://github.com/defnotmid/ocurves
-git clone -b v0.1.22 https://github.com/defnotmid/oicut
-git clone -b v0.1.33 https://github.com/defnotmid/oksl
+git clone -b v0.1.23 https://github.com/defnotmid/oicut
+git clone -b v0.1.34 https://github.com/defnotmid/oksl
 git clone -b v0.1.24 https://github.com/defnotmid/oplat   # for ovg/gpu and the lanes a render runs on
 ```
 
