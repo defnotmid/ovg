@@ -124,6 +124,12 @@ Software_Backend :: struct {
 	// A stage's counters, zeroed by lane 0 before it hands the stage to
 	// the lanes: the next band each claims (a filter's two passes have one
 	// each) and the next glyph entry.
+	// The stage lane 0 set up, which every lane reads in place from the
+	// stage's broadcast to its last sync (one stage at a time).
+	run_stage:     Sw_Run_Stage,
+	quad_stage:    Sw_Quad_Pass,
+	filter_stage:  Sw_Filter_Passes,
+	program_stage: Sw_Program_Run,
 	band_next:     [2]int,
 	glyph_next:    int,
 	// Device images let go of (image_destroy, any thread) and not yet freed,
@@ -607,8 +613,10 @@ sw_render :: proc(data: rawptr, output: Render_Output, images: ^Image_Store, fra
 // frame's serial work (lending images, binning a run, a filter's plan) and
 // every lane walks the same commands, so all arrive at each parallel stage
 // (a run's glyph fills and row bands, a filter's passes, a program's
-// bands), where lane 0 hands them what it set up (work.lane_broadcast) and
-// they claim bands from one counter. The walk depends only on the frame's
+// bands). Lane 0 sets the stage up in the backend and tells the lanes to
+// go (work.lane_broadcast of two flags, one sync point); they read the
+// stage in place and claim bands from one counter, and lane 0 writes the
+// next stage only after this one's last sync. The walk depends only on the frame's
 // commands, never on what lane 0 found, so no lane waits at a stage the
 // others skip.
 //
@@ -706,7 +714,8 @@ sw_frame_end :: proc(b: ^Software_Backend, images: ^Image_Store) {
 }
 
 // What lane 0 hands the lanes at a stage: whether the render is stopped
-// (every lane leaves it), and whether the stage has work.
+// (every lane leaves it), and whether the stage has work. Small enough
+// to broadcast in one sync point; the stage itself is in the backend.
 @(private = "file")
 Sw_Stage :: struct {
 	stop: bool,
@@ -833,16 +842,12 @@ sw_twin_of :: proc(b: ^Software_Backend, images: ^Image_Store, target: Render_Ta
 // its coverage read nearest at the pixel, as the GPU draws it.
 @(private = "file")
 sw_composite_velocity :: proc(b: ^Software_Backend, images: ^Image_Store, c: Cmd_Composite_Velocity) -> (stopped: bool) {
-	Stage :: struct {
-		using stage: Sw_Stage,
-		job:         Sw_Quad_Pass,
-	}
-	st: Stage
+	st: Sw_Stage
 	lane, _ := work.lane_here()
 	if lane == 0 {
 		st.stop = work.stopped()
 		if !st.stop {
-			st.job, st.go = sw_composite_velocity_pass(b, images, c)
+			b.quad_stage, st.go = sw_composite_velocity_pass(b, images, c)
 			b.band_next[0] = 0
 		}
 	}
@@ -850,7 +855,8 @@ sw_composite_velocity :: proc(b: ^Software_Backend, images: ^Image_Store, c: Cmd
 	if st.stop || !st.go {
 		return st.stop
 	}
-	sw_band_sweep(&b.band_next[0], int(st.job.raster.twin.height), lane, &st.job, sw_quad_band)
+	job := &b.quad_stage
+	sw_band_sweep(&b.band_next[0], int(job.raster.twin.height), lane, job, sw_quad_band)
 	work.lane_sync()
 	return false
 }
@@ -1067,18 +1073,13 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_F
 	if len(cmds) == 0 {
 		return false
 	}
-	Stage :: struct {
-		using stage: Sw_Stage,
-		run:         Sw_Run,
-		glyphs:      Sw_Glyph_Fill,
-	}
-	st: Stage
+	st: Sw_Stage
 	lane, _ := work.lane_here()
 	if lane == 0 {
 		st.stop = work.stopped()
 		if !st.stop {
-			st.run, st.go = sw_run_bin(b, images, frame, cmds)
-			st.glyphs = sw_glyph_fill_begin(b, frame)
+			b.run_stage.run, st.go = sw_run_bin(b, images, frame, cmds)
+			b.run_stage.glyphs = sw_glyph_fill_begin(b, frame)
 			b.band_next[0], b.glyph_next = 0, 0
 			st.stop = work.stopped()
 		}
@@ -1087,13 +1088,21 @@ sw_draw_run :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_F
 	if st.stop || !st.go {
 		return st.stop
 	}
+	stage := &b.run_stage
 	// The run's new glyphs, each into its own span, before the bands read
 	// them.
-	sw_glyph_fill_sweep(&st.glyphs)
+	sw_glyph_fill_sweep(&stage.glyphs)
 	work.lane_sync()
-	sw_band_sweep(&b.band_next[0], int(st.run.target.height), lane, &st.run, sw_run_band)
+	sw_band_sweep(&b.band_next[0], int(stage.run.target.height), lane, &stage.run, sw_run_band)
 	work.lane_sync()
 	return false
+}
+
+// A run as lane 0 binned it, and its new glyphs to fill.
+@(private = "file")
+Sw_Run_Stage :: struct {
+	run:    Sw_Run,
+	glyphs: Sw_Glyph_Fill,
 }
 
 // Lane 0's part of a run: its instances and clears binned into the row
@@ -1689,16 +1698,12 @@ blend_texel :: #force_inline proc "contextless" (t: Sw_Target, x, y: u32, s: Com
 // the whole first from the intermediate.
 @(private = "file")
 sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, cmd: Command, fi: Cmd_Filter_Image) -> (stopped: bool) {
-	Stage :: struct {
-		using stage: Sw_Stage,
-		passes:      Sw_Filter_Passes,
-	}
-	st: Stage
+	st: Sw_Stage
 	lane, _ := work.lane_here()
 	if lane == 0 {
 		st.stop = work.stopped()
 		if !st.stop {
-			st.passes, st.go = sw_filter_passes(b, images, cmd, fi.target_image, frame.filters[fi.filter])
+			b.filter_stage, st.go = sw_filter_passes(b, images, cmd, fi.target_image, frame.filters[fi.filter])
 			b.band_next = {}
 		}
 	}
@@ -1706,13 +1711,14 @@ sw_filter_image :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backe
 	if st.stop || !st.go {
 		return st.stop
 	}
+	passes := &b.filter_stage
 	// A two-pass filter's second pass reads the whole first.
-	for &job, k in st.passes.jobs[:st.passes.count] {
+	for &job, k in passes.jobs[:passes.count] {
 		sw_band_sweep(&b.band_next[k], int(job.raster.target.height), lane, &job, sw_quad_band)
 		work.lane_sync()
 	}
-	if lane == 0 && st.passes.copy && !work.stopped() {
-		copy(st.passes.dst, st.passes.mid)
+	if lane == 0 && passes.copy && !work.stopped() {
+		copy(passes.dst, passes.mid)
 	}
 	return false
 }
@@ -1888,16 +1894,12 @@ Sw_Program_Run :: struct {
 // the lanes claim one at a time, each with its own oksl scratch.
 @(private = "file")
 sw_run_program :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backend_Frame, run: u32) -> (stopped: bool) {
-	Stage :: struct {
-		using stage: Sw_Stage,
-		run:         Sw_Program_Run,
-	}
-	st: Stage
+	st: Sw_Stage
 	lane, _ := work.lane_here()
 	if lane == 0 {
 		st.stop = work.stopped()
 		if !st.stop {
-			st.run, st.go = sw_program_begin(images, frame, run)
+			b.program_stage, st.go = sw_program_begin(images, frame, run)
 			b.band_next[0] = 0
 		}
 	}
@@ -1905,10 +1907,10 @@ sw_run_program :: proc(b: ^Software_Backend, images: ^Image_Store, frame: Backen
 	if st.stop || !st.go {
 		return st.stop
 	}
-	sw_program_sweep(b, &st.run, lane)
+	sw_program_sweep(b, &b.program_stage, lane)
 	work.lane_sync()
-	if lane == 0 && st.run.opaque {
-		r := st.run
+	if lane == 0 && b.program_stage.opaque {
+		r := &b.program_stage
 		if r.format == .RGBA16F {
 			for &px in slice.reinterpret([][4]f16, r.out) {
 				px[3] = 1

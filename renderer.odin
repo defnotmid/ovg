@@ -357,13 +357,16 @@ renderer_render :: proc(r: ^Renderer, f: ^Frame, output: Render_Output = 0, fail
 renderer_flush :: proc(r: ^Renderer, c: ^Canvas, output: Render_Output = 0, failures: ^[dynamic]Render_Failure = nil) -> Error {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	// Lane 0 lends the canvas's frame, and every lane renders that one.
+	// The lanes read it through a pointer (one sync point) and nothing
+	// writes it until they have all left renderer_draw.
 	lane, _ := work.lane_here()
-	f: Frame
+	lent: Frame
+	f := &lent
 	if lane == 0 {
-		f = canvas_lend(c)
+		lent = canvas_lend(c)
 	}
 	work.lane_broadcast(&f)
-	err := renderer_render(r, &f, output, failures)
+	err := renderer_render(r, f, output, failures)
 	if lane == 0 {
 		canvas_lent_done(c)
 	}
